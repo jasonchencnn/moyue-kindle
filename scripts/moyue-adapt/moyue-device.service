@@ -1,0 +1,23 @@
+[Unit]
+Description=Moyue device adaptation status service
+After=network.target
+[Service]
+EnvironmentFile=-/etc/moyue-adapt/baseline.env
+User=moyue-adapt
+Group=moyue-adapt
+StateDirectory=moyue-adapt
+StateDirectoryMode=0700
+Environment=MOYUE_DEVICE_DIR=/var/lib/moyue-adapt/jobs
+Environment=MOYUE_DEVICE_CATALOG=/var/www/moyue-downloads/catalog.json
+ExecStart=/usr/bin/python3 /opt/moyue-device/device-service.py serve --port 11109
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+MemoryMax=128M
+TasksMax=32
+[Install]
+WantedBy=multi-user.target

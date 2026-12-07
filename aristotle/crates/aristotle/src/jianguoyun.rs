@@ -251,6 +251,15 @@ impl ChannelRecords {
     }
 }
 
+/// Persisted reading status for one cached Nutstore book row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CachedReadingStatus {
+    Unread,
+    Reading,
+    Finished,
+}
+
 /// One entry of a cached listing: what the shelf draws, without the size a
 /// folder does not have.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +272,181 @@ pub struct CachedEntry {
     pub size: u64,
     #[serde(default)]
     pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_status: Option<CachedReadingStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_percent: Option<u8>,
+}
+
+/// Join non-empty author names from a local library [`BookRecord`].
+pub fn authors_from_book(rec: &BookRecord) -> Option<String> {
+    let joined = rec
+        .meta
+        .authors
+        .iter()
+        .map(|a| a.name.trim())
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// Extract a best-effort author hint from a WebDAV filename or parent folder
+/// when the book has not yet been downloaded and parsed locally.
+///
+/// Recognizes common naming conventions:
+/// - `Title - Author.epub` / `Title — Author.epub`
+/// - `Title（Author）.epub` / `Title(Author).epub`
+/// - `[Author] Title.epub` / `【Author】Title.epub`
+/// - Non-generic immediate parent folder (e.g. `曹雪芹/红楼梦.epub`)
+pub fn extract_author_hint(rel: &str, name: &str) -> String {
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name).trim();
+
+    for sep in [" - ", " — ", " – "] {
+        if let Some((_, right)) = stem.rsplit_once(sep) {
+            let candidate = right.trim();
+            if !candidate.is_empty() {
+                return candidate.to_string();
+            }
+        }
+    }
+
+    for (open, close) in [('（', '）'), ('(', ')')] {
+        if let Some(rest) = stem.strip_suffix(close) {
+            if let Some((_, inner)) = rest.rsplit_once(open) {
+                let candidate = inner.trim();
+                if !candidate.is_empty() {
+                    return candidate.to_string();
+                }
+            }
+        }
+    }
+
+    for (open, close) in [('【', '】'), ('[', ']')] {
+        if let Some(rest) = stem.strip_prefix(open) {
+            if let Some((inner, _)) = rest.split_once(close) {
+                let candidate = inner.trim();
+                if !candidate.is_empty() {
+                    return candidate.to_string();
+                }
+            }
+        }
+    }
+
+    if let Some((parent_path, _)) = rel.rsplit_once('/') {
+        let parent = parent_path.rsplit('/').next().unwrap_or(parent_path).trim();
+        let lower = parent.to_ascii_lowercase();
+        let is_generic = matches!(
+            lower.as_str(),
+            "" | "books"
+                | "book"
+                | "ebooks"
+                | "ebook"
+                | "library"
+                | "downloads"
+                | "jianguoyun"
+                | "nutstore"
+                | "dav"
+                | "书库"
+                | "电子书"
+                | "书籍"
+                | "读物"
+                | "默认"
+        );
+        if !is_generic {
+            return parent.to_string();
+        }
+    }
+
+    String::new()
+}
+
+/// One searchable item on the Nutstore shelf (current directory plus cached
+/// visited subdirectories).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JianguoyunSearchItem {
+    pub rel: String,
+    pub name: String,
+    pub author: String,
+    pub format: String,
+    pub is_dir: bool,
+}
+
+fn cached_reading_to_ui(
+    status: Option<CachedReadingStatus>,
+    percent: Option<u8>,
+) -> Option<ui_shelf::JianguoyunReadingStatus> {
+    match status? {
+        CachedReadingStatus::Unread => Some(ui_shelf::JianguoyunReadingStatus::Unread),
+        CachedReadingStatus::Finished => Some(ui_shelf::JianguoyunReadingStatus::Finished),
+        CachedReadingStatus::Reading => match percent.filter(|&p| p > 0) {
+            Some(p) => Some(ui_shelf::JianguoyunReadingStatus::Reading {
+                percent: p.clamp(1, 99),
+            }),
+            None => Some(ui_shelf::JianguoyunReadingStatus::Unread),
+        },
+    }
+}
+
+fn ui_reading_to_cached(
+    reading: Option<ui_shelf::JianguoyunReadingStatus>,
+) -> (Option<CachedReadingStatus>, Option<u8>) {
+    match reading {
+        None => (None, None),
+        Some(ui_shelf::JianguoyunReadingStatus::Unread) => {
+            (Some(CachedReadingStatus::Unread), None)
+        }
+        Some(ui_shelf::JianguoyunReadingStatus::Reading { percent }) => (
+            Some(CachedReadingStatus::Reading),
+            Some(percent.clamp(1, 99)),
+        ),
+        Some(ui_shelf::JianguoyunReadingStatus::Finished) => {
+            (Some(CachedReadingStatus::Finished), Some(100))
+        }
+    }
+}
+
+/// Derive Nutstore shelf reading status from a local library [`BookRecord`].
+pub fn reading_status_from_book(rec: &BookRecord) -> ui_shelf::JianguoyunReadingStatus {
+    match rec.status {
+        aristotle_library::index::Status::Finished => ui_shelf::JianguoyunReadingStatus::Finished,
+        aristotle_library::index::Status::Unread => ui_shelf::JianguoyunReadingStatus::Unread,
+        aristotle_library::index::Status::Reading => {
+            let pct = rec
+                .progress
+                .as_ref()
+                .map(|p| {
+                    if p.fraction <= 0.0 {
+                        0
+                    } else {
+                        ((p.fraction.clamp(0.0, 1.0) * 100.0).floor() as u8).clamp(1, 99)
+                    }
+                })
+                .unwrap_or(0);
+            if pct > 0 {
+                ui_shelf::JianguoyunReadingStatus::Reading { percent: pct }
+            } else {
+                ui_shelf::JianguoyunReadingStatus::Unread
+            }
+        }
+    }
+}
+
+/// Derive Nutstore shelf reading status from a remote [`JianguoyunProgress`] record.
+pub fn reading_status_from_remote(
+    progress: Option<&JianguoyunProgress>,
+) -> Option<ui_shelf::JianguoyunReadingStatus> {
+    let progress = progress?;
+    if !progress.fraction.is_finite() || progress.fraction <= 0.0 {
+        return Some(ui_shelf::JianguoyunReadingStatus::Unread);
+    }
+    if progress.fraction >= 1.0 {
+        return Some(ui_shelf::JianguoyunReadingStatus::Finished);
+    }
+    let pct = ((progress.fraction.clamp(0.0, 1.0) * 100.0).floor() as u8).clamp(1, 99);
+    Some(ui_shelf::JianguoyunReadingStatus::Reading { percent: pct })
 }
 
 /// The last listing of every folder visited.
@@ -310,7 +494,10 @@ fn entry_of(cached: &CachedEntry) -> ui_shelf::JianguoyunEntry {
     if cached.is_dir {
         ui_shelf::JianguoyunEntry::folder(&cached.rel, &cached.name)
     } else {
-        ui_shelf::JianguoyunEntry::book(&cached.rel, &cached.name, &cached.format, cached.size)
+        let mut entry =
+            ui_shelf::JianguoyunEntry::book(&cached.rel, &cached.name, &cached.format, cached.size);
+        entry.reading = cached_reading_to_ui(cached.reading_status, cached.reading_percent);
+        entry
     }
 }
 
@@ -325,6 +512,8 @@ pub struct JianguoyunState {
     /// draws them.
     pub entries: Vec<ui_shelf::JianguoyunEntry>,
     pub filter: ui_shelf::JianguoyunFilter,
+    /// Active A–Z / `#` letter filter on the Nutstore shelf.
+    pub alpha_filter: Option<char>,
     pub loading: bool,
     /// A failure or a hint, in the reader's language.
     pub message: Option<String>,
@@ -338,10 +527,16 @@ pub struct JianguoyunState {
     pub login_token: u64,
     /// Identifies the current book sync request.
     pub sync_token: u64,
+    /// Identifies the current background shelf sync for undownloaded books.
+    pub shelf_sync_token: u64,
     /// Identifies the current book sync request per book, so concurrent
     /// syncs for different books (e.g., pending queue retry vs. open auto-pull)
     /// do not invalidate each other.
     pub book_sync_tokens: HashMap<String, u64>,
+    /// Local state snapshot captured when a book sync request was dispatched,
+    /// used to detect in-flight page turns or manual status toggles before a
+    /// pull response is applied.
+    pub book_sync_baselines: HashMap<String, BookSyncBaseline>,
     /// The remote path of the download in flight.
     pub downloading: Option<String>,
     /// Bytes so far and the total, if the server sent one.
@@ -396,6 +591,7 @@ impl JianguoyunState {
             current_dir: String::new(),
             entries: Vec::new(),
             filter: ui_shelf::JianguoyunFilter::All,
+            alpha_filter: None,
             loading: false,
             message: None,
             last_sync: None,
@@ -403,7 +599,9 @@ impl JianguoyunState {
             download_token: 0,
             login_token: 0,
             sync_token: 0,
+            shelf_sync_token: 0,
             book_sync_tokens: HashMap::new(),
+            book_sync_baselines: HashMap::new(),
             downloading: None,
             download_progress: None,
             cancel: None,
@@ -493,7 +691,10 @@ impl JianguoyunState {
         self.last_sync = None;
         self.message = None;
         self.loading = false;
+        self.sync_token = self.sync_token.wrapping_add(1);
+        self.shelf_sync_token = 0;
         self.book_sync_tokens.clear();
+        self.book_sync_baselines.clear();
         let _ = fs::remove_file(channel_path(data_dir));
         let _ = fs::remove_file(cache_path(data_dir));
     }
@@ -516,6 +717,41 @@ impl JianguoyunState {
         entries: Vec<RemoteEntry>,
         cached_at: i64,
     ) {
+        let previous_reading: HashMap<String, Option<ui_shelf::JianguoyunReadingStatus>> = self
+            .cache
+            .dirs
+            .get(dir)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| !item.is_dir)
+                    .map(|item| {
+                        (
+                            item.rel.clone(),
+                            cached_reading_to_ui(item.reading_status, item.reading_percent),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let previous_author: HashMap<String, String> = self
+            .cache
+            .dirs
+            .get(dir)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| !item.is_dir)
+                    .filter_map(|item| {
+                        item.author
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|a| !a.is_empty())
+                            .map(|a| (item.rel.clone(), a.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut rows = Vec::with_capacity(entries.len());
         let mut remotes = HashMap::with_capacity(entries.len());
         let mut cached = Vec::with_capacity(entries.len());
@@ -531,17 +767,32 @@ impl JianguoyunState {
                     .map(|(_, extension)| extension.to_ascii_uppercase())
                     .unwrap_or_default(),
             };
-            let row = if entry.is_dir {
+            let reading = if entry.is_dir {
+                None
+            } else {
+                previous_reading.get(&rel).copied().flatten()
+            };
+            let author = if entry.is_dir {
+                None
+            } else {
+                previous_author.get(&rel).cloned()
+            };
+            let (reading_status, reading_percent) = ui_reading_to_cached(reading);
+            let mut row = if entry.is_dir {
                 ui_shelf::JianguoyunEntry::folder(&rel, &entry.name)
             } else {
                 ui_shelf::JianguoyunEntry::book(&rel, &entry.name, &format, entry.size)
             };
+            row.reading = reading;
             cached.push(CachedEntry {
                 rel: rel.clone(),
                 name: entry.name.clone(),
                 is_dir: entry.is_dir,
                 size: entry.size,
                 format: format.clone(),
+                author,
+                reading_status,
+                reading_percent,
             });
             remotes.insert(rel.clone(), entry);
             rows.push(row);
@@ -615,22 +866,405 @@ impl JianguoyunState {
         ui_shelf::JianguoyunDownloadState::NotDownloaded
     }
 
-    /// Bring every row's download control up to date with the library.
-    pub fn sync_states(&mut self, lib: &Library) {
-        let states: Vec<_> = self
+    /// Bring every row's download control, reading status, and cached author
+    /// metadata up to date with the local library, returning whether the
+    /// persisted cache changed.
+    pub fn sync_states(&mut self, lib: &Library) -> bool {
+        let updates: Vec<(
+            ui_shelf::JianguoyunDownloadState,
+            Option<ui_shelf::JianguoyunReadingStatus>,
+            Option<String>,
+        )> = self
             .entries
             .iter()
-            .map(|entry| self.download_state(&entry.path, lib))
+            .map(|entry| {
+                let download = self.download_state(&entry.path, lib);
+                let mut author = None;
+                let reading = if entry.is_dir {
+                    None
+                } else if let Some(hash) = self.hash_of(&entry.path) {
+                    if let Some(rec) = lib.book(hash) {
+                        author = authors_from_book(rec);
+                        Some(reading_status_from_book(rec))
+                    } else if self.indexing.contains(&entry.path) {
+                        Some(ui_shelf::JianguoyunReadingStatus::Unread)
+                    } else {
+                        entry.reading
+                    }
+                } else if self.indexing.contains(&entry.path) {
+                    Some(ui_shelf::JianguoyunReadingStatus::Unread)
+                } else {
+                    entry.reading
+                };
+                (download, reading, author)
+            })
             .collect();
-        for (entry, state) in self.entries.iter_mut().zip(states) {
-            entry.download = state;
+        let mut cache_changed = false;
+        let current_dir = self.current_dir.clone();
+        for (entry, (download, reading, author)) in self.entries.iter_mut().zip(updates) {
+            entry.download = download;
+            if entry.reading != reading {
+                entry.reading = reading;
+            }
+            if !entry.is_dir {
+                let (status, percent) = ui_reading_to_cached(entry.reading);
+                if let Some(cached_list) = self.cache.dirs.get_mut(&current_dir) {
+                    if let Some(cached) = cached_list.iter_mut().find(|c| c.rel == entry.path) {
+                        if cached.reading_status != status || cached.reading_percent != percent {
+                            cached.reading_status = status;
+                            cached.reading_percent = percent;
+                            cache_changed = true;
+                        }
+                        if let Some(author_str) = author {
+                            if cached.author.as_deref() != Some(author_str.as_str()) {
+                                cached.author = Some(author_str);
+                                cache_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
+        cache_changed
+    }
+
+    /// Synchronize one book's reading status and author metadata across
+    /// `entries` and `cache` from the local library record, persisting
+    /// `jianguoyun-library.json` on change.
+    pub fn sync_book_from_library(
+        &mut self,
+        data_dir: &Path,
+        book_hash: &str,
+        rec: &BookRecord,
+    ) -> bool {
+        let Some(rel) = self.path_of(book_hash).map(str::to_string) else {
+            return false;
+        };
+        let reading = reading_status_from_book(rec);
+        let mut changed = self.set_entry_reading_status(data_dir, &rel, reading);
+        if let Some(author) = authors_from_book(rec) {
+            let mut author_changed = false;
+            for cached_list in self.cache.dirs.values_mut() {
+                for cached in cached_list.iter_mut() {
+                    if !cached.is_dir
+                        && cached.rel == rel
+                        && cached.author.as_deref() != Some(author.as_str())
+                    {
+                        cached.author = Some(author.clone());
+                        author_changed = true;
+                    }
+                }
+            }
+            if author_changed {
+                self.save_cache(data_dir);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Resolve a Nutstore entry's author for search:
+    /// 1. Local library metadata when downloaded and indexed;
+    /// 2. Persisted cached author from previous library syncs;
+    /// 3. Best-effort author hint from filename or parent folder name.
+    pub fn resolve_author(&self, rel: &str, name: &str, lib: &Library) -> String {
+        if let Some(hash) = self.hash_of(rel) {
+            if let Some(rec) = lib.book(hash) {
+                if let Some(author) = authors_from_book(rec) {
+                    return author;
+                }
+            }
+        }
+        for cached_list in self.cache.dirs.values() {
+            if let Some(cached) = cached_list.iter().find(|c| !c.is_dir && c.rel == rel) {
+                if let Some(author) = cached
+                    .author
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                {
+                    return author.to_string();
+                }
+            }
+        }
+        extract_author_hint(rel, name)
+    }
+
+    /// Build the searchable items for Nutstore search: current directory
+    /// entries first, followed by deduplicated entries from all visited/cached
+    /// subdirectories in [`ShelfCache::dirs`].
+    pub fn search_candidates(&self, lib: &Library) -> Vec<JianguoyunSearchItem> {
+        let mut items = Vec::with_capacity(self.entries.len());
+        let mut seen = HashSet::with_capacity(self.entries.len());
+        for e in &self.entries {
+            if !seen.insert(e.path.clone()) {
+                continue;
+            }
+            let author = if e.is_dir {
+                String::new()
+            } else {
+                self.resolve_author(&e.path, &e.name, lib)
+            };
+            items.push(JianguoyunSearchItem {
+                rel: e.path.clone(),
+                name: e.name.clone(),
+                author,
+                format: e.format.clone(),
+                is_dir: e.is_dir,
+            });
+        }
+        for cached_list in self.cache.dirs.values() {
+            for c in cached_list {
+                if !seen.insert(c.rel.clone()) {
+                    continue;
+                }
+                let author = if c.is_dir {
+                    String::new()
+                } else {
+                    self.resolve_author(&c.rel, &c.name, lib)
+                };
+                items.push(JianguoyunSearchItem {
+                    rel: c.rel.clone(),
+                    name: c.name.clone(),
+                    author,
+                    format: c.format.clone(),
+                    is_dir: c.is_dir,
+                });
+            }
+        }
+        items
+    }
+
+    /// Update one remote path's reading status in memory and persisted cache.
+    pub fn set_entry_reading_status(
+        &mut self,
+        data_dir: &Path,
+        rel: &str,
+        reading: ui_shelf::JianguoyunReadingStatus,
+    ) -> bool {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if !entry.is_dir && entry.path == rel && entry.reading != Some(reading) {
+                entry.reading = Some(reading);
+                changed = true;
+            }
+        }
+        let (status, percent) = ui_reading_to_cached(Some(reading));
+        for cached_list in self.cache.dirs.values_mut() {
+            for cached in cached_list.iter_mut() {
+                if !cached.is_dir
+                    && cached.rel == rel
+                    && (cached.reading_status != status || cached.reading_percent != percent)
+                {
+                    cached.reading_status = status;
+                    cached.reading_percent = percent;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.save_cache(data_dir);
+        }
+        changed
+    }
+
+    /// Refresh a cached shelf entry's reading status from a pulled remote
+    /// sync record (used when the book has not been downloaded locally yet).
+    pub fn apply_remote_record_cache(
+        &mut self,
+        data_dir: &Path,
+        book_hash: &str,
+        record: &JianguoyunBookSync,
+    ) -> bool {
+        let Some(reading) = reading_status_from_remote(record.progress.as_ref()) else {
+            return false;
+        };
+        let remote_rel = record.remote_path.trim().trim_start_matches('/');
+        let matches_remote = self
+            .entries
+            .iter()
+            .any(|entry| !entry.is_dir && entry.path == remote_rel)
+            || self
+                .cache
+                .dirs
+                .values()
+                .flatten()
+                .any(|entry| !entry.is_dir && entry.rel == remote_rel);
+        let rel = if !remote_rel.is_empty() && matches_remote {
+            Some(remote_rel)
+        } else {
+            self.path_of(book_hash)
+        }
+        .map(str::to_owned);
+        rel.is_some_and(|rel| self.set_entry_reading_status(data_dir, &rel, reading))
     }
 
     /// The number of books in the folder on the screen.
     pub fn book_count(&self) -> usize {
         self.entries.iter().filter(|entry| !entry.is_dir).count()
     }
+
+    fn is_locally_available(&self, rel: &str, lib: &Library) -> bool {
+        self.indexing.contains(rel)
+            || self
+                .hash_of(rel)
+                .is_some_and(|hash| lib.book(hash).is_some())
+    }
+
+    /// Collect the targets for pulling remote `.moyue/sync/*.json` records for
+    /// undownloaded books on the shelf.
+    ///
+    /// Returns `None` when the current listing contains no undownloaded books
+    /// so folder-only or fully-downloaded views do not spend WebDAV requests.
+    pub fn plan_undownloaded_shelf_sync(&self, lib: &Library) -> Option<UndownloadedSyncPlan> {
+        let has_current_undownloaded = self
+            .entries
+            .iter()
+            .any(|entry| !entry.is_dir && !self.is_locally_available(&entry.path, lib));
+        if !has_current_undownloaded {
+            return None;
+        }
+        let mut plan = UndownloadedSyncPlan::default();
+        for entry in &self.entries {
+            if !entry.is_dir && !self.is_locally_available(&entry.path, lib) {
+                plan.undownloaded_rels.insert(entry.path.clone());
+                if let Some(hash) = self.hash_of(&entry.path) {
+                    plan.undownloaded_known_hashes
+                        .insert(hash.to_ascii_lowercase());
+                }
+            }
+        }
+        for cached_list in self.cache.dirs.values() {
+            for cached in cached_list {
+                if !cached.is_dir && !self.is_locally_available(&cached.rel, lib) {
+                    plan.undownloaded_rels.insert(cached.rel.clone());
+                    if let Some(hash) = self.hash_of(&cached.rel) {
+                        plan.undownloaded_known_hashes
+                            .insert(hash.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        for (rel, hash) in &self.downloads {
+            if self.indexing.contains(rel) || lib.book(hash).is_some() {
+                plan.downloaded_hashes.insert(hash.to_ascii_lowercase());
+            }
+        }
+        Some(plan)
+    }
+
+    /// Reserve a sync token for a background shelf pull of undownloaded books,
+    /// registering any already-known undownloaded hashes in `book_sync_tokens`.
+    pub fn begin_undownloaded_shelf_sync(&mut self, known_hashes: &HashSet<String>) -> u64 {
+        self.sync_token = self.sync_token.wrapping_add(1);
+        if self.sync_token == 0 {
+            self.sync_token = 1;
+        }
+        let token = self.sync_token;
+        self.shelf_sync_token = token;
+        for hash in known_hashes {
+            self.book_sync_tokens.insert(hash.clone(), token);
+        }
+        token
+    }
+
+    /// Check whether a [`Done::JianguoyunBookSynced`] completion carries an
+    /// active token for `book`.
+    pub fn accept_book_sync_token(
+        &self,
+        book: &str,
+        token: u64,
+        manual: bool,
+        push_only: bool,
+    ) -> bool {
+        match self.book_sync_tokens.get(book).copied() {
+            Some(active) => token == active,
+            None => {
+                token == self.sync_token
+                    || (!manual
+                        && !push_only
+                        && self.shelf_sync_token != 0
+                        && token == self.shelf_sync_token)
+            }
+        }
+    }
+}
+
+/// Targets collected on the main thread for a background sync of undownloaded
+/// Nutstore shelf books.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UndownloadedSyncPlan {
+    /// Shelf-relative paths of undownloaded books in the current listing and
+    /// cached visited folders.
+    pub undownloaded_rels: HashSet<String>,
+    /// Known lowercase hashes (from `downloads`) whose books are not currently
+    /// in the local library.
+    pub undownloaded_known_hashes: HashSet<String>,
+    /// Lowercase hashes of books already present in the local library, skipped
+    /// to avoid redundant WebDAV `GET`s.
+    pub downloaded_hashes: HashSet<String>,
+}
+
+/// Normalize a remote sync record's `remote_path` into a shelf-relative path.
+pub fn remote_record_rel(config: &JianguoyunConfig, remote_path: &str) -> Option<String> {
+    if let Some(rel) = rel_of(config, remote_path) {
+        return Some(rel);
+    }
+    let trimmed = remote_path.trim().trim_matches('/');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Discover and pull remote `.moyue/sync/*.json` records matching undownloaded
+/// books in `plan`.
+///
+/// Already-downloaded hashes in `plan.downloaded_hashes` are skipped before
+/// issuing `GET` requests. Missing or malformed individual records are ignored;
+/// auth, rate-limit and transport errors stop immediately so free-tier quota is
+/// not burned.
+pub fn pull_undownloaded_sync_records<T: inkread_core::sync::HttpTransport>(
+    client: &JianguoyunClient<T>,
+    plan: &UndownloadedSyncPlan,
+) -> Result<Vec<JianguoyunBookSync>, JianguoyunError> {
+    if plan.undownloaded_rels.is_empty() && plan.undownloaded_known_hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hashes = client.list_sync_hashes()?;
+    let mut matched = Vec::new();
+    for hash in hashes {
+        let hash_lower = hash.to_ascii_lowercase();
+        if plan.downloaded_hashes.contains(&hash_lower) {
+            continue;
+        }
+        if plan_jianguoyun_book_sync(&hash_lower, false, false, false)
+            != Some(BookSyncMode::PullRemoteOnly)
+        {
+            continue;
+        }
+        let mut record = match client.pull_book_sync(&hash_lower) {
+            Ok(Some(record)) => record,
+            Ok(None) | Err(JianguoyunError::JsonParse(_)) => continue,
+            Err(error) => {
+                if matched.is_empty() {
+                    return Err(error);
+                }
+                break;
+            }
+        };
+        if record.progress.is_none() {
+            continue;
+        }
+        let matched_rel = remote_record_rel(client.config(), &record.remote_path)
+            .filter(|rel| plan.undownloaded_rels.contains(rel));
+        if let Some(rel) = matched_rel {
+            if record.remote_path.trim().trim_start_matches('/') != rel {
+                record.remote_path = rel;
+            }
+            matched.push(record);
+        } else if plan.undownloaded_known_hashes.contains(&hash_lower) {
+            matched.push(record);
+        }
+    }
+    Ok(matched)
 }
 
 // ------------------------------------------------------- progress records
@@ -651,24 +1285,169 @@ pub fn record_from_book(rec: &BookRecord, remote_path: &str, device: &str) -> Ji
         .collect::<Vec<_>>()
         .join(", ");
     record.remote_path = remote_path.to_string();
-    record.progress = rec.progress.as_ref().map(|progress| {
-        let xpointer = match &progress.locator {
-            Locator::XPointer { xpointer } => Some(xpointer.clone()),
-            _ => None,
-        };
-        JianguoyunProgress {
-            xpointer,
-            cfi: None,
-            fraction: progress.fraction.clamp(0.0, 1.0) as f64,
-            page: None,
-            total_pages: None,
-            chapter_title: None,
-            updated_at_ms: progress.updated.max(0) * 1000,
-            device_id: device.to_string(),
+    record.progress = match rec.status {
+        aristotle_library::index::Status::Finished => {
+            let xpointer = rec.progress.as_ref().and_then(|p| match &p.locator {
+                Locator::XPointer { xpointer } => Some(xpointer.clone()),
+                _ => None,
+            });
+            let updated_at_ms = rec
+                .progress
+                .as_ref()
+                .map(|p| p.updated)
+                .filter(|&u| u > 0)
+                .unwrap_or_else(now_secs)
+                .max(1)
+                * 1000;
+            Some(JianguoyunProgress {
+                xpointer,
+                cfi: None,
+                fraction: 1.0,
+                page: None,
+                total_pages: None,
+                chapter_title: None,
+                updated_at_ms,
+                device_id: device.to_string(),
+            })
         }
-    });
+        aristotle_library::index::Status::Unread => rec.progress.as_ref().map(|progress| {
+            let is_manual_reset =
+                progress.fraction <= 0.0 || progress.source.as_deref() == Some("manual");
+            let xpointer = if is_manual_reset {
+                None
+            } else {
+                match &progress.locator {
+                    Locator::XPointer { xpointer } => Some(xpointer.clone()),
+                    _ => None,
+                }
+            };
+            JianguoyunProgress {
+                xpointer,
+                cfi: None,
+                fraction: if is_manual_reset {
+                    0.0
+                } else {
+                    progress.fraction.clamp(0.0, 1.0) as f64
+                },
+                page: None,
+                total_pages: None,
+                chapter_title: None,
+                updated_at_ms: progress.updated.max(0) * 1000,
+                device_id: device.to_string(),
+            }
+        }),
+        aristotle_library::index::Status::Reading => rec.progress.as_ref().map(|progress| {
+            let xpointer = match &progress.locator {
+                Locator::XPointer { xpointer } => Some(xpointer.clone()),
+                _ => None,
+            };
+            let fraction = if progress.fraction >= 1.0 {
+                0.99
+            } else {
+                progress.fraction.clamp(0.0, 1.0) as f64
+            };
+            JianguoyunProgress {
+                xpointer,
+                cfi: None,
+                fraction,
+                page: None,
+                total_pages: None,
+                chapter_title: None,
+                updated_at_ms: progress.updated.max(0) * 1000,
+                device_id: device.to_string(),
+            }
+        }),
+    };
     record.notes = wire_notes(rec);
     record
+}
+
+/// Local book state snapshot captured at the moment a Nutstore sync request
+/// is dispatched, used to detect in-flight page turns or manual status changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BookSyncBaseline {
+    /// Local progress timestamp (`updated_at_ms`) when the request started.
+    pub updated_at_ms: i64,
+    /// Open reader page index when the request started, if this book was open.
+    pub reader_page: Option<usize>,
+}
+
+/// The WebDAV operation a book-sync worker should execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BookSyncMode {
+    /// Upload the local record directly (`push_only = true`).
+    PushLocal,
+    /// Fetch the remote record read-only (manual pull, or pulling remote
+    /// reading status for a book not yet downloaded to the local library).
+    PullRemoteOnly,
+    /// Merge local and remote and upload the merged record when needed.
+    MergeAndSync,
+}
+
+/// Choose the Nutstore book-sync operation for a request.
+///
+/// Returns `None` when the request cannot proceed (empty hash, or a push
+/// without a local library record). Pull requests (`!push_only`) are allowed
+/// even when `has_local` is `false` so never-downloaded books can still update
+/// their cached shelf reading status from the remote sync record.
+pub fn plan_jianguoyun_book_sync(
+    book_hash: &str,
+    has_local: bool,
+    manual: bool,
+    push_only: bool,
+) -> Option<BookSyncMode> {
+    if book_hash.trim().is_empty() {
+        return None;
+    }
+    if push_only {
+        return has_local.then_some(BookSyncMode::PushLocal);
+    }
+    if manual || !has_local {
+        Some(BookSyncMode::PullRemoteOnly)
+    } else {
+        Some(BookSyncMode::MergeAndSync)
+    }
+}
+
+/// Decide whether a pulled Nutstore progress should overwrite the live local
+/// book state.
+///
+/// - Automatic pulls always run [`decide_progress`] against the live local
+///   record so newer local progress or manual status toggles are never
+///   clobbered.
+/// - Manual pulls allow jumping to an older remote position only when the
+///   local state did not change while the request was in flight; if the reader
+///   turned pages or toggled status after dispatch (or no baseline was
+///   recorded), [`decide_progress`] guards against clobbering the newer
+///   in-flight local state.
+pub fn should_apply_remote_jianguoyun_progress(
+    current_local: Option<&JianguoyunProgress>,
+    baseline: Option<BookSyncBaseline>,
+    current_reader_page: Option<usize>,
+    remote: &JianguoyunProgress,
+    manual: bool,
+) -> bool {
+    if manual {
+        let local_changed_in_flight = match baseline {
+            Some(base) => {
+                let ts_advanced =
+                    current_local.is_some_and(|live| live.updated_at_ms > base.updated_at_ms);
+                let page_turned = matches!(
+                    (base.reader_page, current_reader_page),
+                    (Some(before), Some(after)) if before != after
+                );
+                ts_advanced || page_turned
+            }
+            None => current_local.is_some(),
+        };
+        if !local_changed_in_flight {
+            return true;
+        }
+    }
+    matches!(
+        decide_progress(current_local, Some(remote)),
+        ProgressDecision::PullRemote
+    )
 }
 
 /// The notes and highlights of `rec`, tombstones included.
@@ -1004,7 +1783,9 @@ impl App {
             self.jianguoyun.entries.clear();
             self.jianguoyun.loading = false;
         }
-        self.jianguoyun.sync_states(&self.lib);
+        if self.jianguoyun.sync_states(&self.lib) {
+            self.jianguoyun.save_cache(self.lib.data_dir());
+        }
         let facts = Facts::status(&self.battery);
         let status = facts.status_line();
         let account = self
@@ -1040,12 +1821,13 @@ impl App {
             entries: &entries,
         };
         let width = self.ui.bounds().w;
-        let (tree, shelf) = ui_shelf::JianguoyunShelfView::build_for_width_with_channels(
+        let (tree, shelf) = ui_shelf::JianguoyunShelfView::build_for_width_with_options(
             &mut self.ui.text,
             &self.styles,
             &view,
             width,
             channels,
+            self.jianguoyun.alpha_filter,
         );
         self.ui.set_tree_with(tree, refresh);
         self.ui.layout();
@@ -1162,6 +1944,7 @@ impl App {
                 self.jianguoyun.message = None;
                 self.jianguoyun.failed = None;
                 self.jianguoyun.save_cache(self.lib.data_dir());
+                self.sync_undownloaded_jianguoyun_books();
             }
             Err(error) => {
                 self.jianguoyun.message = Some(error_message(&error));
@@ -1175,6 +1958,65 @@ impl App {
             }
         }
         self.show_current_jianguoyun_screen()
+    }
+
+    /// Pull remote `.moyue/sync/*.json` records for undownloaded books in the
+    /// current listing so their shelf reading statuses refresh and persist.
+    fn sync_undownloaded_jianguoyun_books(&mut self) {
+        if !self.prefs.enable_jianguoyun {
+            return;
+        }
+        let Some((config, _)) = self.jianguoyun_target() else {
+            return;
+        };
+        let Some(plan) = self.jianguoyun.plan_undownloaded_shelf_sync(&self.lib) else {
+            return;
+        };
+        let token = self
+            .jianguoyun
+            .begin_undownloaded_shelf_sync(&plan.undownloaded_known_hashes);
+        let policy = net::Net::policy();
+        self.net.spawn("jianguoyun-shelf-sync", move |tx| {
+            let client = JianguoyunClient::new(config, JianguoyunTransport::new(policy));
+            match pull_undownloaded_sync_records(&client, &plan) {
+                Ok(mut records) => {
+                    let Some(last) = records.pop() else {
+                        return Done::JianguoyunBookSynced {
+                            book: String::new(),
+                            token,
+                            manual: false,
+                            push_only: false,
+                            result: Ok(None),
+                        };
+                    };
+                    for rec in records {
+                        let book = rec.book_hash.to_ascii_lowercase();
+                        let _ = tx.send(Done::JianguoyunBookSynced {
+                            book,
+                            token,
+                            manual: false,
+                            push_only: false,
+                            result: Ok(Some(rec)),
+                        });
+                    }
+                    let book = last.book_hash.to_ascii_lowercase();
+                    Done::JianguoyunBookSynced {
+                        book,
+                        token,
+                        manual: false,
+                        push_only: false,
+                        result: Ok(Some(last)),
+                    }
+                }
+                Err(error) => Done::JianguoyunBookSynced {
+                    book: String::new(),
+                    token,
+                    manual: false,
+                    push_only: false,
+                    result: Err(error),
+                },
+            }
+        });
     }
 
     /// Rebuild whichever Nutstore screen is on the display, if any.
@@ -1199,13 +2041,16 @@ impl App {
             return Ok(());
         }
         self.jianguoyun.current_dir = rel.clone();
+        self.jianguoyun.alpha_filter = None;
         self.jianguoyun.failed = None;
         self.jianguoyun.message = None;
         // What this device saw last time, before the network answers.
         if !self.jianguoyun.show_cached(&rel) {
             self.jianguoyun.entries.clear();
         }
-        self.jianguoyun.sync_states(&self.lib);
+        if self.jianguoyun.sync_states(&self.lib) {
+            self.jianguoyun.save_cache(self.lib.data_dir());
+        }
         self.show_jianguoyun_shelf(Refresh::Clean, 0)?;
         self.refresh_jianguoyun();
         Ok(())
@@ -1216,11 +2061,14 @@ impl App {
         if !self.jianguoyun.go_up() {
             return Ok(());
         }
+        self.jianguoyun.alpha_filter = None;
         let dir = self.jianguoyun.current_dir.clone();
         if !self.jianguoyun.show_cached(&dir) {
             self.jianguoyun.entries.clear();
         }
-        self.jianguoyun.sync_states(&self.lib);
+        if self.jianguoyun.sync_states(&self.lib) {
+            self.jianguoyun.save_cache(self.lib.data_dir());
+        }
         self.show_jianguoyun_shelf(Refresh::Clean, 0)?;
         self.refresh_jianguoyun();
         Ok(())
@@ -1558,19 +2406,20 @@ impl App {
                 None
             };
             if let Some(rel) = row {
-                if (a::DOWNLOAD..a::DOWNLOAD + a::ROW_STRIDE).contains(&id) {
+                let slots = a::PAGE_ACTION_SLOTS;
+                if (a::DOWNLOAD..a::DOWNLOAD + slots).contains(&id) {
                     self.start_jianguoyun_download(&rel)?;
                     return Ok(Flow::Continue);
                 }
-                if (a::CANCEL..a::CANCEL + a::ROW_STRIDE).contains(&id) {
+                if (a::CANCEL..a::CANCEL + slots).contains(&id) {
                     self.cancel_jianguoyun_download(&rel);
                     return Ok(Flow::Continue);
                 }
-                if (a::OPEN..a::OPEN + a::ROW_STRIDE).contains(&id) {
+                if (a::OPEN..a::OPEN + slots).contains(&id) {
                     self.open_jianguoyun_entry(&rel)?;
                     return Ok(Flow::Continue);
                 }
-                if (a::ENTER..a::ENTER + a::ROW_STRIDE).contains(&id) {
+                if (a::ENTER..a::ENTER + slots).contains(&id) {
                     self.enter_jianguoyun_dir(&rel)?;
                     return Ok(Flow::Continue);
                 }
@@ -1626,6 +2475,41 @@ impl App {
                 a::PARENT => {
                     self.cancel_jianguoyun_on_leave();
                     self.go_up_jianguoyun()?;
+                }
+                a::SEARCH => {
+                    self.show_jianguoyun_search(Refresh::Full)?;
+                }
+                a::ALPHA_OPEN => {
+                    if let Screen::JianguoyunShelf(view) = &mut self.screen {
+                        view.set_alpha_open(&mut self.ui.tree, true);
+                    }
+                    self.ui.layout();
+                    self.render_ui()?;
+                }
+                a::ALPHA_CLOSE => {
+                    if let Screen::JianguoyunShelf(view) = &mut self.screen {
+                        view.set_alpha_open(&mut self.ui.tree, false);
+                    }
+                    self.ui.layout();
+                    self.render_ui()?;
+                }
+                a::ALPHA_ALL => {
+                    self.jianguoyun.alpha_filter = None;
+                    self.show_jianguoyun_shelf(Refresh::Auto, 0)?;
+                }
+                id if (a::ALPHA_BASE
+                    ..a::ALPHA_BASE
+                        + aristotle_ui::screens::search::ALPHA_BUCKETS.len() as u32)
+                    .contains(&id) =>
+                {
+                    let idx = (id - a::ALPHA_BASE) as usize;
+                    let letter = aristotle_ui::screens::search::ALPHA_BUCKETS[idx];
+                    if self.jianguoyun.alpha_filter == Some(letter) {
+                        self.jianguoyun.alpha_filter = None;
+                    } else {
+                        self.jianguoyun.alpha_filter = Some(letter);
+                    }
+                    self.show_jianguoyun_shelf(Refresh::Auto, 0)?;
                 }
                 id if (a::FILTER..a::FILTER + ui_shelf::JianguoyunFilter::ALL.len() as u32)
                     .contains(&id) =>
@@ -1714,19 +2598,36 @@ impl App {
             return Ok(());
         }
         let device = self.net.accounts.device_id();
-        let Some(local) = self.jianguoyun_record_of(&book, &device) else {
+        let local = self.jianguoyun_record_of(&book, &device);
+        let book_hash = local
+            .as_ref()
+            .map(|record| record.book_hash.clone())
+            .unwrap_or_else(|| book.clone());
+        let Some(mode) = plan_jianguoyun_book_sync(&book_hash, local.is_some(), manual, push_only)
+        else {
             return Ok(());
         };
-        if local.book_hash.is_empty() {
-            return Ok(());
-        }
         self.net.reconcile_allow_entries();
         let Some((config, _)) = self.jianguoyun_target() else {
             return Ok(());
         };
+        let baseline = BookSyncBaseline {
+            updated_at_ms: local
+                .as_ref()
+                .and_then(|record| record.progress.as_ref())
+                .map(|progress| progress.updated_at_ms)
+                .unwrap_or(0),
+            reader_page: match &self.screen {
+                Screen::Reader(r) if r.session.id == book => Some(r.session.current),
+                _ => None,
+            },
+        };
         self.jianguoyun.sync_token = self.jianguoyun.sync_token.wrapping_add(1);
         let token = self.jianguoyun.sync_token;
         self.jianguoyun.book_sync_tokens.insert(book.clone(), token);
+        self.jianguoyun
+            .book_sync_baselines
+            .insert(book.clone(), baseline);
         if manual {
             self.readest.manual_message = Some(
                 tr(if push_only {
@@ -1741,12 +2642,16 @@ impl App {
         let job_book = book.clone();
         self.net.spawn("jianguoyun-book", move |_| {
             let client = JianguoyunClient::new(config, JianguoyunTransport::new(policy));
-            let result = if push_only {
-                client.push_book_sync(&local).map(|()| Some(local.clone()))
-            } else if manual {
-                client.pull_book_sync(&local.book_hash)
-            } else {
-                client.sync_book(&local).map(|(merged, _)| Some(merged))
+            let result = match (mode, local) {
+                (BookSyncMode::PushLocal, Some(local)) => {
+                    client.push_book_sync(&local).map(|()| Some(local))
+                }
+                (BookSyncMode::PushLocal, None) => Ok(None),
+                (BookSyncMode::PullRemoteOnly, _) => client.pull_book_sync(&book_hash),
+                (BookSyncMode::MergeAndSync, Some(local)) => {
+                    client.sync_book(&local).map(|(merged, _)| Some(merged))
+                }
+                (BookSyncMode::MergeAndSync, None) => client.pull_book_sync(&book_hash),
             };
             Done::JianguoyunBookSynced {
                 book: job_book,
@@ -1771,13 +2676,17 @@ impl App {
         push_only: bool,
         result: Result<Option<JianguoyunBookSync>, JianguoyunError>,
     ) -> Result<(), Error> {
-        let active_for_book = self
+        if !self
             .jianguoyun
-            .book_sync_tokens
-            .get(&book)
-            .copied()
-            .unwrap_or(self.jianguoyun.sync_token);
-        if token != active_for_book {
+            .accept_book_sync_token(&book, token, manual, push_only)
+        {
+            return Ok(());
+        }
+        let baseline = self.jianguoyun.book_sync_baselines.remove(&book);
+        if book.is_empty() && !manual && !push_only {
+            if let Err(error) = result {
+                let _ = error_message(&error);
+            }
             return Ok(());
         }
         match result {
@@ -1788,7 +2697,7 @@ impl App {
                 }
                 self.net.save();
                 let applied = if let Some(record) = record {
-                    self.apply_jianguoyun_record(&book, &record, !push_only, manual)?
+                    self.apply_jianguoyun_record(&book, &record, !push_only, manual, baseline)?
                 } else {
                     false
                 };
@@ -1834,27 +2743,86 @@ impl App {
         record: &JianguoyunBookSync,
         with_progress: bool,
         manual: bool,
+        baseline: Option<BookSyncBaseline>,
     ) -> Result<bool, Error> {
-        let Some((mut changed, before)) = self
+        let Some(live_snapshot) = self.lib.book(book).cloned() else {
+            // Book is not downloaded in the local library: still refresh any
+            // cached Nutstore shelf entry's reading status from the remote record.
+            let cache_updated =
+                self.jianguoyun
+                    .apply_remote_record_cache(self.lib.data_dir(), book, record);
+            if cache_updated && matches!(self.screen, Screen::JianguoyunShelf(_)) {
+                let page = self.list_page();
+                self.show_jianguoyun_shelf(Refresh::Auto, page)?;
+            }
+            return Ok(cache_updated);
+        };
+        let device = self.net.accounts.device_id();
+        let live_local_progress = record_from_book(&live_snapshot, "", &device).progress;
+        let current_reader_page = match &self.screen {
+            Screen::Reader(r) if r.session.id == book => Some(r.session.current),
+            _ => None,
+        };
+        let before = live_snapshot.progress.clone();
+        let mut changed = self
             .lib
             .book_mut(book)
-            .map(|rec| (merge_notes_into(rec, &record.notes), rec.progress.clone()))
-        else {
-            return Ok(false);
-        };
+            .is_some_and(|rec| merge_notes_into(rec, &record.notes));
         let mut target_progress = None;
         if with_progress {
             if let Some(remote_progress) = record.progress.as_ref() {
-                if let Some(progress) = progress_from_record(record, before.as_ref()) {
-                    if manual || before.as_ref() != Some(&progress) {
-                        target_progress = Some(remote_progress.clone());
-                    }
-                    if before.as_ref() != Some(&progress) {
-                        self.lib.set_progress(book, progress);
-                        changed = true;
+                if should_apply_remote_jianguoyun_progress(
+                    live_local_progress.as_ref(),
+                    baseline,
+                    current_reader_page,
+                    remote_progress,
+                    manual,
+                ) {
+                    if !remote_progress.fraction.is_finite() || remote_progress.fraction <= 0.0 {
+                        let reset_ts = (remote_progress.updated_at_ms / 1000).max(1);
+                        let needs_reset = self.lib.book(book).is_some_and(|rec| {
+                            rec.status != aristotle_library::index::Status::Unread
+                                || rec
+                                    .progress
+                                    .as_ref()
+                                    .is_some_and(|p| p.fraction > 0.0 || p.updated < reset_ts)
+                        });
+                        if needs_reset {
+                            self.lib.mark_status(
+                                book,
+                                aristotle_library::index::Status::Unread,
+                                reset_ts,
+                            );
+                            changed = true;
+                        }
+                    } else if let Some(progress) = progress_from_record(record, before.as_ref()) {
+                        if manual || before.as_ref() != Some(&progress) {
+                            target_progress = Some(remote_progress.clone());
+                        }
+                        let target_status = if progress.fraction >= 1.0 {
+                            aristotle_library::index::Status::Finished
+                        } else {
+                            aristotle_library::index::Status::Reading
+                        };
+                        let status_differs = self
+                            .lib
+                            .book(book)
+                            .is_some_and(|rec| rec.status != target_status);
+                        if before.as_ref() != Some(&progress) {
+                            self.lib.set_progress(book, progress);
+                            changed = true;
+                        }
+                        if status_differs {
+                            self.lib.set_status(book, target_status);
+                            changed = true;
+                        }
                     }
                 }
             }
+        }
+        if let Some(rec) = self.lib.book(book).cloned() {
+            self.jianguoyun
+                .sync_book_from_library(self.lib.data_dir(), book, &rec);
         }
         if changed {
             self.saver.save(&self.lib);
@@ -1946,6 +2914,7 @@ impl App {
     /// A push that cannot run now (another request is using the network) is
     /// queued for the next one, as a failed push is.
     pub(crate) fn jianguoyun_auto_push_on_leave(&mut self, book_id: &str) {
+        self.sync_third_party_book_state(book_id);
         self.jianguoyun_push_when_leaving(book_id, false);
     }
 
@@ -1954,6 +2923,7 @@ impl App {
     /// The push is queued first: the radio goes down moments after this, and
     /// a request cut in half must be retried when the book is opened again.
     pub(crate) fn jianguoyun_auto_push_on_sleep(&mut self, book_id: &str) {
+        self.sync_third_party_book_state(book_id);
         self.jianguoyun_push_when_leaving(book_id, true);
     }
 
@@ -2165,6 +3135,9 @@ mod tests {
                     is_dir: true,
                     size: 0,
                     format: String::new(),
+                    author: None,
+                    reading_status: None,
+                    reading_percent: None,
                 },
                 CachedEntry {
                     rel: "Books/dune.epub".into(),
@@ -2172,6 +3145,9 @@ mod tests {
                     is_dir: false,
                     size: 1024,
                     format: "EPUB".into(),
+                    author: None,
+                    reading_status: None,
+                    reading_percent: None,
                 },
             ],
         );
@@ -2658,5 +3634,827 @@ mod tests {
         );
         state.forget(&dir);
         assert!(state.indexing.is_empty());
+    }
+
+    #[test]
+    fn reading_status_syncs_between_library_entries_and_persisted_cache() {
+        use aristotle_library::index::Status;
+        use aristotle_library::ScanOptions;
+        use ui_shelf::JianguoyunReadingStatus as R;
+
+        let dir = crate::testdir("jgy-reading-status-sync");
+        let books_dir = dir.join("books");
+        fs::create_dir_all(&books_dir).unwrap();
+        fs::write(books_dir.join("dune.txt"), b"Dune Nutstore sync test.").unwrap();
+
+        let mut lib = Library::open(dir.join("data")).unwrap();
+        lib.scan(&books_dir, &ScanOptions::default()).unwrap();
+        let hash = lib.books()[0].id.clone();
+
+        let mut state = JianguoyunState::new();
+        let config = JianguoyunConfig::official("anna@example.com", "pw");
+        let rel = "Books/dune.txt";
+        state.record(lib.data_dir(), rel, &hash);
+        state.set_listing(
+            &config,
+            "Books",
+            vec![RemoteEntry {
+                path: "/dav/Books/dune.txt".into(),
+                name: "dune.txt".into(),
+                is_dir: false,
+                size: 24,
+                etag: None,
+                last_modified: None,
+                content_type: None,
+                format: Some("txt".into()),
+            }],
+            100,
+        );
+
+        // Freshly downloaded book is Unread, NEVER Finished.
+        assert!(state.sync_states(&lib));
+        assert_eq!(state.entries[0].reading, Some(R::Unread));
+
+        // Reading at 47% syncs to memory and persisted cache.
+        lib.set_progress(
+            &hash,
+            Progress {
+                fraction: 0.47,
+                locator: Locator::Text { offset: 10 },
+                updated: 200,
+                source: Some("aristotle".into()),
+                page: None,
+            },
+        );
+        let rec = lib.book(&hash).unwrap().clone();
+        assert!(state.sync_book_from_library(lib.data_dir(), &hash, &rec));
+        assert_eq!(state.entries[0].reading, Some(R::Reading { percent: 47 }));
+
+        let reloaded = load_cache(&cache_path(lib.data_dir()));
+        assert_eq!(
+            reloaded.entries("Books")[0].reading,
+            Some(R::Reading { percent: 47 })
+        );
+
+        // Marked Finished -> Finished; marked Unread -> Unread (no stale Finished).
+        lib.set_status(&hash, Status::Finished);
+        let rec = lib.book(&hash).unwrap().clone();
+        assert!(state.sync_book_from_library(lib.data_dir(), &hash, &rec));
+        assert_eq!(state.entries[0].reading, Some(R::Finished));
+
+        lib.set_status(&hash, Status::Unread);
+        let rec = lib.book(&hash).unwrap().clone();
+        assert!(state.sync_book_from_library(lib.data_dir(), &hash, &rec));
+        assert_eq!(state.entries[0].reading, Some(R::Unread));
+
+        // Remote progress helper checks boundaries.
+        let remote = |fraction: f64| JianguoyunProgress {
+            xpointer: None,
+            cfi: None,
+            fraction,
+            page: None,
+            total_pages: None,
+            chapter_title: None,
+            updated_at_ms: 1000,
+            device_id: "dev".into(),
+        };
+        assert_eq!(reading_status_from_remote(None), None);
+        assert_eq!(
+            reading_status_from_remote(Some(&remote(0.0))),
+            Some(R::Unread)
+        );
+        assert_eq!(
+            reading_status_from_remote(Some(&remote(0.65))),
+            Some(R::Reading { percent: 65 })
+        );
+        assert_eq!(
+            reading_status_from_remote(Some(&remote(1.0))),
+            Some(R::Finished)
+        );
+
+        // Manual Finished uploads 1.0 even if previous progress was 47%.
+        lib.set_progress(
+            &hash,
+            Progress {
+                fraction: 0.47,
+                locator: Locator::Text { offset: 10 },
+                updated: 200,
+                source: Some("aristotle".into()),
+                page: None,
+            },
+        );
+        lib.mark_status(&hash, Status::Finished, 300);
+        let finished_wire = record_from_book(lib.book(&hash).unwrap(), rel, "dev");
+        let finished_p = finished_wire.progress.as_ref().unwrap();
+        assert_eq!(finished_p.fraction, 1.0);
+        assert_eq!(finished_p.updated_at_ms, 300_000);
+
+        // Manual Unread emits a timestamped 0.0 reset signal that beats older remote 1.0.
+        lib.mark_status(&hash, Status::Unread, 400);
+        let unread_wire = record_from_book(lib.book(&hash).unwrap(), rel, "dev");
+        let unread_p = unread_wire.progress.as_ref().unwrap();
+        assert_eq!(unread_p.fraction, 0.0);
+        assert_eq!(unread_p.xpointer, None);
+        assert_eq!(unread_p.updated_at_ms, 400_000);
+
+        let older_remote_done = JianguoyunProgress {
+            updated_at_ms: 350_000,
+            ..remote(1.0)
+        };
+        let baseline_at_unread = BookSyncBaseline {
+            updated_at_ms: unread_p.updated_at_ms,
+            reader_page: Some(12),
+        };
+        assert!(!should_apply_remote_jianguoyun_progress(
+            Some(unread_p),
+            Some(baseline_at_unread),
+            Some(12),
+            &older_remote_done,
+            false
+        ));
+        // Explicit manual pull applies when no in-flight local change occurred.
+        assert!(should_apply_remote_jianguoyun_progress(
+            Some(unread_p),
+            Some(baseline_at_unread),
+            Some(12),
+            &older_remote_done,
+            true
+        ));
+        // Manual pull rejects stale remote when local advanced while the pull was in flight.
+        let earlier_baseline = BookSyncBaseline {
+            updated_at_ms: 300_000,
+            reader_page: Some(10),
+        };
+        assert!(!should_apply_remote_jianguoyun_progress(
+            Some(unread_p),
+            Some(earlier_baseline),
+            Some(12),
+            &older_remote_done,
+            true
+        ));
+        // Manual pull also guards same-second in-flight page turns via reader_page.
+        assert!(!should_apply_remote_jianguoyun_progress(
+            Some(unread_p),
+            Some(baseline_at_unread),
+            Some(13),
+            &older_remote_done,
+            true
+        ));
+        // Missing baseline conservatively falls back to decide_progress.
+        assert!(!should_apply_remote_jianguoyun_progress(
+            Some(unread_p),
+            None,
+            None,
+            &older_remote_done,
+            true
+        ));
+        // Newer remote progress applies both automatically and on manual pull even after in-flight turns.
+        let newer_remote = JianguoyunProgress {
+            updated_at_ms: 500_000,
+            ..remote(0.65)
+        };
+        assert!(should_apply_remote_jianguoyun_progress(
+            Some(unread_p),
+            Some(earlier_baseline),
+            Some(13),
+            &newer_remote,
+            false
+        ));
+        assert!(should_apply_remote_jianguoyun_progress(
+            Some(unread_p),
+            Some(earlier_baseline),
+            Some(13),
+            &newer_remote,
+            true
+        ));
+    }
+
+    #[test]
+    fn jianguoyun_undownloaded_book_can_pull_and_update_remote_shelf_cache() {
+        use ui_shelf::JianguoyunReadingStatus as R;
+
+        // Request planner allows pulls even without a local BookRecord, while blocking blind pushes.
+        assert_eq!(plan_jianguoyun_book_sync("", false, false, false), None);
+        assert_eq!(
+            plan_jianguoyun_book_sync("deadbeef", false, false, true),
+            None
+        );
+        assert_eq!(
+            plan_jianguoyun_book_sync("deadbeef", false, false, false),
+            Some(BookSyncMode::PullRemoteOnly)
+        );
+        assert_eq!(
+            plan_jianguoyun_book_sync("deadbeef", false, true, false),
+            Some(BookSyncMode::PullRemoteOnly)
+        );
+        assert_eq!(
+            plan_jianguoyun_book_sync("deadbeef", true, false, false),
+            Some(BookSyncMode::MergeAndSync)
+        );
+        assert_eq!(
+            plan_jianguoyun_book_sync("deadbeef", true, true, false),
+            Some(BookSyncMode::PullRemoteOnly)
+        );
+        assert_eq!(
+            plan_jianguoyun_book_sync("deadbeef", true, false, true),
+            Some(BookSyncMode::PushLocal)
+        );
+
+        // Un-downloaded book updates both in-memory entries and persisted shelf cache.
+        let dir = crate::testdir("jgy-undownloaded-remote-cache");
+        fs::create_dir_all(&dir).unwrap();
+        let config = JianguoyunConfig::official("anna@example.com", "pw");
+        let mut state = JianguoyunState::new();
+        state.set_listing(
+            &config,
+            "Books",
+            vec![RemoteEntry {
+                path: "/dav/Books/never-downloaded.epub".into(),
+                name: "never-downloaded.epub".into(),
+                is_dir: false,
+                size: 4096,
+                etag: None,
+                last_modified: None,
+                content_type: None,
+                format: Some("epub".into()),
+            }],
+            100,
+        );
+        assert_eq!(state.entries[0].reading, None);
+        assert!(state.downloads.is_empty());
+
+        let mut remote_record = JianguoyunBookSync::new("deadbeef", "Never Downloaded");
+        remote_record.remote_path = "/Books/never-downloaded.epub".into();
+        remote_record.progress = Some(JianguoyunProgress {
+            xpointer: None,
+            cfi: None,
+            fraction: 0.62,
+            page: None,
+            total_pages: None,
+            chapter_title: None,
+            updated_at_ms: 900_000,
+            device_id: "phone".into(),
+        });
+        assert!(state.apply_remote_record_cache(&dir, "deadbeef", &remote_record));
+        assert_eq!(state.entries[0].reading, Some(R::Reading { percent: 62 }));
+
+        let reloaded = load_cache(&cache_path(&dir));
+        assert_eq!(
+            reloaded.entries("Books")[0].reading,
+            Some(R::Reading { percent: 62 })
+        );
+
+        // Remote Finished (1.0) and Unread (0.0) also propagate to the un-downloaded cache.
+        remote_record.progress.as_mut().unwrap().fraction = 1.0;
+        assert!(state.apply_remote_record_cache(&dir, "deadbeef", &remote_record));
+        assert_eq!(state.entries[0].reading, Some(R::Finished));
+
+        remote_record.progress.as_mut().unwrap().fraction = 0.0;
+        assert!(state.apply_remote_record_cache(&dir, "deadbeef", &remote_record));
+        assert_eq!(state.entries[0].reading, Some(R::Unread));
+    }
+
+    #[test]
+    fn jianguoyun_author_resolution_and_subdirectory_search() {
+        use aristotle_library::{Library, ScanOptions};
+        use aristotle_ui::screens::library as ui_lib;
+        use aristotle_ui::screens::search::SearchIndex;
+
+        let dir = crate::testdir("jgy-author-search");
+        let books_dir = dir.join("books");
+        fs::create_dir_all(&books_dir).unwrap();
+        fs::write(
+            books_dir.join("hlm.txt"),
+            "书名：红楼梦\n作者：曹雪芹\n正文内容。\n",
+        )
+        .unwrap();
+        let mut lib = Library::open(dir.join("data")).unwrap();
+        lib.scan(&books_dir, &ScanOptions::default()).unwrap();
+        let hash = lib.books()[0].id.clone();
+
+        let config = endpoint("https://dav.jianguoyun.com/dav", "Books");
+        let mut state = JianguoyunState::new();
+        // Visit subdirectory first so it is cached.
+        state.set_listing(
+            &config,
+            "SciFi",
+            vec![RemoteEntry {
+                path: "/dav/Books/SciFi/三体 - 刘慈欣.epub".into(),
+                name: "三体 - 刘慈欣.epub".into(),
+                is_dir: false,
+                size: 2048,
+                etag: None,
+                last_modified: None,
+                content_type: None,
+                format: Some("epub".into()),
+            }],
+            100,
+        );
+        // Visit root directory containing a downloaded book + subfolder.
+        state.set_listing(
+            &config,
+            "",
+            vec![
+                RemoteEntry {
+                    path: "/dav/Books/SciFi".into(),
+                    name: "SciFi".into(),
+                    is_dir: true,
+                    size: 0,
+                    etag: None,
+                    last_modified: None,
+                    content_type: None,
+                    format: None,
+                },
+                RemoteEntry {
+                    path: "/dav/Books/红楼梦.epub".into(),
+                    name: "红楼梦.epub".into(),
+                    is_dir: false,
+                    size: 1024,
+                    etag: None,
+                    last_modified: None,
+                    content_type: None,
+                    format: Some("epub".into()),
+                },
+                RemoteEntry {
+                    path: "/dav/Books/余华/活着.epub".into(),
+                    name: "活着.epub".into(),
+                    is_dir: false,
+                    size: 512,
+                    etag: None,
+                    last_modified: None,
+                    content_type: None,
+                    format: Some("epub".into()),
+                },
+            ],
+            101,
+        );
+        state.record(lib.data_dir(), "红楼梦.epub", &hash);
+        assert!(state.sync_states(&lib));
+        state.save_cache(lib.data_dir());
+
+        // Cached author persists even if resolved against an empty library.
+        let empty_lib = Library::open(dir.join("empty-data")).unwrap();
+        let mut reloaded = JianguoyunState::new();
+        reloaded.reload_cache(lib.data_dir());
+        assert!(reloaded.show_cached(""));
+        assert_eq!(
+            reloaded.resolve_author("红楼梦.epub", "红楼梦.epub", &empty_lib),
+            "曹雪芹"
+        );
+        assert_eq!(
+            reloaded.resolve_author("SciFi/三体 - 刘慈欣.epub", "三体 - 刘慈欣.epub", &empty_lib),
+            "刘慈欣"
+        );
+        assert_eq!(
+            reloaded.resolve_author("余华/活着.epub", "活着.epub", &empty_lib),
+            "余华"
+        );
+
+        // Search candidates include both current dir and visited cached subdirectories.
+        let candidates = reloaded.search_candidates(&lib);
+        assert!(candidates.iter().any(|c| c.rel == "红楼梦.epub"));
+        assert!(candidates
+            .iter()
+            .any(|c| c.rel == "SciFi/三体 - 刘慈欣.epub"));
+
+        let ui_books: Vec<ui_lib::Book> = candidates
+            .iter()
+            .map(|c| ui_lib::Book::new(&c.name, &c.author, 0.0))
+            .collect();
+        let index = SearchIndex::build(&ui_books);
+        let match_rels = |q: &str| -> Vec<&str> {
+            index
+                .search(q)
+                .into_iter()
+                .map(|i| candidates[i].rel.as_str())
+                .collect()
+        };
+        assert_eq!(match_rels("曹雪芹"), vec!["红楼梦.epub"]);
+        assert_eq!(match_rels("caoxueqin"), vec!["红楼梦.epub"]);
+        assert_eq!(match_rels("cxq"), vec!["红楼梦.epub"]);
+        assert_eq!(match_rels("lcx"), vec!["SciFi/三体 - 刘慈欣.epub"]);
+        assert_eq!(match_rels("yh"), vec!["余华/活着.epub"]);
+    }
+
+    #[test]
+    fn jianguoyun_undownloaded_shelf_sync_end_to_end_with_mock_server() {
+        use aristotle_library::ScanOptions;
+        use inkread_core::jianguoyun::MockServer;
+        use ui_shelf::JianguoyunReadingStatus as R;
+
+        let dir = crate::testdir("jgy-undownloaded-e2e-mock");
+        let books_dir = dir.join("books");
+        fs::create_dir_all(&books_dir).unwrap();
+        fs::write(books_dir.join("downloaded.txt"), b"Downloaded book text.").unwrap();
+        let mut lib = Library::open(dir.join("data")).unwrap();
+        lib.scan(&books_dir, &ScanOptions::default()).unwrap();
+        let downloaded_hash = lib.books()[0].id.to_ascii_lowercase();
+
+        let reading_hash = "11111111111111111111111111111111";
+        let finished_hash = "22222222222222222222222222222222";
+        let other_hash = "33333333333333333333333333333333";
+
+        let server = MockServer::new();
+        let config = server.config();
+        let client = JianguoyunClient::new(config.clone(), server.clone());
+
+        let make_sync = |hash: &str, title: &str, remote_path: &str, fraction: f64| {
+            let mut rec = JianguoyunBookSync::new(hash, title);
+            rec.remote_path = remote_path.to_string();
+            rec.progress = Some(JianguoyunProgress {
+                xpointer: None,
+                cfi: None,
+                fraction,
+                page: None,
+                total_pages: None,
+                chapter_title: None,
+                updated_at_ms: 1_700_000_000_000,
+                device_id: "phone".into(),
+            });
+            rec
+        };
+
+        // Populate remote .moyue/sync/*.json records: one already downloaded,
+        // two undownloaded on the current shelf (one with relative remotePath,
+        // one with full /dav/... remotePath), and one unrelated book.
+        for (hash, rec) in [
+            (
+                downloaded_hash.as_str(),
+                make_sync(&downloaded_hash, "Downloaded", "/Books/downloaded.txt", 0.5),
+            ),
+            (
+                reading_hash,
+                make_sync(reading_hash, "Reading Remote", "/Books/reading.epub", 0.68),
+            ),
+            (
+                finished_hash,
+                make_sync(
+                    finished_hash,
+                    "Finished Remote",
+                    "/dav/Books/finished.epub",
+                    1.0,
+                ),
+            ),
+            (
+                other_hash,
+                make_sync(other_hash, "Other", "/Other/unlisted.epub", 0.42),
+            ),
+        ] {
+            server.add_file(
+                &format!(".moyue/sync/{hash}.json"),
+                serde_json::to_vec(&rec).unwrap(),
+            );
+        }
+
+        let mut state = JianguoyunState::new();
+        state.record(lib.data_dir(), "Books/downloaded.txt", &downloaded_hash);
+
+        // Folder-only listing should not schedule an undownloaded shelf sync.
+        state.set_listing(
+            &config,
+            "",
+            vec![RemoteEntry {
+                path: "/dav/Books".into(),
+                name: "Books".into(),
+                is_dir: true,
+                size: 0,
+                etag: None,
+                last_modified: None,
+                content_type: None,
+                format: None,
+            }],
+            100,
+        );
+        assert!(state.plan_undownloaded_shelf_sync(&lib).is_none());
+
+        // Listing with downloaded + undownloaded books plans a pull for undownloaded rows.
+        state.set_listing(
+            &config,
+            "Books",
+            vec![
+                RemoteEntry {
+                    path: "/dav/Books/downloaded.txt".into(),
+                    name: "downloaded.txt".into(),
+                    is_dir: false,
+                    size: 21,
+                    etag: None,
+                    last_modified: None,
+                    content_type: None,
+                    format: Some("txt".into()),
+                },
+                RemoteEntry {
+                    path: "/dav/Books/reading.epub".into(),
+                    name: "reading.epub".into(),
+                    is_dir: false,
+                    size: 4096,
+                    etag: None,
+                    last_modified: None,
+                    content_type: None,
+                    format: Some("epub".into()),
+                },
+                RemoteEntry {
+                    path: "/dav/Books/finished.epub".into(),
+                    name: "finished.epub".into(),
+                    is_dir: false,
+                    size: 8192,
+                    etag: None,
+                    last_modified: None,
+                    content_type: None,
+                    format: Some("epub".into()),
+                },
+            ],
+            101,
+        );
+        let plan = state.plan_undownloaded_shelf_sync(&lib).unwrap();
+        assert!(plan.undownloaded_rels.contains("Books/reading.epub"));
+        assert!(plan.undownloaded_rels.contains("Books/finished.epub"));
+        assert!(!plan.undownloaded_rels.contains("Books/downloaded.txt"));
+        assert!(plan.downloaded_hashes.contains(&downloaded_hash));
+
+        let token = state.begin_undownloaded_shelf_sync(&plan.undownloaded_known_hashes);
+        let records = pull_undownloaded_sync_records(&client, &plan).unwrap();
+        assert_eq!(records.len(), 2);
+
+        // Already-downloaded book hash must not be fetched via GET.
+        let downloaded_sync_path = format!("/dav/.moyue/sync/{downloaded_hash}.json");
+        assert!(server
+            .requests()
+            .iter()
+            .all(|req| !(req.method == "GET" && req.path == downloaded_sync_path)));
+
+        // Even if another book starts its own sync (advancing `sync_token`),
+        // the active shelf sync token remains valid for undownloaded books
+        // while rejecting stale/manual tokens.
+        state.sync_token = state.sync_token.wrapping_add(1);
+        state
+            .book_sync_tokens
+            .insert(downloaded_hash.clone(), state.sync_token);
+        assert!(state.accept_book_sync_token(reading_hash, token, false, false));
+        assert!(!state.accept_book_sync_token(reading_hash, token, true, false));
+        assert!(!state.accept_book_sync_token(&downloaded_hash, token, false, false));
+
+        for rec in &records {
+            assert!(state.apply_remote_record_cache(lib.data_dir(), &rec.book_hash, rec));
+        }
+
+        let reading_row = state
+            .entries
+            .iter()
+            .find(|e| e.path == "Books/reading.epub")
+            .unwrap();
+        assert_eq!(reading_row.reading, Some(R::Reading { percent: 68 }));
+        let finished_row = state
+            .entries
+            .iter()
+            .find(|e| e.path == "Books/finished.epub")
+            .unwrap();
+        assert_eq!(finished_row.reading, Some(R::Finished));
+
+        let reloaded = load_cache(&cache_path(lib.data_dir()));
+        let cached_entries = reloaded.entries("Books");
+        assert_eq!(
+            cached_entries
+                .iter()
+                .find(|e| e.path == "Books/reading.epub")
+                .unwrap()
+                .reading,
+            Some(R::Reading { percent: 68 })
+        );
+        assert_eq!(
+            cached_entries
+                .iter()
+                .find(|e| e.path == "Books/finished.epub")
+                .unwrap()
+                .reading,
+            Some(R::Finished)
+        );
+    }
+
+    #[test]
+    fn jianguoyun_on_listed_spawns_and_applies_undownloaded_book_sync() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        use aristotle_ui::geom::Screen as ScreenProfile;
+        use aristotle_ui::tree::{Kind, NodeId};
+        use ui_shelf::JianguoyunReadingStatus as R;
+
+        let dir = crate::testdir("jgy-on-listed-e2e");
+        let library = dir.join("library");
+        let root = dir.join("books");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&root).unwrap();
+
+        let book_hash = "0123456789abcdef0123456789abcdef";
+        let current_path = "Books/三体.epub";
+        let mut remote_rec = JianguoyunBookSync::new(book_hash, "三体");
+        remote_rec.remote_path = "/Old/三体.epub".into();
+        remote_rec.progress = Some(JianguoyunProgress {
+            xpointer: None,
+            cfi: None,
+            fraction: 0.74,
+            page: None,
+            total_pages: None,
+            chapter_title: None,
+            updated_at_ms: 1_700_000_123_000,
+            device_id: "phone".into(),
+        });
+        let record_json = serde_json::to_vec(&remote_rec).unwrap();
+        let propfind_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+             <D:multistatus xmlns:D=\"DAV:\">\
+               <D:response><D:href>/dav/.moyue/sync/</D:href>\
+                 <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>\
+                 <D:status>HTTP/1.1 200 OK</D:status></D:propstat>\
+               </D:response>\
+               <D:response><D:href>/dav/.moyue/sync/{book_hash}.json</D:href>\
+                 <D:propstat><D:prop><D:resourcetype/><D:getcontentlength>{}</D:getcontentlength></D:prop>\
+                 <D:status>HTTP/1.1 200 OK</D:status></D:propstat>\
+               </D:response>\
+             </D:multistatus>",
+            record_json.len()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve = move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut handled = 0;
+            while handled < 2 && Instant::now() < deadline {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => panic!("WebDAV accept failed: {error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                let io_timeout = Some(Duration::from_secs(1));
+                stream.set_read_timeout(io_timeout).unwrap();
+                stream.set_write_timeout(io_timeout).unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, content_type, body): (&str, &str, Vec<u8>) = if first_line
+                    .starts_with("PROPFIND /dav/.moyue/sync/")
+                {
+                    (
+                        "207 Multi-Status",
+                        "application/xml; charset=utf-8",
+                        propfind_xml.as_bytes().to_vec(),
+                    )
+                } else if first_line.starts_with(&format!("GET /dav/.moyue/sync/{book_hash}.json"))
+                {
+                    ("200 OK", "application/json", record_json.clone())
+                } else {
+                    ("404 Not Found", "text/plain", b"not found".to_vec())
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+                handled += 1;
+            }
+            handled
+        };
+
+        let profile = ScreenProfile::new(1072, 1448, 300).unwrap();
+        let prefs = crate::prefs::Prefs::default();
+        let args = crate::Args {
+            transition: None,
+            library: library.clone(),
+            root: root.clone(),
+            data: root.join(".aristotle"),
+            turn_mode: None,
+            night_method: None,
+            scan: false,
+            bench_open: None,
+            dicts: Vec::new(),
+            preview: None,
+            preview_size: None,
+            preview_density: profile.density,
+            open: None,
+            index_dicts: false,
+            test_clippings: None,
+            lang: None,
+            bundle: library.clone(),
+            accounts: library.join("accounts"),
+            fonts: library.join("fonts"),
+        };
+        let panel =
+            crate::panel::Panel::memory(profile.width, profile.height, crate::prefs::STOCK_TURN);
+        let mut app = crate::build_app(
+            &args,
+            panel,
+            prefs.clone(),
+            crate::start_dictionaries_with(&args, &prefs),
+            crate::powerd::Sleep::none(),
+            profile.density.dpi(),
+        )
+        .unwrap();
+
+        app.net.accounts.jianguoyun = Some(JianguoyunSettings::new(
+            format!("http://{addr}/dav/"),
+            "reader@example.com",
+            "app-password",
+            "",
+        ));
+        app.jianguoyun.current_dir = "Books".into();
+        app.jianguoyun.token = 1;
+        app.jianguoyun.loading = true;
+        app.show_jianguoyun_shelf(Refresh::Clean, 0).unwrap();
+        app.jianguoyun
+            .record(app.lib.data_dir(), current_path, book_hash);
+
+        // Simulate listing completion for an undownloaded book: this must spawn
+        // the background sync task that discovers and pulls .moyue/sync/<hash>.json.
+        let server_handle = std::thread::spawn(serve);
+        app.on_jianguoyun_listed(
+            1,
+            "Books".into(),
+            Ok(vec![RemoteEntry {
+                path: "/dav/Books/三体.epub".into(),
+                name: "三体.epub".into(),
+                is_dir: false,
+                size: 12345,
+                etag: None,
+                last_modified: None,
+                content_type: None,
+                format: Some("epub".into()),
+            }]),
+        )
+        .unwrap();
+        assert_eq!(app.jianguoyun.entries[0].reading, None);
+        assert!(app.jianguoyun.shelf_sync_token != 0);
+        let shelf_shows_progress = |app: &crate::App| {
+            let Screen::JianguoyunShelf(shelf) = &app.screen else {
+                panic!("expected the Jianguoyun shelf");
+            };
+            assert_eq!(shelf.rows.len(), 1);
+            let tree = &app.ui.tree;
+            let mut nodes: Vec<NodeId> = shelf.rows.clone();
+            while let Some(id) = nodes.pop() {
+                let node = tree.node(id);
+                if let Kind::Text { para, .. } = &node.kind {
+                    if para.spans.iter().any(|span| span.text.contains("74%")) {
+                        return true;
+                    }
+                }
+                nodes.extend_from_slice(&node.children);
+            }
+            false
+        };
+        assert!(!shelf_shows_progress(&app));
+
+        // Poll the spawned background task and feed its Done::JianguoyunBookSynced
+        // into on_jianguoyun_book_synced, exactly as the main loop does.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = false;
+        while Instant::now() < deadline {
+            for done in app.net.poll() {
+                if let Done::JianguoyunBookSynced {
+                    book,
+                    token,
+                    manual,
+                    push_only,
+                    result,
+                } = done
+                {
+                    app.on_jianguoyun_book_synced(book, token, manual, push_only, result)
+                        .unwrap();
+                    received = true;
+                }
+            }
+            if received {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            server_handle.join().unwrap(),
+            2,
+            "expected PROPFIND and GET"
+        );
+
+        assert!(
+            received,
+            "expected Done::JianguoyunBookSynced from shelf sync"
+        );
+        assert_eq!(
+            app.jianguoyun.entries[0].reading,
+            Some(R::Reading { percent: 74 })
+        );
+        let reloaded = load_cache(&cache_path(app.lib.data_dir()));
+        assert_eq!(
+            reloaded.entries("Books")[0].reading,
+            Some(R::Reading { percent: 74 })
+        );
+        assert!(shelf_shows_progress(&app));
     }
 }

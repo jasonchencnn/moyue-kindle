@@ -215,7 +215,7 @@ th {
 
 sup,
 sub {
-    font-size: 72%;
+    font-size: 58%;
     line-height: 0;
     -cr-hint: strut-confined;
 }
@@ -428,22 +428,137 @@ DocFragment[T~="duokan-page-fitwindow"] svg {
     break-before: avoid;
 }
 
-/* 多看文内注释图标：上标小图标（约占单字面积 1/4），放到文字右上方且不撑裂行距 */
-a.duokan-footnote {
+/* 多看 / 微信读书 / 豆瓣 / 掌阅 / EPUB3 文内注释标签与图标：
+ * 以 0.66rem（约 44% 字符面积）为中等字号默认基准，由引擎按真实物理字号（mm）
+ * 与屏幕 DPI 动态微调（小字号 ~0.74–0.76rem 保证清晰可辨，大字号收束至 ~0.56–0.60rem
+ * 且物理上限 3.10mm 避免硕大丑陋），上标排布、不撑裂行距，
+ * 并用 rem + min-width/height:0 屏蔽书内 CSS/行内 style/HTML 宽高属性与父级字号干扰。 */
+a.duokan-footnote,
+a[epub|type~="noteref"],
+a[role="doc-noteref"],
+a.qqreader-footnote,
+a.wr-footnote,
+a.ireader-footnote,
+a.zhangyue-footnote,
+a.reader_footer_note,
+a.footnote-ref,
+a.note-ref,
+a.noteref,
+a.footnote,
+a.footnote-link,
+a.fnref,
+a.fn,
+a.note,
+a.zhushi,
+a.zhu {
     text-decoration: none;
+    font-size: 66% !important;
+    vertical-align: super !important;
+    line-height: 0 !important;
     -cr-hint: noteref strut-confined;
 }
 
+a.duokan-footnote sup,
+a[epub|type~="noteref"] sup,
+a[role="doc-noteref"] sup,
+a.qqreader-footnote sup,
+a.wr-footnote sup,
+a.ireader-footnote sup,
+a.zhangyue-footnote sup,
+a.reader_footer_note sup,
+a.footnote-ref sup,
+a.note-ref sup,
+a.noteref sup,
+a.footnote sup,
+a.footnote-link sup,
+a.fnref sup,
+a.fn sup,
+a.note sup,
+a.zhushi sup,
+a.zhu sup {
+    font-size: 100% !important;
+    vertical-align: baseline !important;
+    line-height: 0 !important;
+}
+
 a.duokan-footnote img,
-img.duokan-footnote {
+a.duokan-footnote svg,
+span.duokan-footnote img,
+span.duokan-footnote svg,
+img.duokan-footnote,
+svg.duokan-footnote,
+a.qqreader-footnote img,
+a.qqreader-footnote svg,
+a.wr-footnote img,
+a.wr-footnote svg,
+a.ireader-footnote img,
+a.ireader-footnote svg,
+a.zhangyue-footnote img,
+a.zhangyue-footnote svg,
+a.reader_footer_note img,
+a.reader_footer_note svg,
+a[epub|type~="noteref"] img,
+a[epub|type~="noteref"] svg,
+a[role="doc-noteref"] img,
+a[role="doc-noteref"] svg,
+a.footnote-ref img,
+a.footnote-ref svg,
+a.note-ref img,
+a.note-ref svg,
+a.noteref img,
+a.noteref svg,
+a.footnote img,
+a.footnote svg,
+a.note img,
+a.note svg,
+a.fn img,
+a.fn svg,
+a.fnref img,
+a.fnref svg,
+a.footnote-link img,
+a.footnote-link svg,
+a.zhushi img,
+a.zhushi svg,
+a.zhu img,
+a.zhu svg,
+span.qqreader-footnote img,
+span.wr-footnote img,
+span.reader_footer_note img,
+span.footnote img,
+span.noteref img,
+sup img,
+sup svg,
+img.qqreader-footnote,
+img.wr-footnote,
+img.ireader-footnote,
+img.zhangyue-footnote,
+img.reader_footer_note,
+img.footnote,
+img.footnote-ref,
+img.noteref,
+img.note-ref,
+img.footnote-icon,
+img.footnote-img,
+img.note-icon,
+img.zhushi,
+img.zhu,
+img[alt="注"],
+img[alt="註"],
+img[alt="[注]"],
+img[alt="【注】"],
+img[alt="note"],
+img[alt="Note"],
+img[alt="footnote"] {
     display: inline !important;
-    height: 0.48em !important;
+    height: 0.66rem !important;
     width: auto !important;
-    max-height: 0.5em !important;
-    max-width: 0.5em !important;
+    min-height: 0 !important;
+    min-width: 0 !important;
+    max-height: 0.66rem !important;
+    max-width: 0.66rem !important;
     vertical-align: super !important;
-    margin-left: 0.04em !important;
-    margin-right: 0.06em !important;
+    margin-left: 0.04rem !important;
+    margin-right: 0.06rem !important;
     padding: 0 !important;
     border: 0 !important;
     -cr-hint: strut-confined;
@@ -468,46 +583,12 @@ div.duokan-footnote-content {
  * 7. 微信读书 / 豆瓣 / 掌阅 / EPUB3 精排规范定制适配
  * ------------------------------------------------------------------------- */
 
-a[epub|type~="noteref"],
-a[role="doc-noteref"],
-a.qqreader-footnote,
-a.wr-footnote,
-a.ireader-footnote,
-a.zhangyue-footnote,
-a.footnote-ref,
-a.noteref {
-    text-decoration: none;
-    -cr-hint: noteref strut-confined;
-}
-
-a.qqreader-footnote img,
-a.wr-footnote img,
-a.ireader-footnote img,
-a.zhangyue-footnote img,
-a[epub|type~="noteref"] img,
-a[role="doc-noteref"] img,
-a.footnote-ref img,
-a.noteref img {
-    display: inline !important;
-    height: 0.48em !important;
-    width: auto !important;
-    max-height: 0.5em !important;
-    max-width: 0.5em !important;
-    vertical-align: super !important;
-    margin-left: 0.04em !important;
-    margin-right: 0.06em !important;
-    padding: 0 !important;
-    border: 0 !important;
-    -cr-hint: strut-confined;
-}
-
-/* EPUB3 / 微信读书 / 掌阅等章尾或页尾脚注原文块：已收进弹窗，页面不再展示 */
+/* EPUB3 / 微信读书 / 掌阅等文内弹窗脚注原文块：已收进弹窗，章内不再重复展示。
+ * 注意：仅隐藏明确用于弹窗的 <aside epub:type="footnote"> / <aside role="doc-footnote">
+ * 与厂商专有弹窗容器，不隐藏通用 [role="doc-endnote"]/[role="doc-endnotes"] 等可能
+ * 通过目录直达阅读的独立尾注章节内容。 */
 aside[epub|type~="footnote"],
-aside[epub|type~="endnote"],
-aside[epub|type~="rearnote"],
-[role="doc-footnote"],
-[role="doc-endnote"],
-[role="doc-endnotes"],
+aside[role="doc-footnote"],
 .qqreader-footnote-content,
 .wr-footnote-content,
 .ireader-footnote-content,

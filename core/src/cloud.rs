@@ -70,6 +70,9 @@ pub struct CloudBook {
     pub format: String,
     /// Reading progress `[current_page, total_pages]` if available.
     pub progress: Option<(u32, u32)>,
+    /// Cloud reading status (`"unread"` / `"reading"` / `"finished"`), when reported by server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_status: Option<String>,
     /// Cover image checksum if available.
     pub cover_hash: Option<String>,
     /// Cloud file upload timestamp (ISO-8601).
@@ -430,6 +433,48 @@ pub fn resolve_book_file_key<T: HttpTransport>(
     )
 }
 
+/// Normalize Readest cloud reading progress using both `[current, total]` and
+/// `reading_status` (`"unread"` / `"reading"` / `"finished"`).
+///
+/// - Explicit `"unread"` clears any stale progress pair and returns `None`.
+/// - Explicit `"finished"` yields a completed pair (`total > 1`, `cur == total`),
+///   defaulting to `Some((100, 100))` when no valid completed page pair is present.
+/// - Placeholder/unpaginated pairs such as `(0, total)`, `(cur, 0)` or `(1, 1)`
+///   are **never** treated as finished unless `reading_status` is explicitly `"finished"`.
+/// - Explicit `"reading"` caps any `cur >= total` pair below 100% so an in-progress
+///   book is never displayed as finished.
+pub fn normalize_cloud_progress(
+    progress: Option<(u32, u32)>,
+    reading_status: Option<&str>,
+) -> Option<(u32, u32)> {
+    let status = reading_status
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    match status.as_deref() {
+        Some("unread") => None,
+        Some("finished") => match progress {
+            Some((cur, total)) if total > 1 && cur >= total => Some((total, total)),
+            _ => Some((100, 100)),
+        },
+        Some("reading") => match progress {
+            Some((cur, total)) if total > 1 && cur > 0 => {
+                if cur >= total {
+                    Some((99, 100))
+                } else {
+                    Some((cur, total))
+                }
+            }
+            _ => None,
+        },
+        _ => match progress {
+            Some((cur, total)) if total > 1 && cur > 0 => Some((cur.min(total), total)),
+            _ => None,
+        },
+    }
+}
+
 /// Filter out deleted and un-uploaded books, derive fallback `file_key`, mark `downloaded` status,
 /// and sort by most recently read (newest `updated_at` first, ties broken by title and hash).
 ///
@@ -487,6 +532,13 @@ pub fn filter_and_sort_cloud_books(
             StorageBackend::R2,
         );
         let downloaded = local.contains(&b.book_hash.to_ascii_lowercase());
+        let reading_status = b
+            .reading_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let progress = normalize_cloud_progress(b.progress, reading_status.as_deref());
 
         cloud_books.push(CloudBook {
             book_hash: b.book_hash.clone(),
@@ -494,7 +546,8 @@ pub fn filter_and_sort_cloud_books(
             source_title: b.source_title.clone(),
             author: b.author.clone(),
             format: b.format.clone(),
-            progress: b.progress,
+            progress,
+            reading_status,
             cover_hash: b.cover_hash.clone(),
             uploaded_at: b.uploaded_at.clone(),
             deleted_at: b.deleted_at.clone(),
@@ -1094,6 +1147,7 @@ mod tests {
             author: "Jane Austen".to_string(),
             format: "EPUB".to_string(),
             progress: None,
+            reading_status: None,
             cover_hash: None,
             uploaded_at: Some("2026-11-05T12:00:00.000Z".to_string()),
             deleted_at: None,
@@ -1231,6 +1285,7 @@ mod tests {
             author: "Tester".to_string(),
             format: "EPUB".to_string(),
             progress: None,
+            reading_status: None,
             cover_hash: None,
             uploaded_at: Some("2026-11-05T12:00:00.000Z".to_string()),
             deleted_at: None,
@@ -1544,5 +1599,85 @@ mod tests {
         assert_eq!(format_to_extension("EPUB"), "epub");
         assert_eq!(format_to_extension("FB2"), "fb2");
         assert_eq!(format_to_extension("FBZ"), "fbz");
+    }
+
+    #[test]
+    fn test_normalize_cloud_progress_avoids_false_finished() {
+        // Unread / zero / placeholder (1, 1) must never look finished.
+        assert_eq!(normalize_cloud_progress(None, None), None);
+        assert_eq!(normalize_cloud_progress(Some((0, 100)), None), None);
+        assert_eq!(normalize_cloud_progress(Some((1, 1)), None), None);
+        assert_eq!(
+            normalize_cloud_progress(Some((1, 1)), Some("reading")),
+            None
+        );
+        assert_eq!(
+            normalize_cloud_progress(Some((100, 100)), Some("unread")),
+            None
+        );
+
+        // In-progress 1%..=99%.
+        assert_eq!(
+            normalize_cloud_progress(Some((43, 100)), None),
+            Some((43, 100))
+        );
+        assert_eq!(
+            normalize_cloud_progress(Some((100, 100)), Some("reading")),
+            Some((99, 100))
+        );
+
+        // Truly finished.
+        assert_eq!(
+            normalize_cloud_progress(Some((100, 100)), None),
+            Some((100, 100))
+        );
+        assert_eq!(
+            normalize_cloud_progress(None, Some("finished")),
+            Some((100, 100))
+        );
+        assert_eq!(
+            normalize_cloud_progress(Some((1, 1)), Some("finished")),
+            Some((100, 100))
+        );
+    }
+
+    #[test]
+    fn test_filter_and_sort_cloud_books_respects_reading_status_and_1_of_1() {
+        let make = |hash: &str, progress: Option<(u32, u32)>, status: Option<&str>| DbBook {
+            user_id: Some("u1".into()),
+            book_hash: hash.into(),
+            title: hash.into(),
+            format: "EPUB".into(),
+            progress,
+            reading_status: status.map(str::to_string),
+            uploaded_at: Some("2026-11-10T00:00:00Z".into()),
+            ..DbBook::default()
+        };
+        let rows = vec![
+            make("a_placeholder", Some((1, 1)), None),
+            make("b_explicit_unread", Some((100, 100)), Some("unread")),
+            make("c_reading", Some((35, 100)), Some("reading")),
+            make("d_finished_status", None, Some("finished")),
+            make("e_finished_pages", Some((200, 200)), None),
+        ];
+        let list = filter_and_sort_cloud_books(&rows, Some("u1"), &HashSet::new()).unwrap();
+        let by_hash = |h: &str| list.iter().find(|b| b.book_hash == h).unwrap();
+        assert_eq!(by_hash("a_placeholder").progress, None);
+        assert_eq!(by_hash("b_explicit_unread").progress, None);
+        assert_eq!(
+            by_hash("b_explicit_unread").reading_status.as_deref(),
+            Some("unread")
+        );
+        assert_eq!(by_hash("c_reading").progress, Some((35, 100)));
+        assert_eq!(
+            by_hash("c_reading").reading_status.as_deref(),
+            Some("reading")
+        );
+        assert_eq!(by_hash("d_finished_status").progress, Some((100, 100)));
+        assert_eq!(
+            by_hash("d_finished_status").reading_status.as_deref(),
+            Some("finished")
+        );
+        assert_eq!(by_hash("e_finished_pages").progress, Some((200, 200)));
     }
 }

@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The status bar at the top of the screens: the slogan on the left, the
 //! loading area in the middle and the wireless link with the battery on
-//! the right.
+//! the right, alongside the quick controls button.
 //!
-//! The bar is built once, when the screen is built. What changes while the
-//! screen is up is the loading area in the middle: [`Loading`] says what is
-//! loading and how far it has come, and [`set_loading`] writes it into the
-//! tree. The area is empty while nothing loads, and the slogan and the
-//! battery never move: the area stands in the room they leave.
+//! The bar is built with its screen. The Wi-Fi icon and loading area can be
+//! updated in place. The loading area is empty while nothing loads and
+//! stands in the room left by the slogan and battery.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use crate::geom::{Rect, Size};
+use crate::geom::{Insets, Rect, Size, MIN_TARGET};
 use crate::icons::Icon;
 use crate::text::{Align, Paragraph, TextStyle};
 use crate::theme::INK;
@@ -19,8 +17,82 @@ use crate::tree::{Constraints, Cross, Kind, Node, NodeId, PaintCx, Refresh, Tree
 use crate::widgets::{Battery, ProgressBar};
 
 use aristotle_i18n::{tr, Msg};
+use aristotle_screen::WifiBadge;
+
+/// Actions sent by the global status bar.
+pub mod action {
+    use crate::tree::ActionId;
+
+    /// Open the global quick controls.
+    // Keep global chrome below the Wi-Fi screen's dynamic row actions.
+    pub const QUICK_PANEL: ActionId = 99;
+}
 
 static SHOW_BATTERY_PCT: AtomicBool = AtomicBool::new(true);
+/// Encoded global top-bar wireless badge:
+/// 0..=4 = Connected (3 is the preview default), 5 = Disconnected,
+/// 6 = Off, 7 = Airplane.
+static WIFI_BADGE: AtomicU8 = AtomicU8::new(3);
+
+/// Set the wireless badge shown in the global top status bar.
+pub fn set_wifi_badge(badge: WifiBadge) {
+    let code = match badge {
+        WifiBadge::Connected { signal } => signal.min(4),
+        WifiBadge::Disconnected => 5,
+        WifiBadge::Off => 6,
+        WifiBadge::Airplane => 7,
+    };
+    WIFI_BADGE.store(code, Ordering::Relaxed);
+}
+
+/// Current wireless badge shown in the global top status bar.
+pub fn wifi_badge() -> WifiBadge {
+    match WIFI_BADGE.load(Ordering::Relaxed) {
+        5 => WifiBadge::Disconnected,
+        6 => WifiBadge::Off,
+        7 => WifiBadge::Airplane,
+        signal => WifiBadge::Connected { signal },
+    }
+}
+
+/// Icon corresponding to a [`WifiBadge`] in the top status bar.
+pub fn wifi_badge_icon(badge: WifiBadge) -> Icon {
+    match badge {
+        WifiBadge::Airplane => Icon::Airplane,
+        WifiBadge::Off | WifiBadge::Disconnected => Icon::WifiOff,
+        WifiBadge::Connected { .. } => Icon::Wifi,
+    }
+}
+
+struct WifiIndicator(Icon);
+
+impl Widget for WifiIndicator {
+    fn measure(&mut self, c: Constraints, text: &mut crate::text::TextEngine) -> Size {
+        let size = text.density().px(32);
+        c.constrain(Size::new(size, size))
+    }
+
+    fn paint(&self, rect: Rect, cx: &mut PaintCx) {
+        crate::icons::draw(cx.painter, self.0, rect, INK, 0.0);
+    }
+}
+
+/// Update Wi-Fi indicators in an existing UI tree and mark changed icons for repaint.
+pub fn update_wifi_badge(tree: &mut Tree, badge: WifiBadge) -> bool {
+    let icon = wifi_badge_icon(badge);
+    let mut changed = false;
+    for i in 0..tree.len() as u32 {
+        let id = NodeId(i);
+        if let Some(indicator) = tree.widget_mut::<WifiIndicator>(id) {
+            if indicator.0 != icon {
+                indicator.0 = icon;
+                tree.invalidate(id, Refresh::Auto);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
 
 /// Set whether the global top status bar displays the numeric battery
 /// percentage alongside the battery icon.
@@ -34,8 +106,7 @@ pub fn show_battery_pct() -> bool {
     SHOW_BATTERY_PCT.load(Ordering::Relaxed)
 }
 
-/// The height of the status bar, in reference pixels: the prototype's
-/// 88 px band, with the slogan, the loading area and the battery in it.
+/// The height of the status bar in reference pixels.
 pub const STATUS_H: i32 = 88;
 
 /// The gap between the line of text and the bar under it.
@@ -273,10 +344,15 @@ pub fn status_bar_with_pct(
     // The middle: the loading area, empty while nothing loads.
     let loading = loading_area(t, small);
 
-    // The right: the wireless link, optional percentage label, and battery icon.
-    let mut right_nodes = Vec::new();
+    // Keep the battery at the right edge and the button available even without battery data.
+    let button = crate::screens::icon_button(t, Icon::PullDown, 34, action::QUICK_PANEL);
+    let button = t.fixed(Some(MIN_TARGET), Some(MIN_TARGET), Some(button));
+    // The button's hit area extends below the band without shifting the
+    // visual layout of the rest of the screen.
+    let quick = t.pad(Insets::new(0, 0, STATUS_H - MIN_TARGET, 0), button);
+    let mut right_nodes = vec![quick];
     if let Some(level) = line.battery {
-        let wifi = t.icon(Icon::Wifi, 32, INK);
+        let wifi = t.custom(WifiIndicator(wifi_badge_icon(wifi_badge())));
         let bat = t.custom(Battery {
             level,
             charging: line.charging,
@@ -298,7 +374,13 @@ pub fn status_bar_with_pct(
         Node::new(Kind::Align { x: 0.5, y: 0.5 }).flex(1),
         [loading.area],
     );
-    let row = t.add(Node::row(0).cross(Cross::Center), [left_row, middle, right]);
+    // Measure the right group before the left and loading area so a narrow
+    // screen cannot let the slogan squeeze the button or battery.
+    let left_and_middle = t.add(
+        Node::row(0).cross(Cross::Center).flex(1),
+        [left_row, middle],
+    );
+    let row = t.add(Node::row(0).cross(Cross::Center), [left_and_middle, right]);
     let root = t.fixed(None, Some(STATUS_H), Some(row));
     StatusBar {
         root,
@@ -571,6 +653,87 @@ mod tests {
         assert!(track.w > 0 && track.h > 0, "the bar is there");
         // The words stand above the bar, in the same column.
         assert!(line.bottom() <= track.y, "the words are above the bar");
+    }
+
+    #[test]
+    fn wifi_badge_repaints_an_existing_status_bar() {
+        let (mut tree, bar) = bar(Left::Slogan);
+        let root = tree.add(Node::column(0).cross(Cross::Stretch), [bar.root]);
+        tree.set_root(root);
+        let mut ui = crate::ui::Ui::new(tree, TextEngine::new(fonts()), 1072, 1448);
+        update_wifi_badge(&mut ui.tree, WifiBadge::Connected { signal: 4 });
+        ui.render();
+
+        for badge in [
+            WifiBadge::Disconnected,
+            WifiBadge::Connected { signal: 0 },
+            WifiBadge::Airplane,
+        ] {
+            assert!(update_wifi_badge(&mut ui.tree, badge));
+            let before = ui.screen().pixels.clone();
+            let damage = ui.render();
+            assert!(!damage.is_empty());
+            let status_end = ui.tree.rect(bar.root).bottom();
+            assert!(damage.iter().all(|d| d.rect.bottom() <= status_end));
+            assert_ne!(ui.screen().pixels, before);
+        }
+        assert!(!update_wifi_badge(&mut ui.tree, WifiBadge::Airplane));
+        assert!(ui.render().is_empty());
+    }
+
+    #[test]
+    fn zero_signal_still_uses_the_connected_icon() {
+        assert_eq!(
+            wifi_badge_icon(WifiBadge::Connected { signal: 0 }),
+            Icon::Wifi
+        );
+        assert_eq!(wifi_badge_icon(WifiBadge::Disconnected), Icon::WifiOff);
+    }
+
+    #[test]
+    fn quick_controls_keep_a_nine_mm_target_with_or_without_battery() {
+        use crate::geom::{min_target, Screen};
+        use crate::tree::Hit;
+
+        for (w, h, dpi) in [
+            (600, 800, 167),
+            (758, 1024, 212),
+            (1264, 1680, 300),
+            (600, 800, 300),
+        ] {
+            let profile = Screen::new(w, h, dpi).unwrap();
+            let style = Styles::new(FamilyId(0))
+                .with_density(profile.density)
+                .font_xs();
+            for battery in [Some(0.82), None] {
+                let mut tree = Tree::new();
+                let status = StatusLine { battery, ..line() };
+                let bar =
+                    status_bar_with_pct(&mut tree, &style, &status, Left::TimeAndSlogan, true);
+                let root = tree.add(Node::column(0).cross(Cross::Stretch), [bar.root]);
+                tree.set_root(root);
+                let mut ui = crate::ui::Ui::with_screen(tree, TextEngine::new(fonts()), profile);
+                ui.render();
+
+                let quick = (0..ui.tree.len() as u32)
+                    .map(NodeId)
+                    .find(|&node| ui.tree.action(node) == Some(action::QUICK_PANEL))
+                    .unwrap();
+                let min = min_target(profile.density);
+                let target = ui.tree.rect(quick);
+                assert!(target.w >= min && target.h >= min);
+                assert!(
+                    ui.bounds().contains_rect(&target),
+                    "{w}x{h}/{dpi}: {target:?}"
+                );
+                for x in [target.x, target.right() - 1] {
+                    for y in [target.y, target.bottom() - 1] {
+                        let hit = ui.tree.hit(crate::geom::Point { x, y });
+                        assert!(matches!(hit, Hit::Target(node) if node == quick));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

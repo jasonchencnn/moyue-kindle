@@ -29,7 +29,20 @@ pub mod action {
     pub const CONFIRM_DELETE: ActionId = 504;
     /// Go back to the menu.
     pub const BACK_TO_MENU: ActionId = 505;
+    /// Open the custom-shelf membership picker for this book.
+    pub const SHELVES: ActionId = 506;
+    /// Create a new custom shelf directly from the book actions sheet.
+    pub const CREATE_SHELF: ActionId = 507;
+    /// Previous page of shelves inside the shelf picker step.
+    pub const SHELVES_PREV: ActionId = 508;
+    /// Next page of shelves inside the shelf picker step.
+    pub const SHELVES_NEXT: ActionId = 509;
+    /// `TOGGLE_SHELF_BASE + i` toggles membership in the `i`-th shelf of the current list.
+    pub const TOGGLE_SHELF_BASE: ActionId = 520;
 }
+
+/// How many custom shelves are shown per page inside [`ActionStep::Shelves`].
+pub const SHELVES_PER_PAGE: usize = 4;
 
 /// Which part of the sheet is on the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +53,17 @@ pub enum ActionStep {
     Details,
     /// The question before the local file is deleted.
     ConfirmDelete,
+    /// Add or remove this book from user-defined custom shelves.
+    Shelves,
+}
+
+/// One custom shelf entry shown in [`ActionStep::Shelves`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookShelfChoice {
+    pub id: String,
+    pub name: String,
+    pub book_count: usize,
+    pub contains: bool,
 }
 
 /// What the sheet says about the book.
@@ -122,6 +146,29 @@ pub fn build_book_actions(
     info: &BookActionInfo,
     step: ActionStep,
 ) -> ActionsSheet {
+    build_book_actions_inner(t, s, info, step, None, 0)
+}
+
+/// Builds the sheet with custom-shelf management enabled ("Add to / Remove from Shelf").
+pub fn build_book_actions_with_shelves(
+    t: &mut Tree,
+    s: &Styles,
+    info: &BookActionInfo,
+    step: ActionStep,
+    shelves: &[BookShelfChoice],
+    shelves_page: usize,
+) -> ActionsSheet {
+    build_book_actions_inner(t, s, info, step, Some(shelves), shelves_page)
+}
+
+fn build_book_actions_inner(
+    t: &mut Tree,
+    s: &Styles,
+    info: &BookActionInfo,
+    step: ActionStep,
+    shelves: Option<&[BookShelfChoice]>,
+    shelves_page: usize,
+) -> ActionsSheet {
     let content = t.add(Node::column(0).cross(Cross::Stretch), []);
     let padded = t.pad(Insets::new(28, 88, 40, 88), content);
     // The sheet's top corners are rounded; the bottom ones run into the
@@ -136,7 +183,7 @@ pub fn build_book_actions(
     );
     let root = t.add(Node::column(0), [shield, sheet]);
     let actions = ActionsSheet { root, content };
-    set_book_actions(t, s, &actions, info, step);
+    set_book_actions_inner(t, s, &actions, info, step, shelves, shelves_page);
     actions
 }
 
@@ -148,12 +195,39 @@ pub fn set_book_actions(
     info: &BookActionInfo,
     step: ActionStep,
 ) {
+    set_book_actions_inner(t, s, actions, info, step, None, 0);
+}
+
+/// Fills the sheet with the header and the actions of one step, including the
+/// custom-shelf action and shelf picker step.
+pub fn set_book_actions_with_shelves(
+    t: &mut Tree,
+    s: &Styles,
+    actions: &ActionsSheet,
+    info: &BookActionInfo,
+    step: ActionStep,
+    shelves: &[BookShelfChoice],
+    shelves_page: usize,
+) {
+    set_book_actions_inner(t, s, actions, info, step, Some(shelves), shelves_page);
+}
+
+fn set_book_actions_inner(
+    t: &mut Tree,
+    s: &Styles,
+    actions: &ActionsSheet,
+    info: &BookActionInfo,
+    step: ActionStep,
+    shelves: Option<&[BookShelfChoice]>,
+    shelves_page: usize,
+) {
     let header = header_block(t, s, info, chip_title(step));
     let gap = t.gap(1, 24);
     let body = match step {
-        ActionStep::Menu => menu_block(t, s, info),
+        ActionStep::Menu => menu_block(t, s, info, shelves.is_some()),
         ActionStep::Details => details_block(t, s, info),
         ActionStep::ConfirmDelete => confirm_block(t, s, info),
+        ActionStep::Shelves => shelves_block(t, s, shelves.unwrap_or(&[]), shelves_page),
     };
     t.set_children(actions.content, vec![header, gap, body]);
 }
@@ -163,6 +237,7 @@ fn chip_title(step: ActionStep) -> &'static str {
     match step {
         ActionStep::Menu | ActionStep::ConfirmDelete => tr(Msg::LibraryActionMenuTitle),
         ActionStep::Details => tr(Msg::LibraryDetailsTitle),
+        ActionStep::Shelves => tr(Msg::LibraryActionShelvesTitle),
     }
 }
 
@@ -208,8 +283,8 @@ fn header_block(t: &mut Tree, s: &Styles, info: &BookActionInfo, chip: &str) -> 
     t.add(Node::row(28).cross(Cross::Start), [cover, words])
 }
 
-/// The actions: the details, the read mark and the deletion.
-fn menu_block(t: &mut Tree, s: &Styles, info: &BookActionInfo) -> NodeId {
+/// The actions: the details, the read mark, custom shelves and the deletion.
+fn menu_block(t: &mut Tree, s: &Styles, info: &BookActionInfo, with_shelves: bool) -> NodeId {
     let details = action_row(
         t,
         s,
@@ -235,10 +310,20 @@ fn menu_block(t: &mut Tree, s: &Styles, info: &BookActionInfo) -> NodeId {
         true,
     );
 
-    let rows = t.add(
-        Node::column(0).cross(Cross::Stretch),
-        [details, mark, delete],
-    );
+    let mut row_items = vec![details, mark];
+    if with_shelves {
+        row_items.push(action_row(
+            t,
+            s,
+            Icon::Library,
+            tr(Msg::LibraryActionShelves),
+            action::SHELVES,
+            false,
+        ));
+    }
+    row_items.push(delete);
+
+    let rows = t.add(Node::column(0).cross(Cross::Stretch), row_items);
     let rows = t.pad(Insets::new(8, 24, 8, 24), rows);
     let card = t.add(Node::column(0).bg(PAPER).border(0, PAPER, 24), [rows]);
 
@@ -246,6 +331,115 @@ fn menu_block(t: &mut Tree, s: &Styles, info: &BookActionInfo) -> NodeId {
     let gap = t.gap(1, 24);
 
     t.add(Node::column(0).cross(Cross::Stretch), [card, gap, cancel])
+}
+
+/// Custom shelf membership picker step: toggle which shelves contain this book.
+fn shelves_block(
+    t: &mut Tree,
+    s: &Styles,
+    shelves: &[BookShelfChoice],
+    shelves_page: usize,
+) -> NodeId {
+    let mut row_nodes = Vec::new();
+    let total_pages = shelves.len().div_ceil(SHELVES_PER_PAGE).max(1);
+    let page = shelves_page.min(total_pages - 1);
+
+    if shelves.is_empty() {
+        let mut p = Paragraph::plain(
+            tr(Msg::LibraryActionShelvesEmpty),
+            s.ui().gray(INK_2),
+            Align::Center,
+        );
+        p.style.max_lines = Some(2);
+        let empty = t.text(p);
+        row_nodes.push(t.pad(Insets::vh(28, 12), empty));
+    } else {
+        let start = page * SHELVES_PER_PAGE;
+        let end = (start + SHELVES_PER_PAGE).min(shelves.len());
+        for (idx, shelf) in shelves.iter().enumerate().skip(start).take(end - start) {
+            if idx > start {
+                row_nodes.push(t.rule(2, RULE));
+            }
+            let check_box = if shelf.contains {
+                let tick = t.icon(Icon::Check, 36, PAPER);
+                let box_ = t.add(
+                    Node::new(Kind::Align { x: 0.5, y: 0.5 })
+                        .bg(INK)
+                        .border(2, INK, 12),
+                    [tick],
+                );
+                t.fixed(Some(56), Some(56), Some(box_))
+            } else {
+                let box_ = t.add(Node::column(0).bg(PAPER).border(2, INK, 12), []);
+                t.fixed(Some(56), Some(56), Some(box_))
+            };
+
+            let mut np = Paragraph::plain(&shelf.name, s.item_regular(), Align::Left);
+            np.style.max_lines = Some(1);
+            let name = t.text(np);
+            let name_col = t.add(Node::column(0).flex(1), [name]);
+
+            let count_str = super::library::books_label(shelf.book_count);
+            let count = t.label(&count_str, s.ui().gray(INK_2));
+
+            let row = t.add(
+                Node::row(20).cross(Cross::Center),
+                [check_box, name_col, count],
+            );
+            let row = t.pad(Insets::new(14, 0, 14, 0), row);
+            row_nodes.push(
+                t.add(
+                    Node::new(Kind::Fixed {
+                        w: None,
+                        h: Some(96),
+                    })
+                    .action(action::TOGGLE_SHELF_BASE + idx as ActionId)
+                    .feedback(Feedback::Invert),
+                    [row],
+                ),
+            );
+        }
+
+        if total_pages > 1 {
+            row_nodes.push(t.rule(2, RULE));
+            let prev_btn = pill(t, s, "<", action::SHELVES_PREV, false);
+            let prev_wrap = t.add(Node::column(0).flex(1), [prev_btn]);
+            let page_lbl = t.label(
+                &super::library::page_of(page + 1, total_pages),
+                s.ui().gray(INK_2),
+            );
+            let next_btn = pill(t, s, ">", action::SHELVES_NEXT, false);
+            let next_wrap = t.add(Node::column(0).flex(1), [next_btn]);
+            let pager = t.add(
+                Node::row(16).cross(Cross::Center),
+                [prev_wrap, page_lbl, next_wrap],
+            );
+            row_nodes.push(t.pad(Insets::vh(12, 0), pager));
+        }
+    }
+
+    let rows = t.add(Node::column(0).cross(Cross::Stretch), row_nodes);
+    let rows = t.pad(Insets::new(8, 24, 8, 24), rows);
+    let card = t.add(Node::column(0).bg(PAPER).border(0, PAPER, 24), [rows]);
+
+    let back = pill(t, s, tr(Msg::CommonBack), action::BACK_TO_MENU, false);
+    let create = pill(
+        t,
+        s,
+        tr(Msg::LibraryShelfCreate),
+        action::CREATE_SHELF,
+        true,
+    );
+    let back_col = t.add(Node::column(0).flex(1), [back]);
+    let create_col = t.add(Node::column(0).flex(1), [create]);
+    let btn_gap = t.gap(24, 1);
+    let buttons = t.add(
+        Node::row(0).cross(Cross::Center),
+        [back_col, btn_gap, create_col],
+    );
+
+    let gap = t.gap(1, 24);
+    t.add(Node::column(0).cross(Cross::Stretch), [card, gap, buttons])
 }
 
 /// One action: an icon in a box and its name.
@@ -484,5 +678,51 @@ mod tests {
         let unread = i.summary();
         assert!(unread.starts_with("EPUB · 2.4 MB · "), "{unread}");
         assert!(!unread.contains("68%"), "{unread}");
+    }
+
+    #[test]
+    fn menu_with_shelves_offers_shelves_entry_and_picker_step() {
+        let mut t = Tree::new();
+        let s = Styles::new(FamilyId(0));
+        let shelves = vec![
+            BookShelfChoice {
+                id: "s1".into(),
+                name: "历史".into(),
+                book_count: 3,
+                contains: true,
+            },
+            BookShelfChoice {
+                id: "s2".into(),
+                name: "科幻".into(),
+                book_count: 1,
+                contains: false,
+            },
+        ];
+        let sheet =
+            build_book_actions_with_shelves(&mut t, &s, &info(), ActionStep::Menu, &shelves, 0);
+        let mut got = Vec::new();
+        actions_of(&t, sheet.content, &mut got);
+        assert!(got.contains(&action::SHELVES), "{got:?}");
+
+        set_book_actions_with_shelves(
+            &mut t,
+            &s,
+            &sheet,
+            &info(),
+            ActionStep::Shelves,
+            &shelves,
+            0,
+        );
+        let mut got_shelves = Vec::new();
+        actions_of(&t, sheet.content, &mut got_shelves);
+        assert_eq!(
+            got_shelves,
+            vec![
+                action::TOGGLE_SHELF_BASE,
+                action::TOGGLE_SHELF_BASE + 1,
+                action::BACK_TO_MENU,
+                action::CREATE_SHELF,
+            ]
+        );
     }
 }

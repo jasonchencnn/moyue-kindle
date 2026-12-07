@@ -29,9 +29,11 @@
 #   source  The corresponding source of a release: the files of HEAD,
 #           third_party/plato at the commit HEAD records, the reading
 #           engine (when this tree has one: the engine crate, crengine-ng's
-#           sources and the four C libraries it needs), and REVISION,
+#           sources and its C library dependencies), and REVISION,
 #           C-SOURCES.txt and ENGINE-SOURCES.txt at the top. Default FILE:
 #           $ARISTOTLE_CACHE/dist/$PRODUCT-$VERSION-source.tar.gz
+#           SOURCE_WORKTREE=1 packages the current build source, including
+#           nonignored untracked files and the patched engine dependencies.
 #   version Prints VERSION.
 #
 # VERSION is workspace.package.version in Cargo.toml. PRODUCT is the release
@@ -86,6 +88,8 @@ lay_out() {
     if [ -d "$1/aristotle" ]; then
         cp "$REPO/device/app/moyue-icon.png" "$1/aristotle/moyue-icon.png"
         chmod 644 "$1/aristotle/moyue-icon.png"
+        cp "$REPO/device/app/moyue-entry.sh" "$1/aristotle/moyue-entry.sh"
+        chmod 755 "$1/aristotle/moyue-entry.sh"
         printf '%s\n' "$VERSION" > "$1/aristotle/VERSION"
     fi
 }
@@ -93,6 +97,26 @@ lay_out() {
 work() {
     WORK=$(mktemp -d "$TMPDIR/package.XXXXXX")
     trap 'rm -rf "$WORK"' EXIT
+}
+
+copy_worktree() {
+    python3 - "$@" <<'EOF'
+import os, shutil, subprocess, sys
+from pathlib import Path
+
+root, dest = map(Path, sys.argv[1:3])
+files = subprocess.check_output(
+    ["git", "-C", root, "ls-files", "-z", "--cached", "--others",
+     "--exclude-standard", "--", *sys.argv[3:]]
+)
+for name in set(files.split(b"\0")) - {b""}:
+    rel = Path(os.fsdecode(name))
+    source = root / rel
+    if source.is_file():
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+EOF
 }
 
 case ${1:-} in
@@ -184,6 +208,7 @@ EOF
         OUT=${2:-$ARISTOTLE_CACHE/dist/$PRODUCT-$VERSION-source.tar.gz}
         mkdir -p "$(dirname "$OUT")"
         P=$PRODUCT-$VERSION
+        SOURCE_WORKTREE=${SOURCE_WORKTREE:-0}
         COMMIT=$(git -C "$REPO" rev-parse HEAD)
         # Where this tree sits in its repository: the root of Aristotle's own
         # repository, a subtree in the readest repository. Git's paths are
@@ -197,11 +222,20 @@ EOF
         fi
         PLATO=$(git -C "$REPO" rev-parse "$PLATO_REF")
         TAG=$(git -C "$REPO" describe --tags --exact-match HEAD 2>/dev/null || true)
+        if [ "$SOURCE_WORKTREE" = 1 ]; then
+            [ -f "$REPO/third_party/plato/crates/core/Cargo.toml" ] || {
+                echo "third_party/plato is not checked out" >&2
+                exit 1
+            }
+            PLATO=$(git -C "$REPO/third_party/plato" rev-parse HEAD)
+            TAG=
+        fi
         git -C "$REPO/third_party/plato" cat-file -e "$PLATO^{commit}" 2>/dev/null || {
             echo "third_party/plato lacks commit $PLATO; run: git submodule update --init" >&2
             exit 1
         }
-        if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
+        if [ "$SOURCE_WORKTREE" != 1 ] &&
+           [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
             echo "note: uncommitted changes are not in the tarball; it packs HEAD ($COMMIT)" >&2
         fi
         work
@@ -218,21 +252,34 @@ EOF
         # build, but leave out documentation media and test data.
         if [ -z "$TREE" ]; then
             PLATO_SRC=$SRC/third_party/plato
-            git -C "$REPO" archive --format=tar HEAD -- . | tar -x -C "$SRC"
+            if [ "$SOURCE_WORKTREE" = 1 ]; then
+                copy_worktree "$REPO" "$SRC" .
+            else
+                git -C "$REPO" archive --format=tar HEAD -- . | tar -x -C "$SRC"
+            fi
         else
             TOP=$(git -C "$REPO" rev-parse --show-toplevel)
             PLATO_SRC=$SRC/$TREE/third_party/plato
-            git -C "$TOP" archive --format=tar HEAD -- \
-                Cargo.toml Cargo.lock \
-                core eink engine platform simulator \
-                "$TREE" licenses |
-                tar -x -C "$SRC"
+            if [ "$SOURCE_WORKTREE" = 1 ]; then
+                copy_worktree "$TOP" "$SRC" Cargo.toml Cargo.lock \
+                    core eink engine platform simulator "$TREE" licenses
+            else
+                git -C "$TOP" archive --format=tar HEAD -- \
+                    Cargo.toml Cargo.lock \
+                    core eink engine platform simulator \
+                    "$TREE" licenses |
+                    tar -x -C "$SRC"
+            fi
         fi
 
-        # Plato, at the commit HEAD records.
+        # Plato, from the checkout or at the commit HEAD records.
         mkdir -p "$PLATO_SRC"
-        git -C "$REPO/third_party/plato" archive --format=tar "$PLATO" |
-            tar -x -C "$PLATO_SRC"
+        if [ "$SOURCE_WORKTREE" = 1 ]; then
+            copy_worktree "$REPO/third_party/plato" "$PLATO_SRC" .
+        else
+            git -C "$REPO/third_party/plato" archive --format=tar "$PLATO" |
+                tar -x -C "$PLATO_SRC"
+        fi
 
         # The reading engine, when this tree has one. In the readest
         # repository the engine crate sits next to Aristotle and the
@@ -240,13 +287,14 @@ EOF
         # engine, and its binaries use Plato's engine only.
         #
         # What goes in: the engine crate (the Rust side), crengine-ng's own
-        # sources (GPL-2.0) and the four C libraries crengine-ng needs
-        # (FriBiDi, libunibreak, utf8proc, zstd). The GPL and the LGPL
+        # sources (GPL-2.0) and the C libraries crengine-ng needs
+        # (FriBiDi, libunibreak, utf8proc, zstd and WebP). The GPL and the LGPL
         # oblige the package to ship them, and the tarballs are the ones
         # tools/engine-sysroot.sh downloads and checks.
         ENGINE_ROOT=$(cd "$REPO/.." && pwd)
         ENGINE_COMMIT=""
         CRENGINE_COMMIT=""
+        LUNASVG_COMMIT=""
         if [ -f "$ENGINE_ROOT/engine/Cargo.toml" ]; then
             ENGINE_COMMIT=$(git -C "$ENGINE_ROOT" rev-parse HEAD)
             if [ ! -f "$SRC/engine/Cargo.toml" ]; then
@@ -262,10 +310,22 @@ EOF
             fi
             CRENGINE_COMMIT=$(git -C "$CRENGINE" rev-parse HEAD)
             mkdir -p "$SRC/engine/vendor/koreader-crengine"
-            git -C "$CRENGINE" archive --format=tar "$CRENGINE_COMMIT" |
-                tar -x -C "$SRC/engine/vendor/koreader-crengine"
+            if [ "$SOURCE_WORKTREE" = 1 ]; then
+                CRENGINE_SRC=$SRC/engine/vendor/koreader-crengine
+                copy_worktree "$CRENGINE" "$CRENGINE_SRC" .
+                mkdir -p "$CRENGINE_SRC/thirdparty/xxhash"
+                for file in LICENSE xxhash.c xxhash.h; do
+                    cp "$CRENGINE/thirdparty/xxhash/$file" "$CRENGINE_SRC/thirdparty/xxhash/$file"
+                done
+                LUNASVG=$ENGINE_ROOT/engine/vendor/lunasvg
+                LUNASVG_COMMIT=$(git -C "$LUNASVG" rev-parse HEAD)
+                copy_worktree "$LUNASVG" "$SRC/engine/vendor/lunasvg" .
+            else
+                git -C "$CRENGINE" archive --format=tar "$CRENGINE_COMMIT" |
+                    tar -x -C "$SRC/engine/vendor/koreader-crengine"
+            fi
 
-            # The four C libraries: the tarballs the engine's sysroot
+            # The C libraries: the tarballs the engine's sysroot
             # downloads, with the digests tools/engine-sysroot.sh pins.
             ENGINE_BUILD=${ENGINE_BUILD:-$ARISTOTLE_CACHE/engine-build}
             mkdir -p "$SRC/third_party/engine-libs"
@@ -294,11 +354,13 @@ EOF
         {
             echo "product $PRODUCT"
             echo "version $VERSION"
+            [ "$SOURCE_WORKTREE" != 1 ] || echo "source worktree"
             [ -z "$TAG" ] || echo "tag $TAG"
             echo "aristotle $COMMIT"
             echo "plato $PLATO"
             [ -z "$ENGINE_COMMIT" ] || echo "engine $ENGINE_COMMIT"
             [ -z "$CRENGINE_COMMIT" ] || echo "koreader-crengine $CRENGINE_COMMIT"
+            [ -z "$LUNASVG_COMMIT" ] || echo "lunasvg $LUNASVG_COMMIT"
         } > "$SRC/REVISION"
         {
             echo "The C libraries in Aristotle $VERSION, as tools/build-plato.sh downloads"

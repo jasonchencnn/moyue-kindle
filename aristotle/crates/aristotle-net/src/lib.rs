@@ -7,6 +7,8 @@
 //! - [`kosync`]: KOReader's progress sync protocol.
 //! - [`jianguoyun`]: the Jianguoyun (Nutstore) WebDAV channel: the transport
 //!   `inkread_core::jianguoyun` runs on, and the streaming book download.
+//! - [`booksource`]: the Moyue Cloud BookSource transport and streaming EPUB
+//!   downloader.
 //! - [`opds`]: OPDS 1.2 catalogs, and [`download`] to save their books.
 //! - [`ota`]: the `MOYUE-OTA-1` release manifest and the verified download
 //!   of an update package.
@@ -22,6 +24,7 @@
 //! its page is open.
 
 pub mod auth;
+pub mod booksource;
 pub mod cloud;
 mod dial;
 pub mod download;
@@ -40,11 +43,13 @@ pub mod transfer;
 pub mod translate;
 pub mod tts;
 pub mod url;
+pub mod zlibrary;
 
 #[cfg(test)]
 mod testserver;
 
 pub use auth::Credentials;
+pub use booksource::BookSourceTransport;
 pub use cloud::download_book;
 pub use http::{Client, Error, Request, Timeouts};
 pub use jianguoyun::JianguoyunTransport;
@@ -52,6 +57,7 @@ pub use policy::Policy;
 pub use readest::ReadestTransport;
 pub use translate::{Config, Source, Translation, Translator};
 pub use url::Url;
+pub use zlibrary::ZLibraryClient;
 
 /// Whether this build speaks HTTPS.
 pub const HTTPS: bool = cfg!(feature = "tls");

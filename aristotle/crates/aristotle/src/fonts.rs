@@ -520,12 +520,24 @@ fn collect_font_files(
     }
 }
 
-/// Safely migrates one font file (`relative` under `root`) into `destination`.
-///
-/// Copies through a synced temporary file, verifies size and byte equality,
-/// installs into a unique name with `create_new`, syncs the destination
-/// directory, and only then removes the original file.
+/// Safely migrates one font file (`relative` under `root`) into `destination`,
+/// removing the original after byte-for-byte verification.
 pub fn migrate_font(root: &Path, relative: &str, destination: &Path) -> std::io::Result<PathBuf> {
+    transfer_font(root, relative, destination, false)
+}
+
+/// Safely copies one font file (`relative` under `root`) into `destination`,
+/// keeping the original file intact.
+pub fn copy_font(root: &Path, relative: &str, destination: &Path) -> std::io::Result<PathBuf> {
+    transfer_font(root, relative, destination, true)
+}
+
+fn transfer_font(
+    root: &Path,
+    relative: &str,
+    destination: &Path,
+    keep_original: bool,
+) -> std::io::Result<PathBuf> {
     use std::io::{Read, Write};
 
     let canon_root = std::fs::canonicalize(root)?;
@@ -550,6 +562,45 @@ pub fn migrate_font(root: &Path, relative: &str, destination: &Path) -> std::io:
         .ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "font has no file name")
         })?;
+
+    // If an identical file already lives in the fonts destination, reuse it
+    // instead of creating duplicate `Font (2).ttf` copies.
+    let direct_target = canon_dest.join(&raw_name);
+    if direct_target.is_file() {
+        let same_existing = (|| -> std::io::Result<bool> {
+            let m1 = std::fs::metadata(&canon_source)?;
+            let m2 = std::fs::metadata(&direct_target)?;
+            if m1.len() != m2.len() {
+                return Ok(false);
+            }
+            let mut f1 = std::fs::File::open(&canon_source)?;
+            let mut f2 = std::fs::File::open(&direct_target)?;
+            let mut b1 = [0u8; 64 * 1024];
+            let mut b2 = [0u8; 64 * 1024];
+            loop {
+                let n1 = f1.read(&mut b1)?;
+                let n2 = f2.read(&mut b2)?;
+                if n1 != n2 || b1[..n1] != b2[..n2] {
+                    return Ok(false);
+                }
+                if n1 == 0 {
+                    return Ok(true);
+                }
+            }
+        })()
+        .unwrap_or(false);
+        if same_existing {
+            if !keep_original {
+                std::fs::remove_file(&canon_source)?;
+                if let Some(parent) = canon_source.parent() {
+                    if let Ok(dir) = std::fs::File::open(parent) {
+                        let _ = dir.sync_all();
+                    }
+                }
+            }
+            return Ok(direct_target);
+        }
+    }
 
     let target = {
         let mut attempt = 0usize;
@@ -639,10 +690,12 @@ pub fn migrate_font(root: &Path, relative: &str, destination: &Path) -> std::io:
     if let Ok(dir) = std::fs::File::open(&canon_dest) {
         let _ = dir.sync_all();
     }
-    std::fs::remove_file(&canon_source)?;
-    if let Some(parent) = canon_source.parent() {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
+    if !keep_original {
+        std::fs::remove_file(&canon_source)?;
+        if let Some(parent) = canon_source.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
         }
     }
     Ok(target)

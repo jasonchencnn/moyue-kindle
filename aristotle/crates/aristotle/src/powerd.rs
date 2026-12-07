@@ -99,25 +99,61 @@ pub struct Sleep {
 }
 
 impl Sleep {
-    /// Follow powerd unless explicitly disabled; a failed takeover aborts startup.
+    /// Follow powerd unless explicitly disabled; if managed sleep acquisition
+    /// fails (for example on older firmware or while the stock framework is
+    /// still shutting down), log and fall back gracefully instead of aborting
+    /// startup.
     /// ARISTOTLE_POWERD=0 retains the non-suspending screensaver fallback.
     pub fn start() -> std::io::Result<Sleep> {
         let wanted = enabled(std::env::var_os("ARISTOTLE_POWERD").as_deref());
         let (events, screensaver) = if wanted {
-            let events = PowerEvents::listen()?;
-            let screensaver = Screensaver::acquire(true)?;
-            perf!("sleep: following powerd's events");
-            (Some(events), screensaver)
+            match PowerEvents::listen() {
+                Ok(events) => match Screensaver::acquire(true) {
+                    Ok(screensaver) => {
+                        perf!("sleep: following powerd's events");
+                        (Some(events), Some(screensaver))
+                    }
+                    Err(error) => {
+                        drop(events);
+                        eprintln!(
+                            "aristotle: managed screensaver acquire failed ({error}); falling back to app screensaver"
+                        );
+                        match Screensaver::acquire(false) {
+                            Ok(screensaver) => (None, Some(screensaver)),
+                            Err(fallback_err) => {
+                                eprintln!(
+                                    "aristotle: fallback screensaver acquire failed ({fallback_err}); continuing unmanaged"
+                                );
+                                (None, None)
+                            }
+                        }
+                    }
+                },
+                Err(error) => {
+                    eprintln!(
+                        "aristotle: powerd event listener unavailable ({error}); falling back to app screensaver"
+                    );
+                    match Screensaver::acquire(false) {
+                        Ok(screensaver) => (None, Some(screensaver)),
+                        Err(fallback_err) => {
+                            eprintln!(
+                                "aristotle: fallback screensaver acquire failed ({fallback_err}); continuing unmanaged"
+                            );
+                            (None, None)
+                        }
+                    }
+                }
+            }
         } else {
             eprintln!(
                 "aristotle: ARISTOTLE_POWERD=0 disables CPU suspend; touch wakes the fallback"
             );
-            (None, Screensaver::acquire(false)?)
+            (None, Screensaver::acquire(false).ok())
         };
         Ok(Sleep {
             events,
             lipc: Lipc::start(),
-            screensaver: Some(screensaver),
+            screensaver,
             // Restart T1 on the first tick. (Early in a boot the monotonic
             // clock may be below PING_ALWAYS.)
             last_ping: Instant::now()

@@ -46,6 +46,8 @@ pub struct CloudState {
     /// The account the list belongs to, used for storage keys.
     pub user_id: Option<String>,
     pub filter: aristotle_ui::screens::cloud::CloudFilter,
+    /// Active A–Z / `#` letter filter on the Readest cloud shelf.
+    pub alpha_filter: Option<char>,
     pub loading: bool,
     /// A failure, in the reader's language, shown above the list.
     pub message: Option<String>,
@@ -73,8 +75,15 @@ pub struct CloudState {
     pub channel_hashes: HashSet<String>,
 }
 
+/// Cache schema version: v2 stores normalized `reading_status` alongside
+/// `progress`, so legacy v0/v1 caches containing stale false full-progress
+/// values can be sanitized on load.
+const CLOUD_CACHE_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
 struct CloudCache {
+    #[serde(default)]
+    cache_version: u32,
     cached_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     user_id: Option<String>,
@@ -152,13 +161,36 @@ impl CloudState {
 /// Read the cached list. A missing or damaged file is no cache.
 pub fn load_cache(path: &Path) -> Option<(i64, Option<String>, Vec<CloudBook>)> {
     let bytes = fs::read(path).ok()?;
-    let cache: CloudCache = serde_json::from_slice(&bytes).ok()?;
+    let mut cache: CloudCache = serde_json::from_slice(&bytes).ok()?;
+    let legacy = cache.cache_version < CLOUD_CACHE_VERSION;
+    for book in &mut cache.books {
+        let normalized = inkread_core::cloud::normalize_cloud_progress(
+            book.progress,
+            book.reading_status.as_deref(),
+        );
+        // Legacy caches predating `reading_status` normalization could persist
+        // bogus full-progress pairs (both `(1, 1)` placeholders and unverified
+        // `(N, N)` pairs). Clear unverified full progress until the next sync
+        // or local library reconciliation confirms it.
+        if legacy
+            && !book
+                .reading_status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("finished"))
+            && normalized.is_some_and(|(cur, total)| cur >= total)
+        {
+            book.progress = None;
+        } else {
+            book.progress = normalized;
+        }
+    }
     Some((cache.cached_at, cache.user_id, cache.books))
 }
 
 /// Write the list for the next offline visit; a failure only costs the cache.
 pub fn save_cache(path: &Path, user_id: Option<&str>, books: &[CloudBook], when: i64) {
     let cache = CloudCache {
+        cache_version: CLOUD_CACHE_VERSION,
         cached_at: when,
         user_id: user_id.map(str::to_string),
         books: books.to_vec(),
@@ -378,6 +410,8 @@ impl App {
             self.cloud.message = None;
             self.cloud.offline = false;
             self.cloud.loaded = false;
+        } else {
+            self.sync_cloud_books_from_library();
         }
 
         let facts = Facts::status(&self.battery);
@@ -425,7 +459,9 @@ impl App {
             let cover = rec.as_ref().and_then(|r| self.covers.get(&self.lib, r));
             let mut view_book = CloudViewBook::new(&b.title, &b.author, &b.format);
             view_book.hash = b.book_hash.clone();
-            view_book.progress = effective_cloud_progress(b, rec.as_ref());
+            let (progress, finished) = effective_cloud_state(b, rec.as_ref());
+            view_book.progress = progress;
+            view_book.finished = finished;
             view_book.state = state;
             view_book.progress_fraction = fraction;
             view_book.progress_known = progress_known;
@@ -448,12 +484,13 @@ impl App {
         };
         let width = self.ui.bounds().w;
         let channels = self.channel_visibility();
-        let (tree, cloud) = CloudView::build_for_width_with_channels(
+        let (tree, cloud) = CloudView::build_for_width_with_options(
             &mut self.ui.text,
             &self.styles,
             &view,
             width,
             channels,
+            self.cloud.alpha_filter,
         );
         // The row actions of this screen belong to this list, in this order.
         self.cloud.rows = cloud.row_books.clone();
@@ -536,11 +573,12 @@ impl App {
                 self.cloud.offline = false;
                 self.cloud.message = None;
                 self.cloud.failed = None;
-                let path = cache_path(self.lib.data_dir());
-                save_cache(&path, self.cloud.user_id.as_deref(), &self.cloud.books, now);
                 if self.seed_cloud_progress_into_library() {
                     self.saver.save(&self.lib);
                 }
+                self.sync_cloud_books_from_library();
+                let path = cache_path(self.lib.data_dir());
+                save_cache(&path, self.cloud.user_id.as_deref(), &self.cloud.books, now);
             }
             Err(e) => {
                 eprintln!(
@@ -599,16 +637,43 @@ impl App {
                     let page = self.list_page();
                     self.refresh_cloud();
                     self.show_cloud(Refresh::Auto, page)?;
+                } else if id == a::SEARCH {
+                    self.show_cloud_search(Refresh::Full)?;
+                } else if id == a::ALPHA_ALL {
+                    self.cloud.alpha_filter = None;
+                    self.show_cloud(Refresh::Auto, 0)?;
+                } else if (a::ALPHA_BASE
+                    ..a::ALPHA_BASE + aristotle_ui::screens::search::ALPHA_BUCKETS.len() as u32)
+                    .contains(&id)
+                {
+                    let idx = (id - a::ALPHA_BASE) as usize;
+                    let letter = aristotle_ui::screens::search::ALPHA_BUCKETS[idx];
+                    if self.cloud.alpha_filter == Some(letter) {
+                        self.cloud.alpha_filter = None;
+                    } else {
+                        self.cloud.alpha_filter = Some(letter);
+                    }
+                    self.show_cloud(Refresh::Auto, 0)?;
                 } else if (a::FILTER..a::FILTER + CloudFilter::ALL.len() as u32).contains(&id) {
                     let i = (id - a::FILTER) as usize;
                     self.cloud.filter = CloudFilter::ALL[i];
                     self.show_cloud(Refresh::Auto, 0)?;
-                } else if (a::ITEM..a::CANCEL).contains(&id) {
-                    if let Some(hash) = self.cloud.rows.target(a::ITEM, id).map(str::to_string) {
+                } else if (a::ITEM..a::ITEM + a::PAGE_ACTION_SLOTS).contains(&id) {
+                    let hash = if let Screen::Cloud(view) = &self.screen {
+                        view.book_for_action(a::ITEM, id).map(str::to_string)
+                    } else {
+                        self.cloud.rows.target(a::ITEM, id).map(str::to_string)
+                    };
+                    if let Some(hash) = hash {
                         self.start_cloud_download(hash, Some(node))?;
                     }
-                } else if id >= a::CANCEL {
-                    if let Some(hash) = self.cloud.rows.target(a::CANCEL, id).map(str::to_string) {
+                } else if (a::CANCEL..a::CANCEL + a::PAGE_ACTION_SLOTS).contains(&id) {
+                    let hash = if let Screen::Cloud(view) = &self.screen {
+                        view.book_for_action(a::CANCEL, id).map(str::to_string)
+                    } else {
+                        self.cloud.rows.target(a::CANCEL, id).map(str::to_string)
+                    };
+                    if let Some(hash) = hash {
                         self.cancel_cloud_download(&hash);
                     }
                 } else {
@@ -649,7 +714,11 @@ impl App {
     }
 
     /// Download the cloud book `hash`, or open it if it is local.
-    fn start_cloud_download(&mut self, hash: String, node: Option<NodeId>) -> Result<(), Error> {
+    pub(crate) fn start_cloud_download(
+        &mut self,
+        hash: String,
+        node: Option<NodeId>,
+    ) -> Result<(), Error> {
         let Some(book) = self
             .cloud
             .books
@@ -848,6 +917,11 @@ impl App {
         book_hash: &str,
         p: &aristotle_library::Progress,
     ) {
+        if let Some(rec) = self.lib.book(book_hash).cloned() {
+            if self.sync_cloud_book_record(book_hash, &rec) {
+                return;
+            }
+        }
         if p.updated <= 0 {
             return;
         }
@@ -857,7 +931,7 @@ impl App {
             .cloud
             .books
             .iter_mut()
-            .find(|b| b.book_hash == book_hash)
+            .find(|b| b.book_hash.eq_ignore_ascii_case(book_hash))
         {
             let cloud_ms = b
                 .updated_at
@@ -865,34 +939,132 @@ impl App {
                 .and_then(|s| inkread_core::sync::parse_iso8601(s).ok())
                 .unwrap_or(0);
             if b.progress.is_none() || local_ms >= cloud_ms {
-                let total = b.progress.map(|(_, t)| t).filter(|&t| t > 0).unwrap_or(100);
-                let cur = if p.fraction > 0.0 {
-                    ((p.fraction.clamp(0.0, 1.0) * total as f32).floor() as u32).clamp(1, total)
+                let total = b.progress.map(|(_, t)| t).filter(|&t| t > 1).unwrap_or(100);
+                let next_progress = if p.fraction <= 0.0 {
+                    None
+                } else if p.fraction >= 1.0 {
+                    Some((total, total))
                 } else {
-                    0
+                    let cur = ((p.fraction.clamp(0.0, 1.0) * total as f32).floor() as u32)
+                        .clamp(1, total.saturating_sub(1).max(1));
+                    Some((cur, total))
                 };
-                b.progress = Some((cur, total));
+                if b.progress != next_progress {
+                    b.progress = next_progress;
+                    changed = true;
+                }
+                b.updated_at = Some(inkread_core::sync::format_iso8601(local_ms));
+            }
+        }
+        if changed {
+            self.save_cloud_cache();
+        }
+    }
+
+    /// Synchronize one Readest cloud shelf entry (in memory and persisted cache)
+    /// from the local `BookRecord` status and reading progress.
+    pub(crate) fn sync_cloud_book_from_library(&mut self, book_hash: &str) -> bool {
+        let Some(rec) = self.lib.book(book_hash).cloned() else {
+            return false;
+        };
+        self.sync_cloud_book_record(book_hash, &rec)
+    }
+
+    fn sync_cloud_book_record(
+        &mut self,
+        book_hash: &str,
+        rec: &aristotle_library::index::BookRecord,
+    ) -> bool {
+        let Some(b) = self
+            .cloud
+            .books
+            .iter_mut()
+            .find(|b| b.book_hash.eq_ignore_ascii_case(book_hash))
+        else {
+            return false;
+        };
+        let (next_progress, _) = effective_cloud_state(b, Some(rec));
+        let next_status = Some(local_status_to_cloud(rec.status).to_string());
+        let mut changed = false;
+        if b.progress != next_progress {
+            b.progress = next_progress;
+            changed = true;
+        }
+        if b.reading_status != next_status {
+            b.reading_status = next_status;
+            changed = true;
+        }
+        if let Some(p) = rec.progress.as_ref().filter(|p| p.updated > 0) {
+            let local_ms = p.updated * 1000;
+            let cloud_ms = b
+                .updated_at
+                .as_deref()
+                .and_then(|s| inkread_core::sync::parse_iso8601(s).ok())
+                .unwrap_or(0);
+            if local_ms > cloud_ms {
                 b.updated_at = Some(inkread_core::sync::format_iso8601(local_ms));
                 changed = true;
             }
         }
         if changed {
-            let when = self.cloud.last_sync.unwrap_or_else(now_secs);
-            let path = cache_path(self.lib.data_dir());
-            save_cache(
-                &path,
-                self.cloud.user_id.as_deref(),
-                &self.cloud.books,
-                when,
-            );
+            self.save_cloud_cache();
         }
+        changed
+    }
+
+    /// Reconcile every downloaded Readest cloud book against the local library
+    /// and persist the cache if any entry changed.
+    pub(crate) fn sync_cloud_books_from_library(&mut self) -> bool {
+        let mut changed = false;
+        for b in &mut self.cloud.books {
+            let Some(rec) = self.lib.book(&b.book_hash) else {
+                continue;
+            };
+            let (next_progress, _) = effective_cloud_state(b, Some(rec));
+            let next_status = Some(local_status_to_cloud(rec.status).to_string());
+            if b.progress != next_progress {
+                b.progress = next_progress;
+                changed = true;
+            }
+            if b.reading_status != next_status {
+                b.reading_status = next_status;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_cloud_cache();
+        }
+        changed
+    }
+
+    /// Look up the cloud shelf's `reading_status` for `book_hash`, if known.
+    fn cloud_reading_status(&self, book_hash: &str) -> Option<String> {
+        self.cloud
+            .books
+            .iter()
+            .find(|b| b.book_hash.eq_ignore_ascii_case(book_hash))
+            .and_then(|b| b.reading_status.clone())
+    }
+
+    fn save_cloud_cache(&self) {
+        let when = self.cloud.last_sync.unwrap_or_else(now_secs);
+        let path = cache_path(self.lib.data_dir());
+        save_cache(
+            &path,
+            self.cloud.user_id.as_deref(),
+            &self.cloud.books,
+            when,
+        );
     }
 
     /// Update the cached cloud shelf entry from a pulled `DbBookConfig`.
     pub(crate) fn update_cloud_book_from_config(&mut self, cfg: &inkread_core::sync::DbBookConfig) {
-        let Some(progress) = cfg.to_model().progress.filter(|(_, total)| *total > 0) else {
+        let raw_progress = cfg.to_model().progress;
+        // Only apply when the config carries a progress field (including explicit `[0, N]`
+        // or placeholder `[1, 1]` that must not leave a stale finished state behind).
+        if raw_progress.is_none() {
             return;
-        };
+        }
         let cfg_ms = cfg
             .updated_at
             .as_deref()
@@ -903,30 +1075,30 @@ impl App {
             .cloud
             .books
             .iter_mut()
-            .find(|b| b.book_hash == cfg.book_hash)
+            .find(|b| b.book_hash.eq_ignore_ascii_case(&cfg.book_hash))
         {
+            let normalized = inkread_core::cloud::normalize_cloud_progress(
+                raw_progress,
+                b.reading_status.as_deref(),
+            );
             let cloud_ms = b
                 .updated_at
                 .as_deref()
                 .and_then(|s| inkread_core::sync::parse_iso8601(s).ok())
                 .unwrap_or(0);
             if b.progress.is_none() || cfg_ms >= cloud_ms {
-                b.progress = Some(progress);
-                if cfg.updated_at.is_some() {
-                    b.updated_at = cfg.updated_at.clone();
+                if b.progress != normalized {
+                    b.progress = normalized;
+                    changed = true;
                 }
-                changed = true;
+                if cfg.updated_at.is_some() && b.updated_at != cfg.updated_at {
+                    b.updated_at = cfg.updated_at.clone();
+                    changed = true;
+                }
             }
         }
         if changed {
-            let when = self.cloud.last_sync.unwrap_or_else(now_secs);
-            let path = cache_path(self.lib.data_dir());
-            save_cache(
-                &path,
-                self.cloud.user_id.as_deref(),
-                &self.cloud.books,
-                when,
-            );
+            self.save_cloud_cache();
         }
     }
 
@@ -951,44 +1123,88 @@ impl App {
         if rec.progress.as_ref().is_some_and(|p| p.updated > 0) {
             return false;
         }
-        let fraction = cfg
-            .to_model()
-            .progress
-            .filter(|(cur, total)| *cur > 0 && *total > 0)
-            .map(|(cur, total)| (cur as f32 / total as f32).clamp(0.0, 1.0))
-            .or_else(|| rec.progress.as_ref().map(|p| p.fraction))
-            .unwrap_or(0.0);
+        let raw_progress = cfg.to_model().progress;
+        let shelf_status = self.cloud_reading_status(&cfg.book_hash);
+        let normalized =
+            inkread_core::cloud::normalize_cloud_progress(raw_progress, shelf_status.as_deref());
         let xpointer = cfg
             .xpointer
             .as_deref()
             .map(inkread_core::model::clean_xpointer)
             .filter(|xp| !xp.is_empty());
-        if fraction <= 0.0 && xpointer.is_none() {
-            return false;
+
+        match normalized {
+            None => {
+                if raw_progress.is_some() && xpointer.is_none() {
+                    if rec.status != aristotle_library::index::Status::Unread
+                        || rec.progress.is_some()
+                    {
+                        self.lib
+                            .set_status(&cfg.book_hash, aristotle_library::index::Status::Unread);
+                        return true;
+                    }
+                    return false;
+                }
+                let Some(xp) = xpointer else {
+                    return false;
+                };
+                let fraction = rec.progress.as_ref().map_or(0.0, |p| p.fraction);
+                self.lib.set_progress(
+                    &cfg.book_hash,
+                    aristotle_library::Progress {
+                        fraction,
+                        locator: aristotle_library::Locator::XPointer { xpointer: xp },
+                        updated: 0,
+                        source: Some("readest-cloud".into()),
+                        page: None,
+                    },
+                );
+                true
+            }
+            Some((cur, total)) => {
+                let finished = cur >= total;
+                let fraction = if finished {
+                    1.0
+                } else {
+                    (cur as f32 / total as f32).clamp(0.01, 0.99)
+                };
+                let locator = match xpointer {
+                    Some(xp) => aristotle_library::Locator::XPointer { xpointer: xp },
+                    None => rec
+                        .progress
+                        .as_ref()
+                        .map(|p| p.locator.clone())
+                        .unwrap_or(aristotle_library::Locator::Page { index: 0 }),
+                };
+                self.lib.set_progress(
+                    &cfg.book_hash,
+                    aristotle_library::Progress {
+                        fraction,
+                        locator,
+                        updated: 0,
+                        source: Some("readest-cloud".into()),
+                        page: None,
+                    },
+                );
+                self.lib.set_status(
+                    &cfg.book_hash,
+                    if finished {
+                        aristotle_library::index::Status::Finished
+                    } else {
+                        aristotle_library::index::Status::Reading
+                    },
+                );
+                true
+            }
         }
-        let locator = match xpointer {
-            Some(xp) => aristotle_library::Locator::XPointer { xpointer: xp },
-            None => rec
-                .progress
-                .as_ref()
-                .map(|p| p.locator.clone())
-                .unwrap_or(aristotle_library::Locator::Page { index: 0 }),
-        };
-        self.lib.set_progress(
-            &cfg.book_hash,
-            aristotle_library::Progress {
-                fraction,
-                locator,
-                updated: 0,
-                source: Some("readest-cloud".into()),
-                page: None,
-            },
-        );
-        true
     }
 
-    /// Seed newly downloaded / unread local copies of Readest cloud books with
+    /// Seed newly downloaded / unconflicted local copies of Readest cloud books with
     /// their cloud progress percentage so Cloud, Library and Home agree.
+    ///
+    /// Books with local reading history (`updated > 0`) are preserved; books with no
+    /// local reading timestamp (or previously seeded from cloud) follow the latest cloud
+    /// state, including clearing any stale `Finished` flag when cloud is unread or in progress.
     pub(crate) fn seed_cloud_progress_into_library(&mut self) -> bool {
         let mut changed = false;
         let books = self.cloud.books.clone();
@@ -996,51 +1212,116 @@ impl App {
             if b.deleted_at.is_some() || self.is_weread_book(&b.book_hash) {
                 continue;
             }
-            let Some((cur, total)) = b.progress.filter(|(cur, total)| *cur > 0 && *total > 0)
-            else {
+            let Some(rec) = self.lib.book(&b.book_hash).cloned() else {
                 continue;
             };
-            let Some(rec) = self.lib.book(&b.book_hash) else {
-                continue;
-            };
-            if matches!(rec.format, aristotle_library::Format::Txt) || rec.progress.is_some() {
+            if matches!(rec.format, aristotle_library::Format::Txt) {
                 continue;
             }
-            self.lib.set_progress(
-                &b.book_hash,
-                aristotle_library::Progress {
-                    fraction: (cur as f32 / total as f32).clamp(0.0, 1.0),
-                    locator: aristotle_library::Locator::Page { index: 0 },
-                    updated: 0,
-                    source: Some("readest-cloud".into()),
-                    page: None,
-                },
+            // Respect books with local reading activity.
+            if rec.progress.as_ref().is_some_and(|p| p.updated > 0) {
+                continue;
+            }
+            let normalized = inkread_core::cloud::normalize_cloud_progress(
+                b.progress,
+                b.reading_status.as_deref(),
             );
-            changed = true;
+            match normalized {
+                None => {
+                    if rec.status != aristotle_library::index::Status::Unread
+                        || rec.progress.is_some()
+                    {
+                        self.lib
+                            .set_status(&b.book_hash, aristotle_library::index::Status::Unread);
+                        changed = true;
+                    }
+                }
+                Some((cur, total)) => {
+                    let finished = cur >= total;
+                    let fraction = if finished {
+                        1.0
+                    } else {
+                        (cur as f32 / total as f32).clamp(0.01, 0.99)
+                    };
+                    let target_status = if finished {
+                        aristotle_library::index::Status::Finished
+                    } else {
+                        aristotle_library::index::Status::Reading
+                    };
+                    let locator = rec
+                        .progress
+                        .as_ref()
+                        .map(|p| p.locator.clone())
+                        .unwrap_or(aristotle_library::Locator::Page { index: 0 });
+                    let needs_update = rec.status != target_status
+                        || rec
+                            .progress
+                            .as_ref()
+                            .is_none_or(|p| (p.fraction - fraction).abs() >= 0.005);
+                    if needs_update {
+                        self.lib.set_progress(
+                            &b.book_hash,
+                            aristotle_library::Progress {
+                                fraction,
+                                locator,
+                                updated: 0,
+                                source: Some("readest-cloud".into()),
+                                page: None,
+                            },
+                        );
+                        self.lib.set_status(&b.book_hash, target_status);
+                        changed = true;
+                    }
+                }
+            }
         }
         changed
     }
 }
 
-/// Progress shown on a Readest cloud card: prefers newer local reading progress
-/// when the book is already on this device so Cloud, Home and Library agree.
-fn effective_cloud_progress(
+fn local_status_to_cloud(status: aristotle_library::index::Status) -> &'static str {
+    match status {
+        aristotle_library::index::Status::Unread => "unread",
+        aristotle_library::index::Status::Reading => "reading",
+        aristotle_library::index::Status::Finished => "finished",
+    }
+}
+
+/// Progress and finished state shown on a Readest cloud card.
+///
+/// When the book is downloaded locally, the local library's `status` and
+/// `progress` stay authoritative so Local Library, Home and Cloud always agree
+/// (including manual Mark Finished / Mark Unread, page turns, and freshly
+/// downloaded unread copies).
+pub(crate) fn effective_cloud_state(
     b: &CloudBook,
     rec: Option<&aristotle_library::index::BookRecord>,
-) -> Option<(u32, u32)> {
-    let cloud_ms = b
-        .updated_at
-        .as_deref()
-        .and_then(|s| inkread_core::sync::parse_iso8601(s).ok())
-        .unwrap_or(0);
-    if let Some(p) = rec.and_then(|r| r.progress.as_ref()) {
-        if p.updated > 0 && (b.progress.is_none() || p.updated * 1000 >= cloud_ms) {
-            let pct = (p.fraction.clamp(0.0, 1.0) * 100.0).floor() as u32;
-            let cur = if p.fraction > 0.0 { pct.max(1) } else { 0 };
-            return Some((cur.min(100), 100));
+) -> (Option<(u32, u32)>, bool) {
+    let normalized_cloud =
+        inkread_core::cloud::normalize_cloud_progress(b.progress, b.reading_status.as_deref());
+    let Some(rec) = rec else {
+        let finished = normalized_cloud.is_some_and(|(cur, total)| total > 1 && cur >= total);
+        return (normalized_cloud, finished);
+    };
+    match rec.status {
+        aristotle_library::index::Status::Finished => (Some((100, 100)), true),
+        aristotle_library::index::Status::Unread => (None, false),
+        aristotle_library::index::Status::Reading => {
+            if let Some(p) = rec.progress.as_ref() {
+                if p.fraction <= 0.0 {
+                    return (None, false);
+                }
+                let pct = ((p.fraction.clamp(0.0, 1.0) * 100.0).floor() as u32).clamp(1, 99);
+                return (Some((pct, 100)), false);
+            }
+            match normalized_cloud {
+                Some((cur, total)) if total > 1 && cur > 0 && cur < total => {
+                    (Some((cur, total)), false)
+                }
+                _ => (None, false),
+            }
         }
     }
-    b.progress
 }
 
 #[cfg(test)]
@@ -1063,6 +1344,7 @@ mod tests {
             author: "Author".into(),
             format: "EPUB".into(),
             progress: Some((1, 10)),
+            reading_status: None,
             cover_hash: None,
             uploaded_at: Some("2026-11-09T00:00:00Z".into()),
             deleted_at: None,
@@ -1126,5 +1408,126 @@ mod tests {
             redacted_cloud_error(&CloudError::MissingUserId),
             "MissingUserId"
         );
+    }
+
+    #[test]
+    fn effective_cloud_state_and_cache_sanitize_placeholder_progress() {
+        use aristotle_library::index::Status;
+        use aristotle_library::{Library, Locator, Progress, ScanOptions};
+
+        let make_cloud = |progress: Option<(u32, u32)>| CloudBook {
+            book_hash: "h1".into(),
+            title: "Book".into(),
+            source_title: None,
+            author: "Author".into(),
+            format: "EPUB".into(),
+            progress,
+            reading_status: None,
+            cover_hash: None,
+            uploaded_at: Some("2026-11-09T00:00:00Z".into()),
+            deleted_at: None,
+            file_key: "u/Readest/Books/h1/Book.epub".into(),
+            downloaded: false,
+            meta_hash: None,
+            updated_at: Some("2026-11-09T00:00:00Z".into()),
+        };
+
+        // Placeholder (1, 1) without local record is unread, never finished.
+        assert_eq!(
+            effective_cloud_state(&make_cloud(Some((1, 1))), None),
+            (None, false)
+        );
+        // Remote 43/100 without local record is reading 43%, not finished.
+        assert_eq!(
+            effective_cloud_state(&make_cloud(Some((43, 100))), None),
+            (Some((43, 100)), false)
+        );
+        // Remote 100/100 without local record is finished.
+        assert_eq!(
+            effective_cloud_state(&make_cloud(Some((100, 100))), None),
+            (Some((100, 100)), true)
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "aristotle-cloud-sanitize-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let books_dir = dir.join("books");
+        fs::create_dir_all(&books_dir).unwrap();
+        fs::write(books_dir.join("sample.txt"), b"Readest status test.").unwrap();
+        let mut lib = Library::open(dir.join("data")).unwrap();
+        lib.scan(&books_dir, &ScanOptions::default()).unwrap();
+        let id = lib.books()[0].id.clone();
+
+        // Local downloaded unread book overrides stale cloud finished state.
+        let rec = lib.book(&id).unwrap().clone();
+        assert_eq!(
+            effective_cloud_state(&make_cloud(Some((100, 100))), Some(&rec)),
+            (None, false)
+        );
+
+        // Local reading 52% stays reading 52%.
+        lib.set_progress(
+            &id,
+            Progress {
+                fraction: 0.52,
+                locator: Locator::Page { index: 5 },
+                updated: 200,
+                source: None,
+                page: None,
+            },
+        );
+        let rec = lib.book(&id).unwrap().clone();
+        assert_eq!(
+            effective_cloud_state(&make_cloud(Some((1, 1))), Some(&rec)),
+            (Some((52, 100)), false)
+        );
+
+        // Local finished overrides cloud unread.
+        lib.set_status(&id, Status::Finished);
+        let rec = lib.book(&id).unwrap().clone();
+        assert_eq!(
+            effective_cloud_state(&make_cloud(None), Some(&rec)),
+            (Some((100, 100)), true)
+        );
+
+        // Cache load sanitizes legacy `(1, 1)` entries.
+        let path = cache_path(&dir);
+        save_cache(&path, Some("u1"), &[make_cloud(Some((1, 1)))], 10);
+        let (_, _, loaded) = load_cache(&path).unwrap();
+        assert_eq!(loaded[0].progress, None);
+
+        // Explicit `reading` status prevents `(N, N)` progress from showing Finished.
+        let mut reading_full = make_cloud(Some((200, 200)));
+        reading_full.reading_status = Some("reading".into());
+        assert_eq!(
+            effective_cloud_state(&reading_full, None),
+            (Some((99, 100)), false)
+        );
+
+        // Legacy unversioned cache (missing `cache_version`) clears stale unverified
+        // full-progress `(200, 200)` while preserving valid in-progress `(43, 100)`.
+        let legacy_json = serde_json::json!({
+            "cached_at": 10,
+            "user_id": "u1",
+            "books": [
+                make_cloud(Some((200, 200))),
+                make_cloud(Some((43, 100))),
+            ]
+        });
+        fs::write(&path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let (_, _, legacy_loaded) = load_cache(&path).unwrap();
+        assert_eq!(legacy_loaded[0].progress, None);
+        assert_eq!(legacy_loaded[1].progress, Some((43, 100)));
+
+        // Versioned v2 cache keeps genuine finished entries intact.
+        let mut v2_done = make_cloud(Some((100, 100)));
+        v2_done.reading_status = Some("finished".into());
+        save_cache(&path, Some("u1"), &[v2_done], 20);
+        let (_, _, v2_loaded) = load_cache(&path).unwrap();
+        assert_eq!(v2_loaded[0].progress, Some((100, 100)));
+        assert_eq!(v2_loaded[0].reading_status.as_deref(), Some("finished"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

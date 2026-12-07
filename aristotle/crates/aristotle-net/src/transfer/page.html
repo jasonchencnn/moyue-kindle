@@ -54,17 +54,29 @@
   .ok .note { color: #2e7d32; }
   .bad .note { color: #c62828; }
   #total { margin-top: 18px; font-size: 14px; color: var(--mid); }
+  #wx-tip {
+    display: none;
+    margin: 0 0 16px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--card);
+    color: var(--mid);
+    font-size: 13px;
+    line-height: 1.5;
+  }
 </style>
 </head>
 <body>
 <h1>墨阅传书</h1>
-<p class="hint">把书、字体或图片拖进来，或点下面的按钮挑文件。可以一次选多个。字体会保存到指定字体文件夹，图片会作为休眠屏图片保存。</p>
+<p class="hint">把书、字体或图片拖进来，或点下面的按钮挑文件。可以一次选多个。支持电子书（epub/txt/mobi/azw3/pdf/cbz）、字体（ttf/otf/ttc，保存到指定字体文件夹）和图片（jpg/jpeg/png，图片会作为休眠屏图片保存）。</p>
+<p id="wx-tip">微信内如无法选择图书文件，请点右上角 ⋯ 选择「在浏览器打开」。</p>
 
 <div id="drop">
   <div class="big">拖书到这里</div>
   <label id="pick" for="input">选择文件</label>
-  <input id="input" type="file" multiple hidden
-         accept=".epub,.txt,.mobi,.azw3,.pdf,.cbz,.ttf,.otf,.ttc,.jpg,.jpeg,.png">
+  <!-- Omit `accept`: WeChat WebView and mobile browsers drop unknown book/font
+       extensions and collapse mixed image+book `accept` lists into a photo-only picker. -->
+  <input id="input" type="file" multiple hidden>
 </div>
 
 <div id="files"></div>
@@ -76,6 +88,21 @@
   var input = document.getElementById('input');
   var list = document.getElementById('files');
   var totalEl = document.getElementById('total');
+  var wxTip = document.getElementById('wx-tip');
+  if (wxTip && /MicroMessenger/i.test(navigator.userAgent || '')) {
+    wxTip.style.display = 'block';
+  }
+
+  var allowedExt = {
+    '.epub': 1, '.txt': 1, '.mobi': 1, '.azw3': 1, '.pdf': 1, '.cbz': 1,
+    '.ttf': 1, '.otf': 1, '.ttc': 1,
+    '.jpg': 1, '.jpeg': 1, '.png': 1
+  };
+  function isAllowed(name) {
+    var dot = name.lastIndexOf('.');
+    if (dot <= 0) return false;
+    return !!allowedExt[name.slice(dot).toLowerCase()];
+  }
 
   // One row per file, so each one can show its own progress.
   function row(file) {
@@ -156,7 +183,14 @@
 
   function sendAll(files) {
     for (var i = 0; i < files.length; i++) {
-      queue.push({ file: files[i], row: row(files[i]) });
+      var file = files[i];
+      var r = row(file);
+      if (!isAllowed(file.name)) {
+        r.el.classList.add('bad');
+        r.note.textContent = '不支持的文件格式';
+        continue;
+      }
+      queue.push({ file: file, row: r });
     }
     pump();
   }

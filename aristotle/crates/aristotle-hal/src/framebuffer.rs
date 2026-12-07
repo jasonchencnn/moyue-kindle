@@ -552,6 +552,8 @@ pub struct Framebuffer {
     /// The update ABI this device speaks.
     backend: Backend,
     restore_grayscale: Option<u32>,
+    /// True when a 32 bpp framebuffer places the alpha channel at byte offset 0.
+    alpha_first: bool,
 }
 
 /// Preserve valid driver coordinates, including a real landscape layout.
@@ -790,21 +792,14 @@ impl Framebuffer {
         // SAFETY: plain-old-data struct; all-zero is a valid bit pattern.
         let mut fix: FixScreenInfo = unsafe { std::mem::zeroed() };
         ioctl(&file, FBIOGET_FSCREENINFO, &mut fix)?;
-        if var.bits_per_pixel != 8 {
-            let detail = match backend {
-                Backend::Kobo(model) => format!(
-                    "Kobo {} framebuffer reports {} bpp; this build draws 8 bpp only",
-                    model.name(),
-                    var.bits_per_pixel
-                ),
-                Backend::Kindle(_) => {
-                    format!("expected 8 bpp, driver reports {}", var.bits_per_pixel)
-                }
-            };
-            return Err(io::Error::new(io::ErrorKind::Unsupported, detail));
-        }
         let (width, height) = match backend {
             Backend::Kindle(platform) => {
+                if var.bits_per_pixel != 8 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("expected 8 bpp, driver reports {}", var.bits_per_pixel),
+                    ));
+                }
                 runtime_geometry(platform, var.xres, var.yres, fix.line_length)?
             }
             Backend::Kobo(model) => {
@@ -855,6 +850,8 @@ impl Framebuffer {
             return Err(io::Error::last_os_error());
         }
         let id_len = fix.id.iter().position(|&b| b == 0).unwrap_or(fix.id.len());
+        let alpha_first =
+            var.bits_per_pixel == 32 && var.transp.length > 0 && var.transp.offset == 0;
         let mut framebuffer = Self {
             file,
             map: NonNull::new(ptr.cast()).expect("mmap returned null"),
@@ -873,6 +870,7 @@ impl Framebuffer {
             invert: Arc::new(AtomicBool::new(false)),
             backend,
             restore_grayscale: None,
+            alpha_first,
         };
         if backend == Backend::Kindle(Platform::Mtk) {
             if var.grayscale > 2 {
@@ -969,12 +967,14 @@ impl Framebuffer {
         if top >= g.height || rows == 0 {
             return &[];
         }
+        let bpp = (g.bits_per_pixel / 8).max(1) as usize;
         let rows = rows.min(g.height - top) as usize;
-        let start = (top + g.y_offset) as usize * g.stride as usize + g.x_offset as usize;
-        let len = rows * g.stride as usize;
-        if start + len > self.map_len {
+        let Some(len) = rows.checked_mul(g.stride as usize) else {
             return &[];
-        }
+        };
+        let Some(start) = checked_fb_span(g, 0, top as usize, bpp, len, self.map_len) else {
+            return &[];
+        };
         // SAFETY: `start` and `len` are inside the read-only view of the
         // mapping checked above; no Rust reference aliases it.
         unsafe { std::slice::from_raw_parts(self.map.as_ptr().add(start), len) }
@@ -982,20 +982,47 @@ impl Framebuffer {
 
     /// Fill a rectangle with one gray level (0 = black, 255 = white).
     pub fn fill(&mut self, rect: Rect, gray: u8) {
-        let g = self.geometry;
-        let bottom = (rect.top + rect.height).min(g.height);
-        let right = (rect.left + rect.width).min(g.width);
-        if rect.left >= right {
+        let Some(clipped) = self.clip(rect) else {
             return;
-        }
-        for y in rect.top..bottom {
-            let row = ((y + g.y_offset) * g.stride + rect.left + g.x_offset) as usize;
-            let len = (right - rect.left) as usize;
-            if row + len > self.map_len {
+        };
+        let g = self.geometry;
+        let bpp = (g.bits_per_pixel / 8).max(1) as usize;
+        let pixels = clipped.width as usize;
+        let Some(byte_len) = pixels.checked_mul(bpp) else {
+            return;
+        };
+        let bottom = clipped.top.saturating_add(clipped.height);
+        for y in clipped.top..bottom {
+            let Some(row) = checked_fb_span(
+                g,
+                clipped.left as usize,
+                y as usize,
+                bpp,
+                byte_len,
+                self.map_len,
+            ) else {
                 break;
+            };
+            // SAFETY: bounds checked against the mapping length above; no Rust
+            // reference aliases this framebuffer mapping.
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(self.map.as_ptr().add(row), byte_len) };
+            match bpp {
+                1 => dst.fill(gray),
+                2 => {
+                    let px = gray_to_rgb565(gray);
+                    for chunk in dst.as_chunks_mut::<2>().0 {
+                        *chunk = px;
+                    }
+                }
+                4 => {
+                    let px = gray_to_rgba32(gray, self.alpha_first);
+                    for chunk in dst.as_chunks_mut::<4>().0 {
+                        *chunk = px;
+                    }
+                }
+                _ => break,
             }
-            // SAFETY: bounds checked against the mapping length above.
-            unsafe { std::ptr::write_bytes(self.map.as_ptr().add(row), gray, len) };
         }
     }
 
@@ -1019,26 +1046,53 @@ impl Framebuffer {
             return;
         };
         let g = self.geometry;
+        let bpp = (g.bits_per_pixel / 8).max(1) as usize;
         let width = clipped.width as usize;
+        let Some(dst_bytes) = width.checked_mul(bpp) else {
+            return;
+        };
+        let top_skip = (clipped.top - rect.top) as usize;
+        let left_skip = (clipped.left - rect.left) as usize;
         for row in 0..clipped.height as usize {
-            let src_off = (clipped.top - rect.top) as usize * src_stride
-                + row * src_stride
-                + (clipped.left - rect.left) as usize;
-            let dst_off = ((clipped.top as usize + row + g.y_offset as usize) * g.stride as usize)
-                + clipped.left as usize
-                + g.x_offset as usize;
-            if src_off + width > src.len() || dst_off + width > self.map_len {
+            let Some(src_off) = checked_src_offset(top_skip, row, src_stride, left_skip) else {
+                break;
+            };
+            let Some(src_end) = src_off.checked_add(width) else {
+                break;
+            };
+            let Some(dst_y) = (clipped.top as usize).checked_add(row) else {
+                break;
+            };
+            let Some(dst_off) = checked_fb_span(
+                g,
+                clipped.left as usize,
+                dst_y,
+                bpp,
+                dst_bytes,
+                self.map_len,
+            ) else {
+                break;
+            };
+            if src_end > src.len() {
                 break;
             }
-            let from = &src[src_off..src_off + width];
+            let from = &src[src_off..src_end];
             // SAFETY: the destination range was bounds-checked just above,
             // and the mapping is not aliased by any Rust reference.
-            let to =
-                unsafe { std::slice::from_raw_parts_mut(self.map.as_ptr().add(dst_off), width) };
-            if invert {
-                invert_into(to, from);
-            } else {
-                to.copy_from_slice(from);
+            let to = unsafe {
+                std::slice::from_raw_parts_mut(self.map.as_ptr().add(dst_off), dst_bytes)
+            };
+            match bpp {
+                1 => {
+                    if invert {
+                        invert_into(to, from);
+                    } else {
+                        to.copy_from_slice(from);
+                    }
+                }
+                2 => encode_gray_row_16(to, from, invert),
+                4 => encode_gray_row_32(to, from, invert, self.alpha_first),
+                _ => break,
             }
         }
     }
@@ -1166,11 +1220,88 @@ impl Framebuffer {
     }
 }
 
+/// Compute `(y + g.y_offset) * g.stride + (x + g.x_offset) * bpp` using
+/// checked arithmetic so 32-bit targets cannot wrap on overflow.
+#[inline]
+fn checked_fb_offset(g: Geometry, x: usize, y: usize, bpp: usize) -> Option<usize> {
+    let row_bytes = y
+        .checked_add(g.y_offset as usize)?
+        .checked_mul(g.stride as usize)?;
+    let col_bytes = x.checked_add(g.x_offset as usize)?.checked_mul(bpp)?;
+    row_bytes.checked_add(col_bytes)
+}
+
+/// Compute a checked framebuffer byte offset whose `byte_len` span stays
+/// within `map_len`.
+#[inline]
+fn checked_fb_span(
+    g: Geometry,
+    x: usize,
+    y: usize,
+    bpp: usize,
+    byte_len: usize,
+    map_len: usize,
+) -> Option<usize> {
+    let start = checked_fb_offset(g, x, y, bpp)?;
+    let end = start.checked_add(byte_len)?;
+    (end <= map_len).then_some(start)
+}
+
+/// Compute `(top_skip + row) * src_stride + left_skip` using checked
+/// arithmetic so source row indexing cannot wrap on 32-bit targets.
+#[inline]
+fn checked_src_offset(
+    top_skip: usize,
+    row: usize,
+    src_stride: usize,
+    left_skip: usize,
+) -> Option<usize> {
+    top_skip
+        .checked_add(row)?
+        .checked_mul(src_stride)?
+        .checked_add(left_skip)
+}
+
 /// `dst[i] = 255 - src[i]`; a plain loop the compiler vectorizes (NEON on
 /// the PW4).
 pub fn invert_into(dst: &mut [u8], src: &[u8]) {
     for (d, s) in dst.iter_mut().zip(src) {
         *d = !*s;
+    }
+}
+
+/// Pack an 8-bit grayscale pixel into little-endian RGB565 bytes, matching
+/// Plato's `set_pixel_rgb_16`.
+#[inline]
+pub(crate) fn gray_to_rgb565(g: u8) -> [u8; 2] {
+    let lo = (g >> 3) | ((g & 0b0001_1100) << 3);
+    let hi = (g & 0b1111_1000) | (g >> 5);
+    [lo, hi]
+}
+
+/// Pack an 8-bit grayscale pixel into 32-bit BGRA/RGBA or ARGB/ABGR bytes.
+#[inline]
+pub(crate) fn gray_to_rgba32(g: u8, alpha_first: bool) -> [u8; 4] {
+    if alpha_first {
+        [0xff, g, g, g]
+    } else {
+        [g, g, g, 0xff]
+    }
+}
+
+/// Convert one 8-bit grayscale scanline into 16-bit RGB565 pixels.
+pub(crate) fn encode_gray_row_16(dst: &mut [u8], src: &[u8], invert: bool) {
+    for (out, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+        let g = if invert { !v } else { v };
+        *out = gray_to_rgb565(g);
+    }
+}
+
+/// Convert one 8-bit grayscale scanline into 32-bit BGRA/ARGB pixels.
+pub(crate) fn encode_gray_row_32(dst: &mut [u8], src: &[u8], invert: bool, alpha_first: bool) {
+    for (out, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+        let g = if invert { !v } else { v };
+        *out = gray_to_rgba32(g, alpha_first);
     }
 }
 
@@ -1254,6 +1385,89 @@ mod tests {
         let mut dst = vec![0; 256];
         invert_into(&mut dst, &src);
         assert!(dst.iter().enumerate().all(|(i, &v)| v as usize == 255 - i));
+    }
+
+    #[test]
+    fn encode_gray_rows_handle_16bpp_and_32bpp_with_inversion() {
+        let src = [0u8, 0x80, 0xff];
+        let mut dst16 = [0u8; 6];
+        encode_gray_row_16(&mut dst16, &src, false);
+        assert_eq!(dst16, [0x00, 0x00, 0x10, 0x84, 0xff, 0xff]);
+        encode_gray_row_16(&mut dst16, &src, true);
+        assert_eq!(dst16, [0xff, 0xff, 0xef, 0x7b, 0x00, 0x00]);
+
+        let mut dst32 = [0u8; 12];
+        encode_gray_row_32(&mut dst32, &src, false, false);
+        assert_eq!(
+            dst32,
+            [0x00, 0x00, 0x00, 0xff, 0x80, 0x80, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff]
+        );
+        encode_gray_row_32(&mut dst32, &src, true, true);
+        assert_eq!(
+            dst32,
+            [0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x7f, 0x7f, 0xff, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn checked_fb_offsets_handle_8_16_32_bpp_and_reject_overflow() {
+        let g8 = Geometry {
+            width: 1072,
+            height: 1448,
+            stride: 1088,
+            bits_per_pixel: 8,
+            x_offset: 4,
+            y_offset: 2,
+            rotate: 0,
+        };
+        assert_eq!(checked_fb_offset(g8, 10, 3, 1), Some(5 * 1088 + 14));
+        assert_eq!(
+            checked_fb_span(g8, 10, 3, 1, 100, 5 * 1088 + 114),
+            Some(5 * 1088 + 14)
+        );
+        assert_eq!(checked_fb_span(g8, 10, 3, 1, 101, 5 * 1088 + 114), None);
+
+        let g16 = Geometry {
+            stride: 2176,
+            bits_per_pixel: 16,
+            ..g8
+        };
+        assert_eq!(checked_fb_offset(g16, 10, 3, 2), Some(5 * 2176 + 14 * 2));
+
+        let g32 = Geometry {
+            stride: 5056,
+            bits_per_pixel: 32,
+            ..g8
+        };
+        assert_eq!(checked_fb_offset(g32, 10, 3, 4), Some(5 * 5056 + 14 * 4));
+
+        // Overflow in y + y_offset, row * stride, x + x_offset, col * bpp, row + col, and start + len.
+        assert_eq!(checked_fb_offset(g32, 0, usize::MAX, 4), None);
+        assert_eq!(checked_fb_offset(g32, 0, usize::MAX / 2, 4), None);
+        assert_eq!(checked_fb_offset(g32, usize::MAX, 0, 4), None);
+        assert_eq!(checked_fb_offset(g32, usize::MAX / 2, 0, 4), None);
+        let g_max_stride = Geometry {
+            stride: u32::MAX,
+            x_offset: 0,
+            y_offset: 0,
+            ..g32
+        };
+        assert_eq!(
+            checked_fb_offset(
+                g_max_stride,
+                usize::MAX / 4,
+                usize::MAX / u32::MAX as usize,
+                4
+            ),
+            None
+        );
+        assert_eq!(checked_fb_span(g32, 10, 3, 4, usize::MAX, usize::MAX), None);
+
+        // Source row offset checked arithmetic.
+        assert_eq!(checked_src_offset(2, 3, 1072, 5), Some(5 * 1072 + 5));
+        assert_eq!(checked_src_offset(usize::MAX, 1, 1072, 0), None);
+        assert_eq!(checked_src_offset(0, usize::MAX / 2, 4, 0), None);
+        assert_eq!(checked_src_offset(0, 1, usize::MAX, 1), None);
     }
 
     #[test]

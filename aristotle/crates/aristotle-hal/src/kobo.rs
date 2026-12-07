@@ -30,10 +30,10 @@
 //!
 //! # Bits per pixel
 //!
-//! Plato can draw 8, 16 and 32 bpp panels; this build draws 8-bit gray only.
-//! Both first-batch models are expected to report 8 bpp (Plato only forces
-//! the depth down on older models), and any other depth is refused with an
-//! `Unsupported` error rather than written as if it were 8-bit.
+//! Nickel leaves `/dev/fb0` at 32 bpp on mark 7+ devices (such as the Clara HD
+//! and Libra 2), and at 16 bpp or 8 bpp on some firmware or after `fbdepth`.
+//! [`KoboGeometry::validate`] accepts 8, 16 and 32 bpp and rejects any other
+//! depth with `Unsupported` rather than writing pixels at the wrong stride.
 
 use std::fs::File;
 use std::io;
@@ -115,9 +115,10 @@ pub(crate) struct KoboGeometry {
 impl KoboGeometry {
     /// Check `FBIOGET_VSCREENINFO`/`FBIOGET_FSCREENINFO` against `model`.
     ///
-    /// Only 8 bpp is accepted: the rest of this build writes one gray byte
-    /// per pixel. A 16 or 32 bpp panel is an explicit `Unsupported` error,
-    /// not a silently corrupted frame.
+    /// Accepts 8, 16 (RGB565) and 32 (BGRA/ARGB) bpp: stock Nickel on Kobo
+    /// mark 7/9 devices (Clara HD, Libra 2) keeps `/dev/fb0` at 32 bpp when
+    /// paused, while `fbdepth`/KOReader may leave it at 8 or 16 bpp. Any other
+    /// pixel depth is refused with `Unsupported` instead of corrupting memory.
     pub fn validate(
         model: KoboModel,
         xres: u32,
@@ -126,11 +127,11 @@ impl KoboGeometry {
         bits_per_pixel: u32,
         rotate: u32,
     ) -> io::Result<Self> {
-        if bits_per_pixel != 8 {
+        if !matches!(bits_per_pixel, 8 | 16 | 32) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                    "Kobo {} framebuffer reports {bits_per_pixel} bpp; this build draws 8 bpp only",
+                    "Kobo {} framebuffer reports {bits_per_pixel} bpp; supported depths are 8, 16, and 32 bpp",
                     model.name()
                 ),
             ));
@@ -149,10 +150,12 @@ impl KoboGeometry {
                 ),
             ));
         }
-        if xres == 0 || yres == 0 || stride < xres {
+        let bytes_per_pixel = bits_per_pixel / 8;
+        let min_stride = xres.saturating_mul(bytes_per_pixel);
+        if xres == 0 || yres == 0 || stride < min_stride {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Kobo framebuffer {xres}x{yres} has row stride {stride}"),
+                format!("Kobo framebuffer {xres}x{yres} ({bits_per_pixel} bpp) has row stride {stride}, needs at least {min_stride}"),
             ));
         }
         Ok(Self {
@@ -390,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn the_kobo_geometry_accepts_both_models_at_8bpp_only() {
+    fn the_kobo_geometry_accepts_8_16_32_bpp_and_checks_stride() {
         assert_eq!(
             KoboGeometry::validate(KoboModel::ClaraHd, 1072, 1448, 1088, 8, 0)
                 .unwrap()
@@ -403,13 +406,23 @@ mod tests {
                 .height,
             1680
         );
+        // Stock Nickel on Libra 2 and Clara HD runs at 32 bpp (or 16 bpp).
+        let libra32 = KoboGeometry::validate(KoboModel::Libra2, 1264, 1680, 5056, 32, 1).unwrap();
+        assert_eq!(libra32.bits_per_pixel, 32);
+        assert_eq!(libra32.stride, 5056);
+        let clara16 = KoboGeometry::validate(KoboModel::ClaraHd, 1072, 1448, 2176, 16, 0).unwrap();
+        assert_eq!(clara16.bits_per_pixel, 16);
         // A real landscape report is accepted, as the driver decides.
         assert!(KoboGeometry::validate(KoboModel::ClaraHd, 1448, 1072, 1448, 8, 0).is_ok());
 
-        let sixteen =
-            KoboGeometry::validate(KoboModel::ClaraHd, 1072, 1448, 2176, 16, 0).unwrap_err();
-        assert_eq!(sixteen.kind(), io::ErrorKind::Unsupported);
-        assert!(sixteen.to_string().contains("16 bpp"));
+        // Unsupported pixel depth is rejected explicitly.
+        let twenty_four =
+            KoboGeometry::validate(KoboModel::ClaraHd, 1072, 1448, 3216, 24, 0).unwrap_err();
+        assert_eq!(twenty_four.kind(), io::ErrorKind::Unsupported);
+        assert!(twenty_four.to_string().contains("24 bpp"));
+        // Stride smaller than width * bytes_per_pixel is rejected.
+        assert!(KoboGeometry::validate(KoboModel::Libra2, 1264, 1680, 1280, 32, 1).is_err());
+        assert!(KoboGeometry::validate(KoboModel::ClaraHd, 1072, 1448, 1088, 16, 0).is_err());
         assert!(KoboGeometry::validate(KoboModel::Libra2, 1072, 1448, 1088, 8, 0).is_err());
         assert!(KoboGeometry::validate(KoboModel::ClaraHd, 1072, 1448, 1000, 8, 0).is_err());
         assert!(KoboGeometry::validate(KoboModel::ClaraHd, 0, 1448, 1088, 8, 0).is_err());

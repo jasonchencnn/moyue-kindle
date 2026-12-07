@@ -52,7 +52,9 @@
 use crate::canvas::{Canvas, Painter};
 use crate::geom::{Point, Rect};
 use crate::input::{Direction, Gesture, GestureConfig, GestureRecognizer, TouchEvent};
+use crate::screens::quick_panel::{QuickPanelState, QuickPanelView};
 use crate::text::TextEngine;
+use crate::theme::Styles;
 use crate::tree::{ActionId, Feedback, Hit, NodeId, Refresh, Tree};
 use crate::waveform::Waveform;
 
@@ -115,7 +117,10 @@ pub struct Ui {
     pages_since_full: u32,
     full_pending: bool,
     gestures: GestureRecognizer,
+    swipe_tracker: GestureRecognizer,
     pressed: Option<NodeId>,
+    quick_panel: Option<QuickPanelView>,
+    quick_panel_state: Option<(Styles, QuickPanelState)>,
     snapshot: Vec<Rect>,
     /// Repaint the whole screen and diff it on the next render.
     repaint_all: Option<Refresh>,
@@ -144,6 +149,7 @@ impl Ui {
         let (width, height) = (profile.width, profile.height);
         tree.set_density(profile.density);
         text.density = profile.density;
+        let gestures = GestureConfig::for_density(profile.density);
         Self {
             profile,
             tree,
@@ -155,10 +161,11 @@ impl Ui {
             full_refresh_every: 6,
             pages_since_full: 0,
             full_pending: true,
-            gestures: GestureRecognizer::new(crate::input::GestureConfig::for_density(
-                profile.density,
-            )),
+            gestures: GestureRecognizer::new(gestures),
+            swipe_tracker: GestureRecognizer::new(gestures),
             pressed: None,
+            quick_panel: None,
+            quick_panel_state: None,
             snapshot: Vec::new(),
             repaint_all: None,
             coalesce: Coalesce::Single,
@@ -196,6 +203,7 @@ impl Ui {
             self.screen = Rect::new(0, 0, width as i32, height as i32);
             self.pressed = None;
             self.snapshot.clear();
+            self.tree.needs_layout = true;
             self.fast = None;
             self.full_pending = true;
             self.repaint_all = Some(Refresh::Full);
@@ -222,9 +230,38 @@ impl Ui {
         }
         let old = std::mem::replace(&mut self.tree, tree);
         self.tree.needs_layout = true;
+        self.quick_panel = None;
+        self.sync_quick_panel();
         self.ensure_layout();
         self.snapshot = self.tree.snapshot();
         old
+    }
+
+    /// Mount, update, or hide the quick panel while preserving the screen beneath it.
+    /// A screen rebuild also rebuilds the open panel.
+    pub fn set_quick_panel(&mut self, styles: &Styles, state: Option<QuickPanelState>) {
+        self.quick_panel_state = state.map(|state| (styles.clone(), state));
+        self.sync_quick_panel();
+        self.floor = Some(Waveform::GLKW16);
+    }
+
+    /// The active quick controls, if the panel is open.
+    pub fn quick_panel_state(&self) -> Option<QuickPanelState> {
+        self.quick_panel_state.as_ref().map(|(_, state)| *state)
+    }
+
+    fn sync_quick_panel(&mut self) {
+        if let Some((styles, state)) = &self.quick_panel_state {
+            let view = self.quick_panel.get_or_insert_with(|| {
+                let view = QuickPanelView::build(&mut self.tree, styles);
+                self.tree.attach_overlay(view.root);
+                view
+            });
+            self.tree.set_hidden(view.root, false);
+            view.update(&mut self.tree, state);
+        } else if let Some(view) = &self.quick_panel {
+            self.tree.set_hidden(view.root, true);
+        }
     }
 
     pub fn night(&self) -> bool {
@@ -440,6 +477,7 @@ impl Ui {
     pub fn reset_gestures(&mut self) {
         let config = self.gestures.config;
         self.gestures = GestureRecognizer::new(config);
+        self.swipe_tracker = GestureRecognizer::new(self.swipe_tracker.config);
         self.release();
     }
 
@@ -457,11 +495,29 @@ impl Ui {
     }
 
     pub fn handle_touch(&mut self, ev: TouchEvent) -> Vec<UiEvent> {
+        self.handle_touch_with_swipe(ev).0
+    }
+
+    /// Handle normal UI input and return the recognized swipe with its origin
+    /// alongside the existing direction-only screen event.
+    pub fn handle_touch_with_swipe(&mut self, ev: TouchEvent) -> (Vec<UiEvent>, Option<Gesture>) {
         let mut out = Vec::new();
+        let mut swipe = None;
         for g in self.gestures.feed(ev) {
+            if matches!(g, Gesture::Swipe { .. }) {
+                swipe = Some(g);
+            }
             self.on_gesture(g, &mut out);
         }
-        out
+        (out, swipe)
+    }
+
+    /// Observe a swipe while another input handler owns taps and holds.
+    pub fn track_swipe(&mut self, ev: TouchEvent) -> Option<Gesture> {
+        self.swipe_tracker
+            .feed(ev)
+            .into_iter()
+            .find(|g| matches!(g, Gesture::Swipe { .. }))
     }
 
     fn release(&mut self) -> Option<NodeId> {
@@ -607,6 +663,79 @@ mod tests {
 
     fn style() -> TextStyle {
         TextStyle::new(FamilyId(0), 40.0)
+    }
+
+    #[test]
+    fn quick_panel_survives_rebuild_and_dismiss_restores_underlay() {
+        use crate::screens::quick_panel::action;
+
+        let underlay = |t: &mut Tree, gray| {
+            let root = t.add(Node::plain().bg(gray).action(1), []);
+            t.set_root(root);
+        };
+        let mut ui = ui(|t| underlay(t, 188));
+        let styles = Styles::new(FamilyId(0));
+        let state = QuickPanelState::default();
+        ui.set_quick_panel(&styles, Some(state));
+        assert_eq!(ui.render()[0].waveform, Waveform::GLKW16);
+        let mounted = ui.tree.len();
+        let point = Point { x: 500, y: 700 };
+        assert!(matches!(ui.tree.hit(point), Hit::Target(node)
+            if ui.tree.action(node) == Some(action::DISMISS)));
+
+        for _ in 0..2 {
+            ui.set_quick_panel(&styles, None);
+            assert_eq!(ui.render()[0].waveform, Waveform::GLKW16);
+            assert!(matches!(ui.tree.hit(point), Hit::Target(node)
+                if ui.tree.action(node) == Some(1)));
+            ui.set_quick_panel(&styles, Some(state));
+            ui.render();
+            assert_eq!(ui.tree.len(), mounted);
+        }
+        let mut next = Tree::new();
+        underlay(&mut next, 147);
+        ui.set_tree_with(next, Refresh::Auto);
+        ui.render();
+        assert!(matches!(ui.tree.hit(point), Hit::Target(node)
+            if ui.tree.action(node) == Some(action::DISMISS)));
+
+        ui.set_quick_panel(&styles, None);
+        ui.render();
+        let expected = self::ui(|t| underlay(t, 147));
+        assert_eq!(ui.screen(), expected.screen());
+    }
+
+    #[test]
+    fn tracked_swipe_retains_origin_and_preserves_screen_event() {
+        let mut ui = ui(|t| {
+            let root = t.add(Node::plain(), []);
+            t.set_root(root);
+        });
+        let from = Point { x: 200, y: 80 };
+        let to = Point { x: 210, y: 320 };
+        let event = |phase, at: Point, time_us| TouchEvent {
+            phase,
+            id: 0,
+            x: at.x,
+            y: at.y,
+            time_us,
+        };
+        ui.handle_touch(event(Phase::Down, from, 0));
+        ui.handle_touch(event(Phase::Move, to, 30_000));
+        let (events, swipe) = ui.handle_touch_with_swipe(event(Phase::Up, to, 60_000));
+        assert_eq!(events, vec![UiEvent::Swipe(Direction::Down)]);
+        let down = Some(Gesture::Swipe {
+            dir: Direction::Down,
+            from,
+            to,
+        });
+        assert_eq!(swipe, down);
+        ui.track_swipe(event(Phase::Down, from, 100_000));
+        assert!(ui.tick(700_000).is_empty());
+        assert_eq!(ui.track_swipe(event(Phase::Up, from, 710_000)), None);
+        ui.track_swipe(event(Phase::Down, from, 800_000));
+        ui.track_swipe(event(Phase::Move, to, 830_000));
+        assert_eq!(ui.track_swipe(event(Phase::Up, to, 860_000)), down);
     }
 
     #[test]

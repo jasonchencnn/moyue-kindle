@@ -187,14 +187,14 @@ pub fn build_candidate_bar(t: &mut Tree, s: &Styles, state: &KeyboardState) -> N
                 .gray(INK),
         );
         let pad = t.pad(Insets::vh(0, 14), label);
+        // The button keeps the 9 mm touch target on both axes. A 600 x 800
+        // panel at 167 DPI used to lay the word out at its natural 28 x 36
+        // px, under the 36 px minimum; the floor is in reference pixels so
+        // every panel scales it to its own finger-sized target.
         let btn = t.add(
-            Node::new(Kind::Fixed {
-                w: None,
-                h: Some(s.density.px(64)),
-            })
-            .in_pixels()
-            .action(action::CAND_BASE + (i as ActionId))
-            .feedback(Feedback::Invert),
+            Node::new(Kind::MinSize(Size::new(64, 64)))
+                .action(action::CAND_BASE + (i as ActionId))
+                .feedback(Feedback::Invert),
             [pad],
         );
         cand_nodes.push(btn);

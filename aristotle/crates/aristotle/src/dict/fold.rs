@@ -30,7 +30,8 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
@@ -216,6 +217,22 @@ fn indexable(word: &str) -> bool {
 }
 
 /// What [`build`] found.
+/// Distinguishes the temporary files of index builders running at the same
+/// time: restarting the dictionary service can start a second builder for a
+/// dictionary whose first build is still going.
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+/// The file `build` writes before it is renamed into place: unique per
+/// process and call, so two builders cannot write the same temporary file.
+fn temp_path(out: &Path) -> PathBuf {
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let name = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "fold".to_string());
+    out.with_file_name(format!(".{name}.tmp.{}.{seq}", std::process::id()))
+}
+
 #[derive(Debug, Default)]
 pub struct BuildStats {
     pub idx_entries: u32,
@@ -272,9 +289,7 @@ pub fn build(index: &Index, out: &Path) -> io::Result<BuildStats> {
     if let Some(dir) = out.parent() {
         fs::create_dir_all(dir)?;
     }
-    let mut tmp = out.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp);
+    let tmp = temp_path(out);
     {
         let mut w = BufWriter::new(File::create(&tmp)?);
         w.write_all(&[0u8; HEADER as usize])?;
@@ -317,6 +332,31 @@ pub fn build(index: &Index, out: &Path) -> io::Result<BuildStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_index_files_are_unique() {
+        // A service reload while a build is running starts a second builder
+        // for the same dictionary: the two must not share a temporary file.
+        let out = Path::new("/mnt/us/.aristotle/dict-index/grc-pl-12-0.fold");
+        let first = temp_path(out);
+        let second = temp_path(out);
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), out.parent());
+        assert_eq!(second.parent(), out.parent());
+        let name = first
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        assert!(
+            name.starts_with(".grc-pl-12-0.fold.tmp."),
+            "the temporary file is hidden and names the index: {name}"
+        );
+        assert!(
+            name.contains(&format!(".tmp.{}.", std::process::id())),
+            "the pid is in the name: {name}"
+        );
+        assert_ne!(first, out, "the index itself is never written in place");
+    }
 
     #[test]
     fn folding() {

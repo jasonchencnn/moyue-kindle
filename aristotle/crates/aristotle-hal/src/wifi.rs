@@ -9,8 +9,87 @@
 use std::collections::HashMap;
 use std::io;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use aristotle_screen::WifiBadge;
+
+/// How long a cached [`WifiStatus`] is considered fresh before background
+/// callers trigger an asynchronous refresh.
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
+const LAST_ASSOCIATION_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct StatusCache {
+    revision: u64,
+    snapshot: Option<(Instant, WifiStatus)>,
+}
+
+impl StatusCache {
+    fn begin_probe(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
+
+    fn store(&mut self, revision: u64, at: Instant, status: &WifiStatus) {
+        if self.revision == revision {
+            self.snapshot = Some((at, status.clone()));
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.revision += 1;
+        self.snapshot = None;
+    }
+}
+
+static STATUS_CACHE: OnceLock<Mutex<StatusCache>> = OnceLock::new();
+static REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn cache_slot() -> &'static Mutex<StatusCache> {
+    STATUS_CACHE.get_or_init(Mutex::default)
+}
+
+/// Clear any cached [`WifiStatus`] after a radio or association change.
+pub fn invalidate_status_cache() {
+    if let Ok(mut guard) = cache_slot().lock() {
+        guard.invalidate();
+    }
+}
+
+/// Return the most recently observed [`WifiStatus`] without spawning external
+/// commands, along with whether it is still within [`STATUS_CACHE_TTL`].
+pub fn cached_status() -> Option<(WifiStatus, bool)> {
+    let guard = cache_slot().lock().ok()?;
+    let (at, st) = guard.snapshot.as_ref()?;
+    Some((st.clone(), at.elapsed() < STATUS_CACHE_TTL))
+}
+
+/// Refresh [`WifiStatus`] on a background thread and invoke `on_done` once it
+/// completes. Concurrent calls are coalesced so at most one probe runs at a
+/// time, keeping the UI loop non-blocking.
+pub fn refresh_status_async<F>(on_done: F)
+where
+    F: FnOnce(WifiStatus) + Send + 'static,
+{
+    if REFRESH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("wifi-status".into())
+        .spawn(move || {
+            let st = status();
+            REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+            on_done(st);
+        });
+    if spawned.is_err() {
+        REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 /// A scanned or saved wireless access point.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,13 +124,24 @@ pub struct WifiStatus {
 }
 
 impl WifiStatus {
+    /// The associated SSID when the Wi-Fi radio is on.
+    pub fn active_ssid(&self) -> Option<&str> {
+        if self.enabled && !self.airplane_mode {
+            self.connected_ssid
+                .as_deref()
+                .filter(|ssid| !ssid.is_empty())
+        } else {
+            None
+        }
+    }
+
     /// Convert into the compact [`WifiBadge`] shown in status bars and reader chrome.
     pub fn badge(&self) -> WifiBadge {
         if self.airplane_mode {
             WifiBadge::Airplane
         } else if !self.enabled {
             WifiBadge::Off
-        } else if self.connected_ssid.is_some() {
+        } else if self.active_ssid().is_some() {
             WifiBadge::Connected {
                 signal: self.signal_bars.min(4),
             }
@@ -61,59 +151,103 @@ impl WifiStatus {
     }
 }
 
+/// Check whether Linux wireless interface `wlan0` is administratively UP via sysfs.
+fn wlan0_is_up() -> Option<bool> {
+    let raw = std::fs::read_to_string("/sys/class/net/wlan0/flags").ok()?;
+    let hex = raw.trim().strip_prefix("0x").unwrap_or(raw.trim());
+    let flags = u32::from_str_radix(hex, 16).ok()?;
+    Some((flags & 0x1) != 0) // IFF_UP == 0x1
+}
+
 /// Query current Wi-Fi and airplane-mode status.
 pub fn status() -> WifiStatus {
+    let (revision, previous) = cache_slot().lock().map_or((0, None), |mut cache| {
+        (cache.begin_probe(), cache.snapshot.clone())
+    });
     let wireless_enable = crate::powerd::get_prop("com.lab126.cmd", "wirelessEnable", true)
         .ok()
-        .and_then(|v| v.trim().parse::<i32>().ok());
-
-    let (airplane_mode, enabled) = match wireless_enable {
-        Some(0) => (true, false),
-        Some(_) => (false, true),
-        None => (false, true),
+        .and_then(|v| match v.trim() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        });
+    let interface_up = wlan0_is_up();
+    let radio = radio_status(wireless_enable, interface_up);
+    let mut wpa = if radio.enabled {
+        run_wpa(&["status"])
+            .ok()
+            .as_deref()
+            .and_then(read_wpa_status)
+    } else {
+        None
     };
-
-    if airplane_mode {
-        return WifiStatus {
-            airplane_mode: true,
-            enabled: false,
-            connected_ssid: None,
-            ip: None,
-            signal_bars: 0,
-        };
+    if let Some(st) = wpa.as_mut().filter(|st| st.active_ssid().is_some()) {
+        st.signal_bars = run_wpa(&["signal_poll"])
+            .ok()
+            .as_deref()
+            .and_then(parse_signal_poll_rssi)
+            .map_or(0, dbm_to_bars);
     }
-
-    let wpa_out = run_wpa(&["status"]).unwrap_or_default();
-    let mut st = parse_wpa_status(&wpa_out);
-    st.airplane_mode = false;
-    st.enabled = enabled;
-    if st.connected_ssid.is_some() && st.signal_bars == 0 {
-        if let Ok(sig) = run_wpa(&["signal_poll"]) {
-            if let Some(dbm) = parse_signal_poll_rssi(&sig) {
-                st.signal_bars = dbm_to_bars(dbm);
-            } else {
-                st.signal_bars = 3;
-            }
-        } else {
-            st.signal_bars = 3;
-        }
+    let previous = previous.filter(|_| interface_up != Some(false));
+    let (at, st) = observed_status(Instant::now(), radio, wpa, previous);
+    if let Ok(mut cache) = cache_slot().lock() {
+        cache.store(revision, at, &st);
     }
     st
+}
+
+fn radio_status(wireless_enable: Option<bool>, interface_up: Option<bool>) -> WifiStatus {
+    WifiStatus {
+        airplane_mode: wireless_enable == Some(false),
+        enabled: wireless_enable.or(interface_up).unwrap_or(true),
+        ..WifiStatus::default()
+    }
+}
+
+fn observed_status(
+    now: Instant,
+    radio: WifiStatus,
+    wpa: Option<WifiStatus>,
+    previous: Option<(Instant, WifiStatus)>,
+) -> (Instant, WifiStatus) {
+    // A failed query can race with wpa_supplicant restarting. Keep the
+    // last association briefly, without renewing the observation time.
+    if let Some(previous) = previous.filter(|(at, st)| {
+        radio.enabled
+            && wpa.is_none()
+            && now.duration_since(*at) < LAST_ASSOCIATION_TTL
+            && st.active_ssid().is_some()
+    }) {
+        return previous;
+    }
+    (now, wpa.unwrap_or(radio))
 }
 
 /// Enable or disable the wireless radio (`on = false` enables airplane mode on Kindle).
 pub fn set_wireless_enabled(on: bool) -> io::Result<()> {
     let val = if on { "1" } else { "0" };
     if crate::powerd::set_prop("com.lab126.cmd", "wirelessEnable", val, true).is_ok() {
+        // Also nudge wifid directly and drop active association when disabling,
+        // so airplane mode disconnects immediately even under GUI takeover.
+        let _ = crate::powerd::set_prop("com.lab126.wifid", "enable", val, true);
+        if !on {
+            let _ = run_wpa(&["disconnect"]);
+        }
+        invalidate_status_cache();
         return Ok(());
     }
     // Fallback for Kobo or non-lipc Linux environments.
-    let status = Command::new("ifconfig")
+    if !on {
+        let _ = run_wpa(&["disconnect"]);
+    }
+    let result = Command::new("ifconfig")
         .args(["wlan0", if on { "up" } else { "down" }])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()?;
+        .status();
+    invalidate_status_cache();
+    let status = result?;
     if status.success() {
         Ok(())
     } else {
@@ -170,12 +304,14 @@ pub fn connect(ssid: &str, password: Option<&str>) -> io::Result<()> {
     run_wpa(&["enable_network", &net_id])?;
     run_wpa(&["select_network", &net_id])?;
     let _ = run_wpa(&["save_config"]);
+    invalidate_status_cache();
     Ok(())
 }
 
 /// Disconnect from the currently associated access point.
 pub fn disconnect() -> io::Result<()> {
     let _ = run_wpa(&["disconnect"])?;
+    invalidate_status_cache();
     Ok(())
 }
 
@@ -185,25 +321,56 @@ pub fn forget(ssid: &str) -> io::Result<()> {
     if let Some(id) = find_saved_network_id(&saved_out, ssid) {
         let _ = run_wpa(&["remove_network", &id])?;
         let _ = run_wpa(&["save_config"]);
+        invalidate_status_cache();
     }
     Ok(())
 }
 
 fn run_wpa(args: &[&str]) -> io::Result<String> {
-    let out = Command::new("wpa_cli")
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new("wpa_cli")
         .arg("-i")
         .arg("wlan0")
         .args(args)
         .stdin(Stdio::null())
-        .output()?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(io::Error::other(format!(
-            "wpa_cli {:?}: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                let mut stdout = String::new();
+                let mut stderr = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut stdout);
+                }
+                if let Some(mut err) = child.stderr.take() {
+                    let _ = err.read_to_string(&mut stderr);
+                }
+                if status.success() {
+                    return Ok(stdout);
+                }
+                return Err(io::Error::other(format!(
+                    "wpa_cli {:?}: {}",
+                    args,
+                    stderr.trim()
+                )));
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("wpa_cli {:?}: timed out", args),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
     }
 }
 
@@ -224,7 +391,11 @@ pub fn dbm_to_bars(dbm: i32) -> u8 {
 
 /// Parse `wpa_cli status` output into a [`WifiStatus`].
 pub fn parse_wpa_status(raw: &str) -> WifiStatus {
-    let mut state_completed = false;
+    read_wpa_status(raw).unwrap_or_else(|| radio_status(Some(true), None))
+}
+
+fn read_wpa_status(raw: &str) -> Option<WifiStatus> {
+    let mut state = None;
     let mut ssid = None;
     let mut ip = None;
     for line in raw.lines() {
@@ -232,18 +403,23 @@ pub fn parse_wpa_status(raw: &str) -> WifiStatus {
             continue;
         };
         match k.trim() {
-            "wpa_state" => state_completed = v.trim() == "COMPLETED",
+            "wpa_state" => state = Some(v.trim()),
             "ssid" if !v.trim().is_empty() => ssid = Some(v.trim().to_string()),
             "ip_address" if !v.trim().is_empty() => ip = Some(v.trim().to_string()),
             _ => {}
         }
     }
-    WifiStatus {
-        airplane_mode: false,
-        enabled: true,
-        connected_ssid: if state_completed { ssid } else { None },
-        ip: if state_completed { ip } else { None },
-        signal_bars: 0,
+    match state? {
+        "COMPLETED" => Some(WifiStatus {
+            connected_ssid: Some(ssid?),
+            ip,
+            ..radio_status(Some(true), None)
+        }),
+        "DISCONNECTED" | "INTERFACE_DISABLED" | "INACTIVE" | "SCANNING" | "AUTHENTICATING"
+        | "ASSOCIATING" | "ASSOCIATED" | "4WAY_HANDSHAKE" | "GROUP_HANDSHAKE" => {
+            Some(radio_status(Some(true), None))
+        }
+        _ => None,
     }
 }
 
@@ -344,6 +520,76 @@ mod tests {
         let dis = parse_wpa_status("wpa_state=DISCONNECTED\n");
         assert_eq!(dis.connected_ssid, None);
         assert_eq!(dis.badge(), WifiBadge::Disconnected);
+    }
+
+    #[test]
+    fn radio_state_distinguishes_airplane_from_interface_down() {
+        assert_eq!(
+            radio_status(Some(false), Some(true)).badge(),
+            WifiBadge::Airplane
+        );
+        assert_eq!(radio_status(None, Some(false)).badge(), WifiBadge::Off);
+        assert_eq!(
+            radio_status(None, Some(true)).badge(),
+            WifiBadge::Disconnected
+        );
+    }
+
+    #[test]
+    fn failed_probe_keeps_last_association_but_explicit_disconnect_clears_it() {
+        let connected = parse_wpa_status("wpa_state=COMPLETED\nssid=HomeWifi");
+        assert_eq!(connected.badge(), WifiBadge::Connected { signal: 0 });
+        let radio = radio_status(Some(true), Some(true));
+        let at = Instant::now();
+        for raw in [None, Some("FAIL\n"), Some("ssid=HomeWifi\n")] {
+            assert_eq!(
+                observed_status(
+                    at,
+                    radio.clone(),
+                    raw.and_then(read_wpa_status),
+                    Some((at, connected.clone()))
+                ),
+                (at, connected.clone())
+            );
+        }
+        assert_eq!(
+            observed_status(
+                at,
+                radio.clone(),
+                read_wpa_status("wpa_state=DISCONNECTED\n"),
+                Some((at, connected.clone()))
+            )
+            .1
+            .badge(),
+            WifiBadge::Disconnected
+        );
+        assert_eq!(
+            observed_status(
+                at + LAST_ASSOCIATION_TTL,
+                radio,
+                None,
+                Some((at, connected))
+            )
+            .1
+            .badge(),
+            WifiBadge::Disconnected
+        );
+    }
+
+    #[test]
+    fn cache_rejects_probes_older_than_a_new_snapshot_or_radio_change() {
+        let mut cache = StatusCache::default();
+        let older = cache.begin_probe();
+        let newer = cache.begin_probe();
+        let connected = parse_wpa_status("wpa_state=COMPLETED\nssid=HomeWifi");
+        cache.store(newer, Instant::now(), &connected);
+        cache.store(older, Instant::now(), &WifiStatus::default());
+        assert_eq!(cache.snapshot.as_ref().map(|(_, st)| st), Some(&connected));
+
+        let in_flight = cache.begin_probe();
+        cache.invalidate();
+        cache.store(in_flight, Instant::now(), &connected);
+        assert!(cache.snapshot.is_none());
     }
 
     #[test]

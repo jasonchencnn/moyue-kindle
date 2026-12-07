@@ -1,20 +1,20 @@
-# Build output
 target/
+.DS_Store
 *.png.actual
 /out/
-dist/
+.claude/settings.local.json
 
-# Local toolchains, fetched engine sources and device build caches
+# koreader/crengine：第三方源码与产物都不入库。
+# 用 engine/vendor/* 而不是 engine/vendor/，是为了让 engine/vendor/.gitignore
+# 自己能被跟踪（父目录整个被排除时，子目录的 .gitignore 也不生效）。
 engine/vendor/*
 !engine/vendor/.gitignore
-aristotle/target/
-.cache/
-ARISTOTLE_CACHE/
+engine/out*.png
 
-# OS / editor noise
-.DS_Store
-*.swp
-.idea/
-.vscode/
+# 工具与素材的本地产物不入库。
+.codex/
 __pycache__/
-*.pyc
+docs/xhs/**/promo/source/build/
+docs/xhs/**/promo/source/plates/
+*.mp4
+docs/xhs/**/promo/source/test/

@@ -66,6 +66,28 @@ pub struct Index {
     /// book deleted and copied back over USB resumes where it was.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<BookRecord>,
+    /// User-defined custom shelves (categories) grouping local books by ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shelves: Vec<ShelfRecord>,
+}
+
+/// A user-defined custom shelf / category in the local library.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShelfRecord {
+    /// Stable persistent ID (UUIDv4).
+    #[serde(default)]
+    pub id: String,
+    /// Display name chosen by the reader.
+    pub name: String,
+    /// Book IDs (`BookRecord::id`) belonging to this shelf.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub book_ids: Vec<String>,
+    /// Unix seconds when the shelf was created.
+    #[serde(default)]
+    pub created_at: i64,
+    /// Unix seconds when the shelf was last modified.
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 /// Size and modification time: the cheap "has this file changed" test. Both
@@ -378,6 +400,12 @@ impl Index {
                     book.cover = Some(base.to_string());
                     dirty = true;
                 }
+            }
+        }
+        for shelf in &mut index.shelves {
+            if shelf.id.is_empty() {
+                shelf.id = generate_annotation_id();
+                dirty = true;
             }
         }
         if dirty {
@@ -913,5 +941,42 @@ mod tests {
             Some("previous"),
             "no fallback happened, the backup was not read or changed"
         );
+    }
+
+    #[test]
+    fn custom_shelves_roundtrip_and_survive_scan_absorb() {
+        let dir = crate::testdir("index-shelves");
+        let p = dir.join(INDEX_FILE);
+        let idx = Index {
+            version: INDEX_VERSION,
+            shelves: vec![ShelfRecord {
+                id: String::new(),
+                name: "历史小说".into(),
+                book_ids: vec!["book-1".into(), "book-2".into()],
+                created_at: 100,
+                updated_at: 200,
+            }],
+            ..Index::default()
+        };
+        idx.save(&p).unwrap();
+
+        let mut loaded = Index::load(&p).unwrap();
+        assert_eq!(loaded.shelves.len(), 1);
+        assert_eq!(loaded.shelves[0].name, "历史小说");
+        assert_eq!(loaded.shelves[0].book_ids, vec!["book-1", "book-2"]);
+        assert_eq!(
+            loaded.shelves[0].id.len(),
+            36,
+            "missing shelf id is backfilled with UUIDv4"
+        );
+
+        // Background scan does not own custom shelves; absorbing a scan preserves them.
+        let scanned = Index {
+            version: INDEX_VERSION,
+            ..Index::default()
+        };
+        loaded.absorb_scan(scanned);
+        assert_eq!(loaded.shelves.len(), 1);
+        assert_eq!(loaded.shelves[0].name, "历史小说");
     }
 }

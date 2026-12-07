@@ -16,6 +16,7 @@
 use super::library::{status_line, CoverMode, StatusLine};
 use crate::geom::{Insets, Rect, Size};
 use crate::icons::Icon;
+use crate::layout_spec::SettingsSpec;
 use crate::status::LoadingNodes;
 use crate::text::{Align, Paragraph, TextEngine};
 use crate::theme::{home_margin, Styles, CARD, INK, INK_MID, PAPER, RULE};
@@ -103,6 +104,10 @@ pub mod action {
     pub const ENABLE_JIANGUOYUN: ActionId = 135;
     /// The Nutstore account row: opens the account setup.
     pub const JIANGUOYUN_ACCOUNT: ActionId = 136;
+    /// Toggle the Cloud BookSource channel.
+    pub const ENABLE_BOOKSOURCE: ActionId = 137;
+    /// Toggle the Z-Library channel.
+    pub const ENABLE_ZLIBRARY: ActionId = 138;
 }
 
 /// Light presets: Off (0), Night (2), Medium (10), Bright (20).
@@ -162,6 +167,10 @@ pub struct BatteryInfo<'a> {
 /// hardware keys, warmth/rotation, and device management.
 #[derive(Clone, Default)]
 pub struct SettingsExtra<'a> {
+    /// Whether the Cloud BookSource channel is shown.
+    pub enable_booksource: Option<bool>,
+    /// Whether the Z-Library channel is shown, if supported.
+    pub enable_zlibrary: Option<bool>,
     /// Summary label for the reader header/footer preset (e.g. "完整" / "沉浸").
     pub reader_bars: Option<&'a str>,
     /// Summary label for Wi-Fi connection (SSID / Not connected / Airplane).
@@ -309,7 +318,14 @@ impl Widget for SettingBar {
     }
 }
 
-fn setting_chip(t: &mut Tree, s: &Styles, label: &str, selected: bool, id: ActionId) -> NodeId {
+fn setting_chip(
+    t: &mut Tree,
+    s: &Styles,
+    label: &str,
+    selected: bool,
+    id: ActionId,
+    spec: &SettingsSpec,
+) -> NodeId {
     let style = if selected {
         s.font_xs().bold().line_height(1.0)
     } else {
@@ -317,8 +333,8 @@ fn setting_chip(t: &mut Tree, s: &Styles, label: &str, selected: bool, id: Actio
     };
     let l = t.label(label, style);
     let pad = t.pad(Insets::new(2, 24, 0, 24), l);
-    let row = t.add(
-        Node::row(0)
+    t.add(
+        Node::new(Kind::MinSize(Size::new(spec.chip_min_w, spec.chip_h)))
             .cross(Cross::Center)
             .border(if selected { 0 } else { 2 }, INK, 20)
             .bg(PAPER)
@@ -326,8 +342,7 @@ fn setting_chip(t: &mut Tree, s: &Styles, label: &str, selected: bool, id: Actio
             .feedback(Feedback::Invert)
             .action(id),
         [pad],
-    );
-    t.fixed(None, Some(72), Some(row))
+    )
 }
 
 fn single_card(
@@ -371,6 +386,7 @@ fn screensaver_card(
     value: &str,
     cycle_action: ActionId,
     choose: bool,
+    spec: &SettingsSpec,
 ) -> NodeId {
     let l = t.label(label, s.font_sm());
     let left_col = t.add(Node::column(0).flex(1), [l]);
@@ -378,7 +394,7 @@ fn screensaver_card(
     let chevron = t.icon(Icon::ChevronRight, 28, INK);
     let cycle_content = t.add(Node::row(10).cross(Cross::Center), [val, chevron]);
     let cycle_btn = t.add(
-        Node::new(Kind::MinSize(Size::new(0, 64)))
+        Node::new(Kind::MinSize(Size::new(spec.chip_min_w, 64)))
             .action(cycle_action)
             .feedback(Feedback::Invert),
         [cycle_content],
@@ -394,7 +410,7 @@ fn screensaver_card(
             [choose_label, choose_chevron],
         );
         let choose_btn = t.add(
-            Node::new(Kind::MinSize(Size::new(0, 64)))
+            Node::new(Kind::MinSize(Size::new(spec.chip_min_w, 64)))
                 .action(action::SLEEP_IMAGE)
                 .feedback(Feedback::Invert),
             [choose_content],
@@ -414,6 +430,7 @@ fn light_card(
     steps: u32,
     presets: &[(Msg, u32)],
     light_node: &mut Option<NodeId>,
+    spec: &SettingsSpec,
 ) -> NodeId {
     let value_str = if step == 0 {
         tr(Msg::SettingsLightOff).to_string()
@@ -447,6 +464,7 @@ fn light_card(
             label,
             active_preset == Some(i),
             action::LIGHT_PRESET + i as ActionId,
+            spec,
         ));
     }
     let chips_row = t.add(Node::row(14).cross(Cross::Center), chip_nodes);
@@ -455,14 +473,14 @@ fn light_card(
     let col = t.add(Node::column(16), [head, bottom_row]);
     let pad = t.pad(Insets::vh(20, 28), col);
     t.add(
-        Node::new(Kind::MinSize(Size::new(0, 171)))
+        Node::new(Kind::MinSize(Size::new(0, spec.light_card_h)))
             .bg(CARD)
             .border(0, CARD, 20),
         [pad],
     )
 }
 
-fn covers_card(t: &mut Tree, s: &Styles, current: CoverMode) -> NodeId {
+fn covers_card(t: &mut Tree, s: &Styles, current: CoverMode, spec: &SettingsSpec) -> NodeId {
     let l = t.label(tr(Msg::SettingsCovers), s.font_sm());
     let selected_idx = CoverMode::ALL.iter().position(|&m| m == current);
     let labels = [
@@ -478,6 +496,7 @@ fn covers_card(t: &mut Tree, s: &Styles, current: CoverMode) -> NodeId {
             label,
             selected_idx == Some(i),
             action::COVERS + i as ActionId,
+            spec,
         ));
     }
     let chips_row = t.add(Node::row(14).cross(Cross::Center), chip_nodes);
@@ -536,6 +555,7 @@ fn pager_block(
     prev_node: &mut NodeId,
     pager_label_node: &mut NodeId,
     next_node: &mut NodeId,
+    spec: &SettingsSpec,
 ) -> NodeId {
     let prev_ico = t.icon(Icon::ChevronLeft, 44, RULE);
     let prev_pad = t.pad(Insets::all(22), prev_ico);
@@ -573,12 +593,31 @@ fn pager_block(
         Node::row(0).cross(Cross::Center),
         [prev_btn, center, next_btn],
     );
-    t.fixed(None, Some(104), Some(pager))
+    t.fixed(None, Some(spec.pager_h), Some(pager))
 }
 
 impl Settings {
+    /// Builds the settings screen for the reference panel of `s`'s density.
+    ///
+    /// Callers that know the panel's native size use
+    /// [`build_for_size`](Self::build_for_size).
+    pub fn build(text: &mut TextEngine, s: &Styles, v: &SystemView) -> (Tree, Self) {
+        let size = Size::new(
+            s.density.px(crate::geom::SCREEN_WIDTH),
+            s.density.px(crate::geom::SCREEN_HEIGHT),
+        );
+        Self::build_for_size(text, s, v, size)
+    }
+
+    /// Builds the settings screen for a panel of `size` native pixels.
     #[allow(clippy::vec_init_then_push)]
-    pub fn build(_text: &mut TextEngine, s: &Styles, v: &SystemView) -> (Tree, Self) {
+    pub fn build_for_size(
+        _text: &mut TextEngine,
+        s: &Styles,
+        v: &SystemView,
+        size: Size,
+    ) -> (Tree, Self) {
+        let spec = SettingsSpec::for_size(size, s.density);
         let mut t = Tree::new();
         let bar = status_line(&mut t, s, &v.status);
         let status = t.pad(Insets::new(0, home_margin(), 0, home_margin()), bar.root);
@@ -596,7 +635,7 @@ impl Settings {
             s.font_lg().bold().line_height(1.2).tracking(4.0),
         );
         let header = t.add(Node::row(20).cross(Cross::Center), [back, title]);
-        let header = t.fixed(None, Some(112), Some(header));
+        let header = t.fixed(None, Some(spec.header_h), Some(header));
         let header = t.pad(Insets::new(0, home_margin(), 0, home_margin()), header);
 
         let mut light_node = None;
@@ -610,7 +649,7 @@ impl Settings {
             tr(Msg::SettingsSectionScreen),
             s.font_sm().bold().line_height(1.2),
         ));
-        screen_top.push(t.gap(0, 12));
+        screen_top.push(t.gap(0, spec.card_gap));
         if let Some((step, steps)) = v.light {
             screen_top.push(light_card(
                 &mut t,
@@ -619,18 +658,19 @@ impl Settings {
                 steps,
                 &LIGHT_PRESETS,
                 &mut light_node,
+                spec,
             ));
-            screen_top.push(t.gap(0, 12));
+            screen_top.push(t.gap(0, spec.card_gap));
         }
         let screen_top_block = t.add(Node::column(0), screen_top);
 
         let mut screen_rest_items = vec![
             toggle_card(&mut t, s, tr(Msg::SettingsNight), v.night, action::NIGHT),
-            t.gap(0, 12),
-            covers_card(&mut t, s, v.covers),
+            t.gap(0, spec.card_gap),
+            covers_card(&mut t, s, v.covers, spec),
         ];
         if let Some((w_step, w_max)) = v.extra.warmth {
-            screen_rest_items.push(t.gap(0, 12));
+            screen_rest_items.push(t.gap(0, spec.card_gap));
             let w_val = format!("{w_step} / {w_max}");
             let lbl = t.label(tr(Msg::DeviceSettingsHwWarmth), s.font_sm());
             let left = t.add(Node::column(0).flex(1), [lbl]);
@@ -639,8 +679,8 @@ impl Settings {
             let minus_c = t.align(0.5, 0.5, minus_lb);
             let minus = t.add(
                 Node::new(Kind::Fixed {
-                    w: Some(64),
-                    h: Some(56),
+                    w: Some(spec.step_w),
+                    h: Some(spec.step_h),
                 })
                 .bg(PAPER)
                 .border(2, INK, 14)
@@ -652,8 +692,8 @@ impl Settings {
             let plus_c = t.align(0.5, 0.5, plus_lb);
             let plus = t.add(
                 Node::new(Kind::Fixed {
-                    w: Some(64),
-                    h: Some(56),
+                    w: Some(spec.step_w),
+                    h: Some(spec.step_h),
                 })
                 .bg(PAPER)
                 .border(2, INK, 14)
@@ -666,7 +706,7 @@ impl Settings {
             screen_rest_items.push(single_card(&mut t, row, None, Feedback::None));
         }
         if let Some(als_on) = v.extra.auto_brightness {
-            screen_rest_items.push(t.gap(0, 12));
+            screen_rest_items.push(t.gap(0, spec.card_gap));
             screen_rest_items.push(toggle_card(
                 &mut t,
                 s,
@@ -676,7 +716,7 @@ impl Settings {
             ));
         }
         if let Some(orient) = v.extra.orientation {
-            screen_rest_items.push(t.gap(0, 12));
+            screen_rest_items.push(t.gap(0, spec.card_gap));
             screen_rest_items.push(value_card(
                 &mut t,
                 s,
@@ -685,7 +725,7 @@ impl Settings {
                 action::ORIENTATION,
             ));
         }
-        screen_rest_items.push(t.gap(0, 28));
+        screen_rest_items.push(t.gap(0, spec.section_gap));
         let screen_rest_block = t.add(Node::column(0), screen_rest_items);
 
         let clock_style_idx = v.clock_style.min(CLOCK_STYLES.len() - 1);
@@ -694,7 +734,7 @@ impl Settings {
                 tr(Msg::SettingsHomeSection),
                 s.font_sm().bold().line_height(1.2),
             ),
-            t.gap(0, 12),
+            t.gap(0, spec.card_gap),
             value_card(
                 &mut t,
                 s,
@@ -702,7 +742,7 @@ impl Settings {
                 tr(CLOCK_STYLES[clock_style_idx]),
                 action::CLOCK_STYLE,
             ),
-            t.gap(0, 12),
+            t.gap(0, spec.card_gap),
             toggle_card(
                 &mut t,
                 s,
@@ -710,7 +750,7 @@ impl Settings {
                 v.home_stats,
                 action::HOME_STATS,
             ),
-            t.gap(0, 12),
+            t.gap(0, spec.card_gap),
         ];
         let home_top_block = t.add(Node::column(0), home_top_items);
 
@@ -722,7 +762,7 @@ impl Settings {
                 v.home_quote,
                 action::HOME_QUOTE,
             ),
-            t.gap(0, 12),
+            t.gap(0, spec.card_gap),
             toggle_card(
                 &mut t,
                 s,
@@ -739,7 +779,7 @@ impl Settings {
             tr(Msg::SettingsSectionReading),
             s.font_sm().bold().line_height(1.2),
         ));
-        reading_items.push(t.gap(0, 12));
+        reading_items.push(t.gap(0, spec.card_gap));
         reading_items.push(value_card(
             &mut t,
             s,
@@ -747,7 +787,7 @@ impl Settings {
             v.font,
             action::FONT,
         ));
-        reading_items.push(t.gap(0, 12));
+        reading_items.push(t.gap(0, spec.card_gap));
         let refresh_idx = v.refresh_interval.min(REFRESH_OPTIONS.len() - 1);
         reading_items.push(value_card(
             &mut t,
@@ -757,7 +797,7 @@ impl Settings {
             action::REFRESH_INTERVAL,
         ));
         if let Some(night_dim) = v.extra.night_dim_refresh {
-            reading_items.push(t.gap(0, 12));
+            reading_items.push(t.gap(0, spec.card_gap));
             reading_items.push(toggle_card(
                 &mut t,
                 s,
@@ -767,7 +807,7 @@ impl Settings {
             ));
         }
         if let Some(bars_label) = v.extra.reader_bars {
-            reading_items.push(t.gap(0, 12));
+            reading_items.push(t.gap(0, spec.card_gap));
             reading_items.push(value_card(
                 &mut t,
                 s,
@@ -777,7 +817,7 @@ impl Settings {
             ));
         }
         if let Some(keys_label) = v.extra.key_settings {
-            reading_items.push(t.gap(0, 12));
+            reading_items.push(t.gap(0, spec.card_gap));
             reading_items.push(value_card(
                 &mut t,
                 s,
@@ -787,7 +827,7 @@ impl Settings {
             ));
         }
         if let Some(dict_label) = v.extra.dictionary {
-            reading_items.push(t.gap(0, 12));
+            reading_items.push(t.gap(0, spec.card_gap));
             reading_items.push(value_card(
                 &mut t,
                 s,
@@ -796,7 +836,7 @@ impl Settings {
                 action::DICTIONARY,
             ));
         }
-        reading_items.push(t.gap(0, 28));
+        reading_items.push(t.gap(0, spec.section_gap));
         let reading_block = t.add(Node::column(0), reading_items);
 
         let mut power_items = Vec::new();
@@ -804,7 +844,7 @@ impl Settings {
             tr(Msg::SettingsSectionPower),
             s.font_sm().bold().line_height(1.2),
         ));
-        power_items.push(t.gap(0, 12));
+        power_items.push(t.gap(0, spec.card_gap));
         let sleep_str = sleep_label(v.sleep_minutes);
         power_items.push(value_card(
             &mut t,
@@ -813,7 +853,7 @@ impl Settings {
             &sleep_str,
             action::SLEEP,
         ));
-        power_items.push(t.gap(0, 12));
+        power_items.push(t.gap(0, spec.card_gap));
         let sleep_screen_idx = v.sleep_screen.min(SLEEP_SCREEN_OPTIONS.len() - 1);
         power_items.push(screensaver_card(
             &mut t,
@@ -822,9 +862,10 @@ impl Settings {
             tr(SLEEP_SCREEN_OPTIONS[sleep_screen_idx]),
             action::SLEEP_SCREEN,
             sleep_screen_idx == SLEEP_SCREEN_OPTIONS.len() - 1,
+            spec,
         ));
         if let Some(wifi_sleep) = v.extra.sleep_wifi_off {
-            power_items.push(t.gap(0, 12));
+            power_items.push(t.gap(0, spec.card_gap));
             power_items.push(toggle_card(
                 &mut t,
                 s,
@@ -833,7 +874,7 @@ impl Settings {
                 action::SLEEP_WIFI_OFF,
             ));
         }
-        power_items.push(t.gap(0, 28));
+        power_items.push(t.gap(0, spec.section_gap));
         let power_block = t.add(Node::column(0), power_items);
 
         let account_str = match v.account {
@@ -849,7 +890,7 @@ impl Settings {
                 tr(Msg::SettingsSectionNetworkSync),
                 s.font_sm().bold().line_height(1.2),
             ),
-            t.gap(0, 12),
+            t.gap(0, spec.card_gap),
         ];
         if let Some(wifi_lbl) = v.extra.wifi_settings {
             network_top_items.push(value_card(
@@ -859,7 +900,7 @@ impl Settings {
                 wifi_lbl,
                 action::WIFI_SETTINGS,
             ));
-            network_top_items.push(t.gap(0, 12));
+            network_top_items.push(t.gap(0, spec.card_gap));
         }
         if let Some(bt_lbl) = v.extra.bluetooth_settings {
             network_top_items.push(value_card(
@@ -869,7 +910,7 @@ impl Settings {
                 bt_lbl,
                 action::BLUETOOTH_SETTINGS,
             ));
-            network_top_items.push(t.gap(0, 12));
+            network_top_items.push(t.gap(0, spec.card_gap));
         }
         if let Some(tts_lbl) = v.extra.tts_settings {
             network_top_items.push(value_card(
@@ -879,7 +920,7 @@ impl Settings {
                 tts_lbl,
                 action::TTS_SETTINGS,
             ));
-            network_top_items.push(t.gap(0, 12));
+            network_top_items.push(t.gap(0, spec.card_gap));
         }
         network_top_items.extend([
             value_card(
@@ -889,7 +930,7 @@ impl Settings {
                 &account_str,
                 action::ACCOUNT,
             ),
-            t.gap(0, 12),
+            t.gap(0, spec.card_gap),
             value_card(
                 &mut t,
                 s,
@@ -897,7 +938,7 @@ impl Settings {
                 &sync_str,
                 action::SYNC,
             ),
-            t.gap(0, 12),
+            t.gap(0, spec.card_gap),
         ]);
         let network_top_block = t.add(Node::column(0), network_top_items);
 
@@ -910,7 +951,7 @@ impl Settings {
                 &cat_str,
                 action::CATALOGS,
             ),
-            t.gap(0, 12),
+            t.gap(0, spec.card_gap),
             value_card(
                 &mut t,
                 s,
@@ -927,9 +968,9 @@ impl Settings {
                 tr(Msg::SettingsSectionDevice),
                 s.font_sm().bold().line_height(1.2),
             ),
-            t.gap(0, 12),
+            t.gap(0, spec.card_gap),
             storage_card(&mut t, s, v.storage),
-            t.gap(0, 12),
+            t.gap(0, spec.card_gap),
             toggle_card(
                 &mut t,
                 s,
@@ -937,7 +978,7 @@ impl Settings {
                 v.clippings,
                 action::CLIPPINGS,
             ),
-            t.gap(0, 12),
+            t.gap(0, spec.card_gap),
         ];
         let device_top_block = t.add(Node::column(0), device_top_items);
 
@@ -956,7 +997,7 @@ impl Settings {
                 &usb_str,
                 action::USB,
             ));
-            device_rest_items.push(t.gap(0, 12));
+            device_rest_items.push(t.gap(0, spec.card_gap));
         }
         let locales = aristotle_i18n::locales();
         let cur_loc = locales
@@ -972,7 +1013,7 @@ impl Settings {
             action::LANGUAGE,
         ));
         if let Some(b) = v.battery {
-            device_rest_items.push(t.gap(0, 12));
+            device_rest_items.push(t.gap(0, spec.card_gap));
             let bat_str = format!(
                 "{:.0}% · {} · {} · {} °C",
                 b.level * 100.0,
@@ -989,7 +1030,7 @@ impl Settings {
             ));
         }
         if let Some(time_lbl) = v.extra.time_settings {
-            device_rest_items.push(t.gap(0, 12));
+            device_rest_items.push(t.gap(0, spec.card_gap));
             device_rest_items.push(value_card(
                 &mut t,
                 s,
@@ -999,7 +1040,7 @@ impl Settings {
             ));
         }
         if let Some(show_pct) = v.extra.show_battery_pct {
-            device_rest_items.push(t.gap(0, 12));
+            device_rest_items.push(t.gap(0, spec.card_gap));
             device_rest_items.push(toggle_card(
                 &mut t,
                 s,
@@ -1009,7 +1050,7 @@ impl Settings {
             ));
         }
         if let Some(pin_lbl) = v.extra.pin_status {
-            device_rest_items.push(t.gap(0, 12));
+            device_rest_items.push(t.gap(0, spec.card_gap));
             device_rest_items.push(value_card(
                 &mut t,
                 s,
@@ -1019,7 +1060,7 @@ impl Settings {
             ));
         }
         if let Some(font_dir) = v.extra.font_folder {
-            device_rest_items.push(t.gap(0, 12));
+            device_rest_items.push(t.gap(0, spec.card_gap));
             device_rest_items.push(value_card(
                 &mut t,
                 s,
@@ -1029,7 +1070,7 @@ impl Settings {
             ));
         }
         if let Some(cache_lbl) = v.extra.clear_cache {
-            device_rest_items.push(t.gap(0, 12));
+            device_rest_items.push(t.gap(0, spec.card_gap));
             device_rest_items.push(value_card(
                 &mut t,
                 s,
@@ -1039,7 +1080,7 @@ impl Settings {
             ));
         }
         if let Some(reboot_lbl) = v.extra.reboot_label {
-            device_rest_items.push(t.gap(0, 12));
+            device_rest_items.push(t.gap(0, spec.card_gap));
             device_rest_items.push(value_card(
                 &mut t,
                 s,
@@ -1051,43 +1092,47 @@ impl Settings {
         device_rest_items.push(t.gap(0, 20));
         let device_rest_block = t.add(Node::column(0), device_rest_items);
 
-        // --- Page 4: Library sources + WeRead ---
-        // Split into two blocks so both sit together on Page 4 at 300 DPI (KO2)
-        // while narrow 6-inch screens (600x800) paginate them cleanly without
-        // overlapping the bottom exit bar.
-        let mut sources_items = Vec::new();
-        sources_items.push(t.label(
+        // Keep the channel switches together, with account settings after them.
+        let mut sources_items = vec![t.label(
             tr(Msg::SettingsSourcesHeading),
             s.font_sm().bold().line_height(1.2),
-        ));
-        sources_items.push(t.gap(0, 12));
-        sources_items.push(toggle_card(
-            &mut t,
-            s,
-            tr(Msg::SettingsEnableReadest),
-            v.enable_readest,
-            action::ENABLE_READEST,
-        ));
-        sources_items.push(t.gap(0, 12));
-        sources_items.push(toggle_card(
-            &mut t,
-            s,
-            tr(Msg::SettingsEnableWeread),
-            v.enable_weread,
-            action::ENABLE_WEREAD,
-        ));
-        sources_items.push(t.gap(0, 12));
+        )];
+        for (label, enabled, id) in [
+            (
+                Msg::SettingsEnableReadest,
+                Some(v.enable_readest),
+                action::ENABLE_READEST,
+            ),
+            (
+                Msg::SettingsEnableJianguoyun,
+                Some(v.enable_jianguoyun),
+                action::ENABLE_JIANGUOYUN,
+            ),
+            (
+                Msg::BooksourceSettings,
+                v.extra.enable_booksource,
+                action::ENABLE_BOOKSOURCE,
+            ),
+            (
+                Msg::ZlibraryTitle,
+                v.extra.enable_zlibrary,
+                action::ENABLE_ZLIBRARY,
+            ),
+            (
+                Msg::SettingsEnableWeread,
+                Some(v.enable_weread),
+                action::ENABLE_WEREAD,
+            ),
+        ] {
+            if let Some(enabled) = enabled {
+                sources_items.push(t.gap(0, spec.card_gap));
+                sources_items.push(toggle_card(&mut t, s, tr(label), enabled, id));
+            }
+        }
+        sources_items.push(t.gap(0, spec.card_gap));
         let sources_block = t.add(Node::column(0), sources_items);
 
         let mut jgy_items = Vec::new();
-        jgy_items.push(toggle_card(
-            &mut t,
-            s,
-            tr(Msg::SettingsEnableJianguoyun),
-            v.enable_jianguoyun,
-            action::ENABLE_JIANGUOYUN,
-        ));
-        jgy_items.push(t.gap(0, 12));
         // The signed-in Nutstore account, or the hint that there is none.
         let account_label = match v.jianguoyun_account {
             Some(email) => tf!(Msg::SettingsJianguoyunAccountSignedIn, email = email),
@@ -1100,7 +1145,7 @@ impl Settings {
             Some(action::JIANGUOYUN_ACCOUNT),
             Feedback::Outline,
         ));
-        jgy_items.push(t.gap(0, 12));
+        jgy_items.push(t.gap(0, spec.card_gap));
         let jgy_hint = t.label(
             tr(Msg::SettingsJianguoyunAutoSync),
             s.font_xs().gray(INK_MID),
@@ -1111,13 +1156,13 @@ impl Settings {
 
         let mut p4_items = Vec::new();
         p4_items.push(t.label(tr(Msg::WereadTitle), s.font_sm().bold().line_height(1.2)));
-        p4_items.push(t.gap(0, 12));
+        p4_items.push(t.gap(0, spec.card_gap));
         let hint = t.label(
             tr(Msg::SettingsWereadReadtimeHint),
             s.font_xs().gray(INK_MID),
         );
         p4_items.push(single_card(&mut t, hint, None, Feedback::Outline));
-        p4_items.push(t.gap(0, 12));
+        p4_items.push(t.gap(0, spec.card_gap));
         p4_items.push(toggle_card(
             &mut t,
             s,
@@ -1126,7 +1171,7 @@ impl Settings {
             action::WEREAD_READTIME,
         ));
         if let Some((note, resume)) = v.weread_readtime_note {
-            p4_items.push(t.gap(0, 12));
+            p4_items.push(t.gap(0, spec.card_gap));
             let line = t.label(note, s.font_xs().gray(INK_MID));
             p4_items.push(single_card(
                 &mut t,
@@ -1136,7 +1181,7 @@ impl Settings {
             ));
         }
         if let Some((books, highlights, thoughts)) = v.weread_notes {
-            p4_items.push(t.gap(0, 12));
+            p4_items.push(t.gap(0, spec.card_gap));
             let counts = aristotle_i18n::tf!(
                 Msg::SettingsWereadNotesValue,
                 books = books,
@@ -1159,7 +1204,7 @@ impl Settings {
 
         let list = t.add(
             pages(0).flex(1),
-            vec![
+            [
                 screen_top_block,
                 screen_rest_block,
                 home_top_block,
@@ -1205,11 +1250,20 @@ impl Settings {
             &mut prev_node,
             &mut pager_label_node,
             &mut next_node,
+            spec,
         );
 
-        let bottom_block = t.add(Node::column(24), [exits_block, pager]);
+        let bottom_block = t.add(Node::column(spec.page_gap), [exits_block, pager]);
         let content = t.add(Node::column(0).flex(1), [list, bottom_block]);
-        let content = t.pad(Insets::new(24, home_margin(), 28, home_margin()), content);
+        let content = t.pad(
+            Insets::new(
+                spec.content_top,
+                home_margin(),
+                spec.content_bottom,
+                home_margin(),
+            ),
+            content,
+        );
 
         let root = t.add(Node::column(0).flex(1), [status, header, content]);
         t.set_root(root);
@@ -1310,6 +1364,53 @@ mod tests {
             weread_readtime_note: Some(("Off — nothing is uploaded", false)),
             weread_notes: Some((2, 12, 4)),
             extra: SettingsExtra::default(),
+        }
+    }
+
+    #[test]
+    fn the_library_channel_switches_share_a_settings_page() {
+        let mut view = view();
+        view.enable_weread = false;
+        view.extra.enable_booksource = Some(true);
+        view.extra.enable_zlibrary = Some(true);
+        for lang in ["zh", "en", "pl"] {
+            aristotle_i18n::with_language(lang, || {
+                for (w, h, dpi) in [(600, 800, 167), (1072, 1448, 300), (1264, 1680, 300)] {
+                    let screen = crate::geom::Screen::new(w, h, dpi).unwrap();
+                    let styles = Styles::new(FamilyId(0)).with_density(screen.density);
+                    let mut text = TextEngine::new(Fonts::embedded());
+                    let (tree, ids) = Settings::build_for_size(
+                        &mut text,
+                        &styles,
+                        &view,
+                        Size::new(w as i32, h as i32),
+                    );
+                    let mut ui = Ui::with_screen(tree, text, screen);
+                    ui.layout();
+                    let (_, count) = ui.tree.page(ids.list);
+                    let page = (0..count)
+                        .find(|&page| {
+                            find_on_page(&mut ui, &ids, page, action::ENABLE_READEST).is_some()
+                        })
+                        .expect("Library channels page");
+                    let mut bottom = 0;
+                    for id in [
+                        action::ENABLE_READEST,
+                        action::ENABLE_JIANGUOYUN,
+                        action::ENABLE_BOOKSOURCE,
+                        action::ENABLE_ZLIBRARY,
+                        action::ENABLE_WEREAD,
+                    ] {
+                        let node = find_on_page(&mut ui, &ids, page, id)
+                            .expect("all Library switches are on the same page");
+                        let rect = ui.tree.rect(node);
+                        assert!(rect.y >= bottom && rect.h >= screen.density.px(64));
+                        bottom = rect.bottom();
+                    }
+                    let exit = find_on_page(&mut ui, &ids, page, action::RETURN_KINDLE).unwrap();
+                    assert!(bottom <= ui.tree.rect(exit).y);
+                }
+            });
         }
     }
 

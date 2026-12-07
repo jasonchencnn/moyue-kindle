@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# 墨阅设备守卫：由适配服务为具体型号与固件生成。
+#
+# 只接受 @MODEL_LABEL@：硬件 SKU @DEVICE_CODE@，固件内部型号号
+# @FIRMWARE_MODEL@，产品代号 @PRODUCT@，固件版本 @FIRMWARE@。其它型号、其它
+# 固件、固件与产品代号互相矛盾的情况，以及 Kindle 设备，一律拒绝，调用方必须
+# 在改动任何东西之前退出。
+#
+# 这里没有跳过开关：安装器与应用启动器都不会绕过这个检查。
+#
+# 型号判定只用固件内部型号号（版本文件第 6 字段，去掉前导零，Plato
+# contrib/plato.sh 用的是同一规则），再用产品代号交叉校验。版本文件里的
+# 序列号不读、不解析、不输出；硬件 SKU 是另一套编号，不会出现在版本文件里。
+
+KOBO_DEVICE_CODE="@DEVICE_CODE@"
+KOBO_FIRMWARE_MODEL="@FIRMWARE_MODEL@"
+KOBO_PRODUCT="@PRODUCT@"
+KOBO_FIRMWARE="@FIRMWARE@"
+
+kobo_version_line() {
+    head -n 1 "${AGENT_TEST_ROOT:-}/mnt/onboard/.kobo/version" 2>/dev/null | tr -d '\r'
+}
+
+# 固件内部型号号：版本文件第 6 字段，去掉前导零与连字符；读不到时用 MODEL_NUMBER。
+firmware_model_number() {
+    field=$(cut -d, -f6 "${AGENT_TEST_ROOT:-}/mnt/onboard/.kobo/version" 2>/dev/null |
+        head -n 1 | tr -d ' \t\r\n')
+    value=$(printf '%s' "$field" | sed -e 's/^[0-]*//')
+    case "$value" in
+    '' | *[!0-9]*) value='' ;;
+    esac
+    if [ -z "$value" ]; then
+        # Fallback for unexpected UUID formats that still end with 3 digits.
+        tail=$(printf '%s' "$field" | tail -c 3)
+        case "$tail" in
+        '' | *[!0-9]*) tail='' ;;
+        esac
+        value=$tail
+    fi
+    if [ -z "$value" ]; then
+        env_value=$(printf '%s' "${MODEL_NUMBER:-}" | tr -d ' \t\r\n' | sed -e 's/^[0-]*//')
+        case "$env_value" in
+        '' | *[!0-9]*) env_value='' ;;
+        esac
+        value=$env_value
+    fi
+    [ -n "$value" ] || return 1
+    printf '%s\n' "$value"
+}
+
+# 固件版本：版本文件第 3 字段。
+firmware_version() {
+    line=$(kobo_version_line)
+    [ -n "$line" ] || return 1
+    printf '%s' "$line" | cut -d, -f3 | LC_ALL=C tr -d ' \t\r\n' | cut -c1-32
+}
+
+guard_find_tool() {
+    if [ -n "${AGENT_TEST_ROOT:-}" ]; then
+        for d in bin usr/bin sbin usr/sbin; do
+            if [ -f "${AGENT_TEST_ROOT}/$d/$1" ] && [ -x "${AGENT_TEST_ROOT}/$d/$1" ]; then
+                printf '%s\n' "${AGENT_TEST_ROOT}/$d/$1"
+                return 0
+            fi
+        done
+        return 1
+    fi
+    command -v "$1" 2>/dev/null && return 0
+    for d in /bin /usr/bin /sbin /usr/sbin; do
+        if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then
+            printf '%s\n' "$d/$1"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 产品代号：PRODUCT 环境变量，没有就问 kobo_config.sh / hwdetect.sh / hwdetect。
+product_codename() {
+    candidate=${PRODUCT:-}
+    if [ -n "$candidate" ]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    for candidate_tool in kobo_config.sh hwdetect.sh; do
+        tool=$(guard_find_tool "$candidate_tool") || continue
+        value=$("$tool" 2>/dev/null | head -n 1 | tr -d ' \t\r\n' | cut -c1-64)
+        [ -n "$value" ] || continue
+        printf '%s\n' "$value"
+        return 0
+    done
+    tool=$(guard_find_tool hwdetect) || return 1
+    value=$("$tool" device-name 2>/dev/null | head -n 1 | tr -d ' \t\r\n' | cut -c1-64)
+    [ -n "$value" ] || return 1
+    printf '%s\n' "$value"
+    return 0
+}
+
+# 固件内部型号号 → 硬件 SKU 与产品代号。含首批两款与本包目标型号；其它型号不支持。
+model_from_firmware_number() {
+    case "$1" in
+    376) printf 'N249 nova\n' ;;
+    388) printf 'N418 io\n' ;;
+    "$KOBO_FIRMWARE_MODEL")
+        [ -n "$KOBO_FIRMWARE_MODEL" ] || return 1
+        printf '%s %s\n' "$KOBO_DEVICE_CODE" "$KOBO_PRODUCT"
+        ;;
+    *) return 1 ;;
+    esac
+}
+
+model_from_product() {
+    case "$1" in
+    nova) printf 'N249 nova\n' ;;
+    io) printf 'N418 io\n' ;;
+    "$KOBO_PRODUCT")
+        if [ -n "$KOBO_PRODUCT" ] && [ "$KOBO_PRODUCT" != "unknown" ]; then
+            printf '%s %s\n' "$KOBO_DEVICE_CODE" "$KOBO_PRODUCT"
+            return 0
+        fi
+        return 1
+        ;;
+    *) return 1 ;;
+    esac
+}
+
+# 硬件 SKU：由固件内部型号号映射得到。读不到或不在名单里就失败。
+device_code() {
+    guard_number=$(firmware_model_number) || return 1
+    guard_info=$(model_from_firmware_number "$guard_number") || return 1
+    printf '%s\n' "${guard_info%% *}"
+}
+
+# 离线/主机测试兼容边界：仅首批已登记机型（376/N249/nova、388/N418/io）在
+# AGENT_TEST_ROOT 下允许跳过缺失的产品探测工具；真机环境与新增/非首批机型
+# 必须完成产品代号探测与交叉校验，禁止空值放行。
+allow_missing_product_in_test_root() {
+    [ -n "${AGENT_TEST_ROOT:-}" ] || return 1
+    case "${KOBO_FIRMWARE_MODEL}:${KOBO_DEVICE_CODE}:${KOBO_PRODUCT}" in
+    376:N249:nova | 388:N418:io) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+device_guard() {
+    guard_why=''
+    guard_code=$(device_code) || guard_code=''
+    guard_fw=$(firmware_version) || guard_fw=
+    guard_product=$(product_codename) || guard_product=''
+    guard_number=$(firmware_model_number) || guard_number=''
+
+    if [ -f "${AGENT_TEST_ROOT:-}/proc/usid" ]; then
+        guard_why='this is a Kindle, not a Kobo'
+    elif [ -z "$guard_number" ]; then
+        guard_why='no firmware model number found'
+    elif [ -z "$guard_code" ]; then
+        guard_why="firmware model ${guard_number} is not in the supported list"
+    elif [ "$guard_number" != "$KOBO_FIRMWARE_MODEL" ]; then
+        guard_why="firmware model ${guard_number}, not ${KOBO_FIRMWARE_MODEL}"
+    elif [ "$guard_code" != "$KOBO_DEVICE_CODE" ]; then
+        guard_why="device code ${guard_code}, not ${KOBO_DEVICE_CODE}"
+    else
+        # 产品代号交叉校验：固件与产品代号不能各说各话。
+        if [ -n "$guard_product" ]; then
+            if ! guard_pinfo=$(model_from_product "$guard_product"); then
+                guard_why="product ${guard_product} is not in the supported list"
+            else
+                guard_pcode=${guard_pinfo%% *}
+                if [ "$guard_pcode" != "$KOBO_DEVICE_CODE" ]; then
+                    guard_why="product ${guard_product} is ${guard_pcode}, not ${KOBO_DEVICE_CODE}"
+                fi
+            fi
+        elif ! allow_missing_product_in_test_root; then
+            if [ -n "$KOBO_PRODUCT" ] && [ "$KOBO_PRODUCT" != "unknown" ]; then
+                guard_why="product codename unavailable, expected ${KOBO_PRODUCT}"
+            else
+                guard_why="product codename unavailable for ${KOBO_DEVICE_CODE}"
+            fi
+        fi
+        if [ -z "$guard_why" ] && [ "$guard_fw" != "$KOBO_FIRMWARE" ]; then
+            guard_why="firmware ${guard_fw:-unknown}, not ${KOBO_FIRMWARE}"
+        fi
+    fi
+    [ -z "$guard_why" ] && return 0
+    printf 'aristotle: %s; nothing changed\n' "$guard_why" >&2
+    printf 'aristotle: this package only runs on %s (%s) with firmware %s\n' \
+        "$KOBO_DEVICE_CODE" "$KOBO_FIRMWARE_MODEL" "$KOBO_FIRMWARE" >&2
+    return 1
+}

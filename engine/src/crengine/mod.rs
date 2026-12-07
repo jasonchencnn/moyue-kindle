@@ -37,11 +37,55 @@ use crate::{
 /// 在这里写 `!important`。
 pub const DEFAULT_CSS: &str = include_str!("../../assets/default.css");
 
-/// 合并默认样式与用户/排版设置额外样式。
+/// `default.css` 中注释图标的默认 `rem` 基准值（42px @ 300 DPI / 23px @ 167 DPI）。
+const DEFAULT_FOOTNOTE_REM_TOKEN: &str = "0.66rem";
+/// `default.css` 中文字脚注上标的默认字号百分比基准值。
+const DEFAULT_FOOTNOTE_PCT_TOKEN: &str = "font-size: 66% !important;";
+
+/// 按正文字号（像素）与屏幕 DPI 计算最优的注释图标 `rem` 比例。
+///
+/// 以物理正文字高 `font_mm = font_size_px * 25.4 / dpi` 为自变量做分段线性缩放，
+/// 使 167 DPI（Kindle 10）、212 DPI（PW2）与 300 DPI（PW4 / KO2 / Scribe）在不同
+/// 字号下都保持协调美观与清晰可点：
+/// - 小字号（<= 2.20 mm，如 26px@300dpi / 15px@167dpi）：~0.74–0.76rem（物理下限 1.65 mm）；
+/// - 中等字号（3.56 mm，如 42px@300dpi / 23px@167dpi）：0.66rem（~2.35 mm，约 44% 字符面积）；
+/// - 大字号（4.57 mm，如 54px@300dpi / 30px@167dpi）：0.60rem（~2.74 mm，精致不突兀）；
+/// - 超大字号（>= 5.50 mm）：收束至 0.56rem 并限制物理上限 3.10 mm（不显笨重）。
+pub fn footnote_icon_rem(font_size_px: u32, dpi: u32) -> f32 {
+    let font_px = font_size_px.max(1) as f32;
+    let dpi = dpi.max(72) as f32;
+    let font_mm = font_px * 25.4 / dpi;
+    let target_ratio = if font_mm <= 2.20 {
+        0.74
+    } else if font_mm <= 3.56 {
+        let t = (font_mm - 2.20) / (3.56 - 2.20);
+        0.74 + t * (0.66 - 0.74)
+    } else if font_mm <= 4.57 {
+        let t = (font_mm - 3.56) / (4.57 - 3.56);
+        0.66 + t * (0.60 - 0.66)
+    } else if font_mm <= 5.50 {
+        let t = (font_mm - 4.57) / (5.50 - 4.57);
+        0.60 + t * (0.56 - 0.60)
+    } else {
+        0.56
+    };
+    let icon_mm = (font_mm * target_ratio).clamp(1.65, 3.10);
+    let ratio = (icon_mm / font_mm).clamp(0.48, 0.76);
+    (ratio * 1000.0).round() / 1000.0
+}
+
+/// 合并默认样式与用户/排版设置额外样式，并注入与当前字号/DPI 匹配的注释尺寸比例。
 fn effective_css(layout: &LayoutSettings) -> String {
+    let ratio = footnote_icon_rem(layout.font_size_px, layout.dpi);
+    let rem_str = format!("{ratio:.3}rem");
+    let pct = (ratio * 100.0).round().clamp(52.0, 76.0) as u32;
+    let pct_str = format!("font-size: {pct}% !important;");
+    let base = DEFAULT_CSS
+        .replace(DEFAULT_FOOTNOTE_REM_TOKEN, &rem_str)
+        .replace(DEFAULT_FOOTNOTE_PCT_TOKEN, &pct_str);
     match &layout.user_css {
-        Some(extra) => format!("{DEFAULT_CSS}\n{extra}"),
-        None => DEFAULT_CSS.to_string(),
+        Some(extra) => format!("{base}\n{extra}"),
+        None => base,
     }
 }
 
@@ -525,5 +569,67 @@ impl Document for CrengineDocument {
             )));
         }
         self.inner.page_links(page).map_err(Error::Engine)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footnote_icon_rem_scales_responsively_across_dpis_and_font_sizes() {
+        // 300 DPI (PW4 / KO2 / Scribe): small -> medium -> large -> xl
+        let r_small = footnote_icon_rem(26, 300);
+        let r_med_small = footnote_icon_rem(36, 300);
+        let r_default = footnote_icon_rem(42, 300);
+        let r_large = footnote_icon_rem(54, 300);
+        let r_xl = footnote_icon_rem(72, 300);
+
+        // Ratio tapers down as body font grows so small text stays crisp and large text stays sleek.
+        assert!(r_small > r_med_small && r_med_small > r_default && r_default > r_large);
+        assert!(r_large > r_xl);
+        assert!((r_default - 0.66).abs() < 0.005, "default={r_default}");
+        assert!((r_large - 0.60).abs() < 0.005, "large={r_large}");
+
+        // Absolute icon size in px increases monotonically with font size.
+        let mut prev_px = 0.0f32;
+        for px in [26u32, 36, 42, 54, 64, 72] {
+            let icon_px = px as f32 * footnote_icon_rem(px, 300);
+            assert!(
+                icon_px >= prev_px,
+                "icon_px must not shrink as font grows: {icon_px} < {prev_px} at {px}px"
+            );
+            prev_px = icon_px;
+        }
+
+        // Physical parity between 167 DPI (Kindle 10) and 300 DPI (PW4) at equivalent pt sizes.
+        for (px_167, px_300) in [(15u32, 26u32), (20, 36), (23, 42), (30, 54)] {
+            let mm_167 = (px_167 as f32 * footnote_icon_rem(px_167, 167)) * 25.4 / 167.0;
+            let mm_300 = (px_300 as f32 * footnote_icon_rem(px_300, 300)) * 25.4 / 300.0;
+            assert!(
+                (mm_167 - mm_300).abs() < 0.12,
+                "physical icon size mismatch between 167dpi ({mm_167:.2}mm) and 300dpi ({mm_300:.2}mm)"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_css_injects_responsive_footnote_size() {
+        let small = LayoutSettings {
+            font_size_px: 26,
+            dpi: 300,
+            ..LayoutSettings::default()
+        };
+        let large = LayoutSettings {
+            font_size_px: 54,
+            dpi: 300,
+            ..LayoutSettings::default()
+        };
+        let css_small = effective_css(&small);
+        let css_large = effective_css(&large);
+        assert!(css_small.contains("height: 0.750rem !important;"));
+        assert!(css_small.contains("font-size: 75% !important;"));
+        assert!(css_large.contains("height: 0.600rem !important;"));
+        assert!(css_large.contains("font-size: 60% !important;"));
     }
 }

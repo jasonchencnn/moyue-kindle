@@ -6,6 +6,7 @@
 
 use aristotle_i18n::{tr, Msg};
 use aristotle_ui::geom::{Rect, Screen, Size};
+use aristotle_ui::layout_spec::TypesetSpec;
 use aristotle_ui::screens::typeset::{self, action, TypesetView};
 use aristotle_ui::text::{FamilyId, FontData, Fonts, TextEngine};
 use aristotle_ui::theme::Styles;
@@ -253,9 +254,21 @@ fn every_typeset_control_is_on_screen_disjoint_and_tappable() {
 fn typeset_keeps_the_reference_layout_at_three_inch_sizes() {
     for lang in REFERENCE_LANGUAGES {
         aristotle_i18n::with_language(lang, || {
-            for (name, w, h, dpi) in PANELS.iter().filter(|p| p.1 >= 700) {
-                let sized = build(*w, *h, *dpi, true);
-                let reference = build(*w, *h, *dpi, false);
+            for (name, w, h, dpi) in PANELS {
+                // The reference builder assumes the panel of the reference
+                // size at the caller's density. Compare the two builders on
+                // that panel only; a 7-inch panel gets another spec on
+                // purpose.
+                let screen = Screen::new(w, h, dpi).unwrap();
+                let reference_size = Size::new(
+                    screen.density.px(aristotle_ui::geom::SCREEN_WIDTH),
+                    screen.density.px(aristotle_ui::geom::SCREEN_HEIGHT),
+                );
+                if (w as i32, h as i32) != (reference_size.w, reference_size.h) {
+                    continue;
+                }
+                let sized = build(w, h, dpi, true);
+                let reference = build(w, h, dpi, false);
                 assert_eq!(
                     depth_first_rects(&sized),
                     depth_first_rects(&reference),
@@ -536,18 +549,21 @@ fn typeset_panel_stays_on_the_screen() {
                     sheet.y,
                     "{name} {lang}: the preview leaves a gap above the sheet"
                 );
-                // A six-inch panel spends its height on the controls: the
-                // preview area is only the empty part that closes the sheet.
+                // A panel with a live preview draws the sample above the
+                // sheet; the spec decides, so the 6-inch panels share one
+                // layout whatever their native width.
                 let preview_children = ui.tree.node(children[1]).children.len();
-                if w < 700 {
-                    assert_eq!(
-                        preview_children, 0,
-                        "{name} {lang}: the compact panel still draws a preview"
-                    );
-                } else {
+                let spec =
+                    TypesetSpec::for_size(Size::new(w as i32, h as i32), ui.profile().density);
+                if spec.preview {
                     assert!(
                         preview_children > 0,
                         "{name} {lang}: the panel lost its live preview"
+                    );
+                } else {
+                    assert_eq!(
+                        preview_children, 0,
+                        "{name} {lang}: the compact panel still draws a preview"
                     );
                 }
             }

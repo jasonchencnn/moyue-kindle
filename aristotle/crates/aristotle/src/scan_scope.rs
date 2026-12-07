@@ -66,6 +66,21 @@ impl Scope {
         Some(Scope { root, path })
     }
 
+    /// The scope for `path` under `root`, allowing the top-level
+    /// `dictionaries` and `koreader` folders (used when choosing the
+    /// dictionaries folder).
+    pub fn new_allowing_dicts(root: &Path, path: &Path) -> Option<Scope> {
+        let root = fs::canonicalize(root).ok()?;
+        let path = fs::canonicalize(path).ok()?;
+        if !path.starts_with(&root) || !path.is_dir() {
+            return None;
+        }
+        if excluded_relative_allowing_dicts(&root, &path) {
+            return None;
+        }
+        Some(Scope { root, path })
+    }
+
     /// The scope of the scan root itself: the whole store.
     pub fn whole(root: &Path) -> Option<Scope> {
         Scope::new(root, root)
@@ -97,16 +112,23 @@ impl Scope {
     /// `books` is a list of the indexed paths, relative to the root. The
     /// app's own folders and the hidden ones are left out.
     pub fn folders(&self, books: &[String]) -> Vec<ScopeFolder> {
-        self.folders_filtered(books, false)
+        self.folders_filtered(books, Allowed::None)
     }
 
     /// Like [`Scope::folders`], but keeps the top-level `fonts` folder visible
     /// so the user can pick it as the designated fonts directory or scan it.
     pub fn folders_allowing_fonts(&self, books: &[String]) -> Vec<ScopeFolder> {
-        self.folders_filtered(books, true)
+        self.folders_filtered(books, Allowed::Fonts)
     }
 
-    fn folders_filtered(&self, books: &[String], allow_fonts: bool) -> Vec<ScopeFolder> {
+    /// Like [`Scope::folders`], but keeps the top-level `dictionaries` and
+    /// `koreader` folders visible so the user can pick the dictionaries
+    /// folder or scan them.
+    pub fn folders_allowing_dicts(&self, books: &[String]) -> Vec<ScopeFolder> {
+        self.folders_filtered(books, Allowed::Dicts)
+    }
+
+    fn folders_filtered(&self, books: &[String], allow: Allowed) -> Vec<ScopeFolder> {
         let entries = match fs::read_dir(&self.path) {
             Ok(e) => e,
             Err(_) => return Vec::new(),
@@ -126,11 +148,7 @@ impl Scope {
             }
             // The app's own folders sit at the root of the store; deeper
             // ones with the same name are the reader's own.
-            let excluded = if allow_fonts {
-                excluded_relative_allowing_fonts(&self.root, &path)
-            } else {
-                excluded_relative(&self.root, &path)
-            };
+            let excluded = excluded_relative_with(&self.root, &path, allow);
             if self.is_whole() && excluded {
                 continue;
             }
@@ -174,6 +192,19 @@ fn under(path: &str, folder: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Which top-level store folders the picker keeps visible besides the
+/// reader's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Allowed {
+    /// Books: the store's system and app folders are hidden.
+    None,
+    /// The fonts folder picker: `fonts` and `koreader` stay visible.
+    Fonts,
+    /// The dictionaries folder picker: `dictionaries` and `koreader` stay
+    /// visible.
+    Dicts,
+}
+
 /// Whether a folder belongs to the store's system or app folders, and so is
 /// hidden from both the source and the destination picker.
 ///
@@ -181,18 +212,23 @@ fn under(path: &str, folder: &str) -> bool {
 /// `documents/system` is the reader's own. A custom root has no such
 /// blacklist.
 pub fn excluded_relative(root: &Path, path: &Path) -> bool {
-    if root != Path::new(KINDLE_STORE) {
-        return false;
-    }
-    path.strip_prefix(root)
-        .ok()
-        .and_then(|relative| relative.components().next())
-        .is_some_and(|part| excluded_store_folder(&part.as_os_str().to_string_lossy()))
+    excluded_relative_with(root, path, Allowed::None)
 }
 
 /// Like [`excluded_relative`], but allows the top-level `fonts` and `koreader`
 /// folders so users can pick `/mnt/us/fonts` or `/mnt/us/koreader/fonts`.
 pub fn excluded_relative_allowing_fonts(root: &Path, path: &Path) -> bool {
+    excluded_relative_with(root, path, Allowed::Fonts)
+}
+
+/// Like [`excluded_relative`], but allows the top-level `dictionaries` and
+/// `koreader` folders so users can pick `/mnt/us/dictionaries` or
+/// `/mnt/us/koreader/data/dict`.
+pub fn excluded_relative_allowing_dicts(root: &Path, path: &Path) -> bool {
+    excluded_relative_with(root, path, Allowed::Dicts)
+}
+
+fn excluded_relative_with(root: &Path, path: &Path, allow: Allowed) -> bool {
     if root != Path::new(KINDLE_STORE) {
         return false;
     }
@@ -201,9 +237,16 @@ pub fn excluded_relative_allowing_fonts(root: &Path, path: &Path) -> bool {
         .and_then(|relative| relative.components().next())
         .is_some_and(|part| {
             let name = part.as_os_str().to_string_lossy();
-            !name.eq_ignore_ascii_case("fonts")
-                && !name.eq_ignore_ascii_case("koreader")
-                && excluded_store_folder(&name)
+            let allowed = |other: &str| name.eq_ignore_ascii_case(other);
+            match allow {
+                Allowed::None => excluded_store_folder(&name),
+                Allowed::Fonts => {
+                    !allowed("fonts") && !allowed("koreader") && excluded_store_folder(&name)
+                }
+                Allowed::Dicts => {
+                    !allowed("dictionaries") && !allowed("koreader") && excluded_store_folder(&name)
+                }
+            }
         })
 }
 
@@ -335,6 +378,64 @@ mod tests {
         let root = Path::new("/home/reader/books");
         assert!(!excluded_relative(root, &root.join("system")));
         assert!(!excluded_relative(root, &root.join("aristotle-v1")));
+    }
+
+    #[test]
+    fn the_dict_picker_allows_dictionaries_and_koreader_only() {
+        let store = Path::new(KINDLE_STORE);
+        assert!(!excluded_relative_allowing_dicts(
+            store,
+            &store.join("dictionaries")
+        ));
+        assert!(!excluded_relative_allowing_dicts(
+            store,
+            &store.join("koreader").join("data").join("dict")
+        ));
+        for blocked in [
+            "system",
+            "aristotle",
+            "fonts",
+            "extensions",
+            "usbnet",
+            "mrpackages",
+        ] {
+            assert!(
+                excluded_relative_allowing_dicts(store, &store.join(blocked)),
+                "{blocked} must be excluded"
+            );
+        }
+        // A deeper folder with a system name is the reader's own.
+        assert!(!excluded_relative_allowing_dicts(
+            store,
+            &store.join("documents").join("koreader")
+        ));
+        // A custom root keeps every folder.
+        let root = Path::new("/home/reader/books");
+        assert!(!excluded_relative_allowing_dicts(
+            root,
+            &root.join("system")
+        ));
+    }
+
+    #[test]
+    fn a_dict_scope_opens_only_folders_inside_the_root() {
+        let root = dir("dict-scope");
+        let outside = dir("dict-scope-outside");
+        fs::create_dir_all(root.join("dictionaries")).unwrap();
+        fs::create_dir_all(root.join("documents")).unwrap();
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        let scope = Scope::new_allowing_dicts(&root, &root.join("dictionaries")).unwrap();
+        assert_eq!(scope.relative(), "dictionaries");
+        assert_eq!(scope.parent(), Some(root.clone()));
+        // The whole root lists both user folders.
+        let whole = Scope::new_allowing_dicts(&root, &root).unwrap();
+        let folders = whole.folders_allowing_dicts(&[]);
+        let names: Vec<&str> = folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["dictionaries", "documents"]);
+        assert!(Scope::new_allowing_dicts(&root, &outside).is_none());
+        // Hidden folders are never listed, so the picker cannot walk into
+        // them; the destination itself is checked again when it is used.
+        assert!(!names.contains(&".hidden"));
     }
 
     #[test]

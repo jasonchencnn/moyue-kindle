@@ -31,6 +31,7 @@ pub struct WifiRow {
     pub ssid: String,
     pub signal_bars: u8,
     pub secured: bool,
+    /// Association at scan time. The screen displays the live SSID.
     pub connected: bool,
     pub saved: bool,
 }
@@ -116,15 +117,18 @@ impl WifiSettingsUi {
             );
         }
 
-        // Current connection block
-        if let Some(ssid) = v.connected_ssid {
+        let active_ssid = v
+            .connected_ssid
+            .filter(|ssid| v.wifi_enabled && !v.airplane_mode && !ssid.is_empty());
+        // Use the live association for both the connection card and scan rows.
+        if let Some(ssid) = active_ssid {
             let sub = match v.ip {
                 Some(ip) => format!("{} · {ip}", tr(Msg::DeviceSettingsWifiConnected)),
                 None => tr(Msg::DeviceSettingsWifiConnected).to_string(),
             };
             let title_n = t.label(ssid, s.font_sm().bold());
             let sub_n = t.label(&sub, s.font_xs().gray(INK_MID));
-            let info = t.add(Node::column(6).flex(1), [title_n, sub_n]);
+            let info = t.add(Node::column(6), [title_n, sub_n]);
             let btn_disc = pill_btn(
                 &mut t,
                 s,
@@ -173,7 +177,7 @@ impl WifiSettingsUi {
                 } else {
                     tr(Msg::DeviceSettingsWifiOpen)
                 };
-                let right_text = if net.connected {
+                let right_text = if active_ssid == Some(net.ssid.as_str()) {
                     format!("{} · {bars}", tr(Msg::DeviceSettingsWifiConnected))
                 } else {
                     format!("{sec} · {bars}")
@@ -363,6 +367,70 @@ mod tests {
             ids.sync_pager(&mut ui.tree);
             ui.render();
             assert!(ui.tree.page(ids.list).1 >= 1);
+            let connection = (0..ui.tree.len() as u32)
+                .map(NodeId)
+                .find(|&id| {
+                    matches!(&ui.tree.node(id).kind, Kind::Text { para, .. } if para.text().contains("192.168.1.42"))
+                })
+                .expect("current connection label");
+            assert!(ui.tree.is_visible(connection));
+            assert!(!ui.tree.rect(connection).is_empty());
+        }
+    }
+
+    #[test]
+    fn scan_rows_use_the_current_ssid_after_a_connection_change() {
+        let networks = [
+            WifiRow {
+                ssid: "Old".into(),
+                signal_bars: 1,
+                secured: true,
+                connected: true,
+                saved: true,
+            },
+            WifiRow {
+                ssid: "New".into(),
+                signal_bars: 4,
+                secured: false,
+                connected: false,
+                saved: false,
+            },
+        ];
+        let mut text = TextEngine::new(Fonts::embedded());
+        let styles = Styles::new(FamilyId(0));
+        for (ssid, enabled, expected) in [
+            (Some("New"), true, Some(action::CONNECT_BASE + 1)),
+            (Some("New"), false, None),
+            (None, true, None),
+        ] {
+            let view = WifiSettingsView {
+                status: StatusLine::default(),
+                airplane_mode: false,
+                wifi_enabled: enabled,
+                scanning: false,
+                connected_ssid: ssid,
+                ip: None,
+                message: None,
+                networks: &networks,
+            };
+            let (tree, _) = WifiSettingsUi::build(&mut text, &styles, &view);
+            let connected = (0..tree.len() as u32)
+                .map(|i| tree.node(NodeId(i)))
+                .filter_map(|node| {
+                    let action = node.action.filter(|id| *id >= action::CONNECT_BASE)?;
+                    let pad = tree.node(node.children[0]);
+                    let row = tree.node(pad.children[0]);
+                    let right = tree.node(row.children[1]);
+                    let value = tree.node(right.children[0]);
+                    let Kind::Text { para, .. } = &value.kind else {
+                        panic!("missing network state");
+                    };
+                    para.text()
+                        .starts_with(tr(Msg::DeviceSettingsWifiConnected))
+                        .then_some(action)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(connected, expected.into_iter().collect::<Vec<_>>());
         }
     }
 }

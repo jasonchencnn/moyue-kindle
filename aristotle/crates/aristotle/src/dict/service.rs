@@ -17,11 +17,17 @@ use std::time::Duration;
 
 use super::{build_indexes, Dictionaries, Lookup};
 
-/// A dictionary as the switcher shows it.
+/// A dictionary as the switcher and the dictionary manager show it.
 #[derive(Clone, Debug)]
 pub struct DictLabel {
+    /// The file stem, e.g. "grc-pl".
     pub id: String,
+    /// The label of the switcher: the language pair, or the book name.
     pub label: String,
+    /// The `.ifo`'s `bookname`.
+    pub name: String,
+    /// Whether the fold index is there, so a lookup answers at once.
+    pub ready: bool,
 }
 
 pub enum Request {
@@ -48,6 +54,9 @@ pub struct Service {
     tx: Sender<Request>,
     rx: Receiver<Reply>,
     pub dicts: Vec<DictLabel>,
+    /// Each label's `.fold` file, so the manager can see an index the
+    /// background thread built after the service started.
+    fold_files: Vec<PathBuf>,
 }
 
 impl Service {
@@ -61,7 +70,14 @@ impl Service {
             .map(|x| DictLabel {
                 id: x.id.clone(),
                 label: x.label(),
+                name: x.name.clone(),
+                ready: x.fold.is_some(),
             })
+            .collect();
+        let fold_files = d
+            .dicts
+            .iter()
+            .map(|x| x.fold_file().to_path_buf())
             .collect();
         let missing = d.missing_indexes();
         if !missing.is_empty() {
@@ -108,11 +124,26 @@ impl Service {
                 }
             }
         });
-        Service { tx, rx, dicts }
+        Service {
+            tx,
+            rx,
+            dicts,
+            fold_files,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
         self.dicts.is_empty()
+    }
+
+    /// Brings `ready` up to date: the index builder writes a dictionary's
+    /// `.fold` file in the background, after the service captured the list.
+    pub fn refresh_ready(&mut self) {
+        for (label, fold) in self.dicts.iter_mut().zip(&self.fold_files) {
+            if !label.ready && fold.is_file() {
+                label.ready = true;
+            }
+        }
     }
 
     pub fn ask(&self, r: Request) {

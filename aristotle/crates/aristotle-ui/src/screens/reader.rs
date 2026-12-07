@@ -12,7 +12,7 @@
 //! The menu is an overlay of two bars. Opening it repaints only the bars;
 //! the page between them stays on the panel untouched.
 
-use crate::geom::{Insets, Point, Rect, Size, SCREEN_HEIGHT, SCREEN_WIDTH};
+use crate::geom::{Density, Insets, Point, Rect, Size, SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::icons::Icon;
 use crate::input::Direction;
 use crate::text::{
@@ -20,6 +20,9 @@ use crate::text::{
     Span, TextEngine, TextStyle,
 };
 use crate::theme::{Styles, CARD, INK, INK_2, PAPER};
+use crate::theme_render::{
+    keeps_native_targets, native_control, native_controls, native_label, PageTheme, RenderedPage,
+};
 use crate::tree::{
     ActionId, Constraints, Cross, Feedback, Kind, Node, NodeId, PaintCx, Refresh, Tree, Widget,
 };
@@ -182,27 +185,32 @@ pub fn progress_row(t: &mut Tree, styles: &Styles) -> (NodeId, ProgressNodes) {
     (row, ProgressNodes { row, bar, text })
 }
 
+/// The immutable top and bottom 12% reader menu bands.
+pub fn menu_bands(screen: Rect) -> [Rect; 2] {
+    let h = screen.h * 12 / 100;
+    [
+        Rect::new(screen.x, screen.y, screen.w, h),
+        Rect::new(screen.x, screen.bottom() - h, screen.w, h),
+    ]
+}
+
 /// The tap zones of the page, as rectangles (for the preview overlay).
 ///
 /// The top and the bottom band open the menu; the band in between turns
 /// the page, the left third of it back and the rest forward.
 pub fn zones(screen: Rect) -> [(Zone, Rect); 4] {
-    let top = screen.h * 12 / 100;
-    let bottom = screen.h * 12 / 100;
+    let [top, bottom] = menu_bands(screen);
     let left = screen.w * 30 / 100;
-    let middle_y = screen.y + top;
-    let middle_h = screen.h - top - bottom;
+    let middle_y = top.bottom();
+    let middle_h = bottom.y - middle_y;
     [
-        (Zone::Menu, Rect::new(screen.x, screen.y, screen.w, top)),
+        (Zone::Menu, top),
         (Zone::Prev, Rect::new(screen.x, middle_y, left, middle_h)),
         (
             Zone::Next,
             Rect::new(screen.x + left, middle_y, screen.w - left, middle_h),
         ),
-        (
-            Zone::Menu,
-            Rect::new(screen.x, screen.y + top + middle_h, screen.w, bottom),
-        ),
+        (Zone::Menu, bottom),
     ]
 }
 
@@ -220,22 +228,18 @@ pub fn zone_at(screen: Rect, p: Point) -> Zone {
 /// way: the text runs right to left, so the left half of the screen goes
 /// forward and the right half back, the way a right-to-left book is read.
 pub fn vertical_zones(screen: Rect) -> [(Zone, Rect); 4] {
-    let top = screen.h * 12 / 100;
-    let bottom = screen.h * 12 / 100;
+    let [top, bottom] = menu_bands(screen);
     let left = screen.w * 50 / 100;
-    let middle_y = screen.y + top;
-    let middle_h = screen.h - top - bottom;
+    let middle_y = top.bottom();
+    let middle_h = bottom.y - middle_y;
     [
-        (Zone::Menu, Rect::new(screen.x, screen.y, screen.w, top)),
+        (Zone::Menu, top),
         (Zone::Next, Rect::new(screen.x, middle_y, left, middle_h)),
         (
             Zone::Prev,
             Rect::new(screen.x + left, middle_y, screen.w - left, middle_h),
         ),
-        (
-            Zone::Menu,
-            Rect::new(screen.x, screen.y + top + middle_h, screen.w, bottom),
-        ),
+        (Zone::Menu, bottom),
     ]
 }
 
@@ -430,6 +434,7 @@ impl Widget for TextPage {
 
 /// What the reader menu offers. The prototype offers everything; the
 /// device reader leaves out what its page renderer cannot do yet.
+#[derive(Default)]
 pub struct MenuSpec<'a> {
     /// Book title, centred in the top bar.
     pub title: &'a str,
@@ -454,6 +459,10 @@ pub struct MenuSpec<'a> {
 
 /// Nodes of the reader menu that change while it is open.
 pub struct Menu {
+    native: NodeId,
+    header_title: NodeId,
+    theme: Option<RenderedPage>,
+    theme_progress: Option<NodeId>,
     /// The whole overlay; hidden while reading.
     pub root: NodeId,
     /// The top bar and the bottom sheet, the two opaque parts.
@@ -991,7 +1000,8 @@ pub fn build_menu_for_sync_channels(
 
     // Assemble root: top bar + empty spacer (no dimming mask) + bottom panel
     let fill = t.spacer(1);
-    let root = t.add(Node::column(0).hidden(true), [top, fill, sheet]);
+    let native = t.add(Node::column(0), [top, fill, sheet]);
+    let root = t.add(Node::new(Kind::Stack).hidden(true), [native]);
 
     let busy = t.add(Node::plain().hidden(true), []);
     // The slider of the frontlight row: the app writes the level into it.
@@ -1000,6 +1010,10 @@ pub fn build_menu_for_sync_channels(
     let night_toggle = Some(btn_night);
 
     let menu = Menu {
+        native,
+        header_title: title_col,
+        theme: None,
+        theme_progress: None,
         root,
         top,
         sheet,
@@ -1037,6 +1051,76 @@ pub fn build_menu_for_sync_channels(
 }
 
 impl Menu {
+    /// Installs the prepared chrome inside the existing menu visibility state.
+    pub fn apply_theme(&mut self, t: &mut Tree, theme: &PageTheme, density: Density) {
+        if let Some(rendered) = &self.theme {
+            rendered.update(t, &theme.vars);
+            return;
+        }
+        let top = t.rect(self.top);
+        let sheet = t.rect(self.sheet);
+        if top.is_empty() || sheet.is_empty() {
+            return;
+        }
+        // Only paint over the existing opaque menu chrome. The side inset
+        // excludes the rounded corners where the book can still show.
+        let inset = Insets::vh(0, density.px(32));
+        let paint = [top.inset(inset), sheet.inset(inset)];
+        let controls = native_controls(t, self.native);
+        let title = t.rect(self.header_title);
+        let available: Vec<_> = theme
+            .page
+            .targets()
+            .filter(|&(id, rect)| {
+                !rect.intersects(&title)
+                    && keeps_native_targets(t, &controls, density, id, rect)
+                    && (controls.contains_key(&id)
+                        || matches!(
+                            id,
+                            action::MENU
+                                | action::FONT_LIST
+                                | action::SIZE_UP
+                                | action::SIZE_DOWN
+                                | action::SPACING
+                                | action::MARGINS
+                        ))
+            })
+            .collect();
+        let rendered = theme.page.compose_with_native(
+            t,
+            &theme.vars,
+            Some(self.native),
+            Some(paint),
+            |id, rect| available.contains(&(id, rect)),
+            |t, id, font| {
+                if let Some(&native) = controls.get(&id) {
+                    return native_control(t, native, font);
+                }
+                let label = match id {
+                    action::MENU => "×",
+                    action::SIZE_UP => "A+",
+                    action::SIZE_DOWN => "A−",
+                    action::SPACING => "↕",
+                    action::MARGINS => "↔",
+                    _ => "Aa",
+                };
+                native_label(t, label, font)
+            },
+        );
+        let progress = super::reader_bars::theme_progress(t, &theme.page, density);
+        t.set_children(self.root, vec![rendered.root, progress.0]);
+        self.theme = Some(rendered);
+        self.theme_progress = Some(progress.1);
+    }
+
+    /// Updates the progress of the visible menu, including a themed footer.
+    pub fn set_progress(&self, t: &mut Tree, fraction: f32) {
+        t.set_progress(self.progress, fraction);
+        if let Some(progress) = self.theme_progress {
+            super::reader_bars::set_theme_progress(t, progress, fraction);
+        }
+    }
+
     /// Updates frontlight controls without requesting a rendered book page.
     pub fn update_light(&self, t: &mut Tree, value: f32) {
         if let Some(slider) = t.widget_mut::<Slider>(self.light) {

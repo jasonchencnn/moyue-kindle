@@ -586,6 +586,9 @@ mod tests {
         // end up.
         assert!(http::PAGE.contains("图片会作为休眠屏图片保存"));
         assert!(http::PAGE.contains(".jpg"));
+        // Do not put an `accept="..."` filter on the file input: mobile/WeChat
+        // WebViews drop unknown book extensions and fall back to an image-only picker.
+        assert!(!http::PAGE.contains("accept=\""));
         // Nothing outside the device is loaded.
         assert!(!http::PAGE.contains("src=\"http"));
         assert!(!http::PAGE.contains("href=\"http"));

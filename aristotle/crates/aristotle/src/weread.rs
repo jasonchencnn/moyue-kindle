@@ -53,6 +53,8 @@ use aristotle_ui::ui::UiEvent;
 
 /// The credentials file in the app's private folder.
 pub const STORE_FILE: &str = "weread.json";
+/// Persisted WeRead shelf cache (books + normalized reading progress/finished status).
+pub const SHELF_CACHE_FILE: &str = "weread-shelf.json";
 /// One long-poll may take this long before it is retried.
 pub const POLL_TIMEOUT_SECS: u64 = 60;
 /// How long a sign-in code is followed overall.
@@ -142,6 +144,128 @@ impl From<&StoredCredentials> for Credentials {
 
 fn store_path(dir: &Path) -> PathBuf {
     dir.join(STORE_FILE)
+}
+
+fn shelf_cache_path(dir: &Path) -> PathBuf {
+    dir.join(SHELF_CACHE_FILE)
+}
+
+/// Schema version of `weread-shelf.json`. Legacy v0 bare-array caches did not
+/// sanitize stale `finished` flags against `progress`.
+const SHELF_CACHE_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CachedWereadShelf {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    books: Vec<CachedWereadBook>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CachedWereadBook {
+    id: String,
+    title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    author: String,
+    #[serde(default)]
+    format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    progress: Option<i64>,
+    #[serde(default)]
+    finished: bool,
+    #[serde(default)]
+    archive: bool,
+    #[serde(default)]
+    secret: bool,
+}
+
+fn load_shelf_cache(
+    path: &Path,
+    downloads: &download::WereadDownloads,
+) -> (
+    Vec<ui_shelf::WereadBook>,
+    std::collections::HashMap<String, String>,
+) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return (Vec::new(), std::collections::HashMap::new());
+    };
+    let (version, rows) = if let Ok(wrapped) = serde_json::from_slice::<CachedWereadShelf>(&bytes) {
+        (wrapped.version, wrapped.books)
+    } else if let Ok(legacy_rows) = serde_json::from_slice::<Vec<CachedWereadBook>>(&bytes) {
+        (0, legacy_rows)
+    } else {
+        return (Vec::new(), std::collections::HashMap::new());
+    };
+    let legacy = version < SHELF_CACHE_VERSION;
+    let mut authors = std::collections::HashMap::new();
+    let books = rows
+        .into_iter()
+        .map(|row| {
+            let progress = row.progress.filter(|&p| p > 0).map(|p| p.clamp(1, 100));
+            // Never let a stale `finished: true` override an explicit 1..=99% progress,
+            // and in legacy unversioned caches only trust `finished` when progress >= 100.
+            let finished = match progress {
+                Some(p) if p >= 100 => true,
+                Some(_) => false,
+                None => !legacy && row.finished,
+            };
+            let download = downloads.state(&row.id);
+            let author = row.author.trim().to_string();
+            if !author.is_empty() {
+                authors.insert(row.id.clone(), author);
+            }
+            ui_shelf::WereadBook {
+                id: row.id,
+                title: row.title,
+                format: row.format,
+                progress: if finished { Some(100) } else { progress },
+                finished,
+                archive: row.archive,
+                secret: row.secret,
+                download,
+            }
+        })
+        .collect();
+    (books, authors)
+}
+
+fn save_shelf_cache_file(
+    path: &Path,
+    books: &[ui_shelf::WereadBook],
+    authors: &std::collections::HashMap<String, String>,
+) {
+    let rows: Vec<CachedWereadBook> = books
+        .iter()
+        .map(|book| {
+            let progress = if book.finished {
+                Some(100)
+            } else {
+                book.progress.filter(|&p| p > 0).map(|p| p.clamp(1, 99))
+            };
+            CachedWereadBook {
+                id: book.id.clone(),
+                title: book.title.clone(),
+                author: authors.get(&book.id).cloned().unwrap_or_default(),
+                format: book.format.clone(),
+                progress,
+                finished: book.finished,
+                archive: book.archive,
+                secret: book.secret,
+            }
+        })
+        .collect();
+    let wrapped = CachedWereadShelf {
+        version: SHELF_CACHE_VERSION,
+        books: rows,
+    };
+    let Ok(json) = serde_json::to_vec(&wrapped) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 /// Read the account; a missing or damaged file is "not signed in".
@@ -525,7 +649,11 @@ pub struct WereadState {
     pub login: ui_login::WereadLoginState,
     pub signed_in: bool,
     pub books: Vec<ui_shelf::WereadBook>,
+    /// Author metadata indexed by WeRead `bookId` (from `/shelf/sync` and cache).
+    pub authors: std::collections::HashMap<String, String>,
     pub filter: ui_shelf::WereadFilter,
+    /// Active A–Z / `#` letter filter on the WeRead shelf.
+    pub alpha_filter: Option<char>,
     pub loading: bool,
     /// A failure or a hint, in the reader's language.
     pub message: Option<String>,
@@ -546,6 +674,7 @@ pub struct WereadState {
     account: StoredAccount,
     loaded: bool,
     path: Option<PathBuf>,
+    shelf_cache_path: Option<PathBuf>,
     login_cancel: Option<Arc<AtomicBool>>,
     login_rotations: u32,
     /// The generation of the newest sign-in; older results are dropped.
@@ -588,7 +717,9 @@ impl WereadState {
             login: ui_login::WereadLoginState::new(),
             signed_in: false,
             books: Vec::new(),
+            authors: std::collections::HashMap::new(),
             filter: ui_shelf::WereadFilter::All,
+            alpha_filter: None,
             loading: false,
             message: None,
             last_sync: None,
@@ -602,6 +733,7 @@ impl WereadState {
             account: StoredAccount::default(),
             loaded: false,
             path: None,
+            shelf_cache_path: None,
             login_cancel: None,
             login_rotations: 0,
             login_generation: 0,
@@ -616,6 +748,8 @@ impl WereadState {
         self.loaded = true;
         let path = store_path(dir);
         self.path = Some(path.clone());
+        let cache = shelf_cache_path(dir);
+        self.shelf_cache_path = Some(cache.clone());
         self.account = load_account(&path);
         if self.account.device_id.is_empty() {
             let (device_id, install_id) = fresh_identity();
@@ -634,6 +768,11 @@ impl WereadState {
         self.downloads.ensure_loaded(dir);
         self.web.ensure_loaded(dir);
         self.notes.ensure_loaded(dir);
+        if self.signed_in && self.books.is_empty() {
+            let (books, authors) = load_shelf_cache(&cache, &self.downloads);
+            self.books = books;
+            self.authors = authors;
+        }
     }
 
     /// The ids the next sign-in signs with.
@@ -694,12 +833,20 @@ impl WereadState {
     pub fn forget_credentials(&mut self) {
         self.cancel_login();
         self.downloads.cancel_all();
+        // Invalidate any in-flight shelf request so a stale worker response
+        // cannot re-set credentials or write back the cleared shelf.
+        self.token = self.token.wrapping_add(1);
+        self.loading = false;
         self.credentials = None;
         self.account.credentials = None;
         self.account.synckey = None;
         // Cloud notes are account data: signing out forgets them too.
         let _ = self.notes.clear();
         self.books.clear();
+        self.authors.clear();
+        if let Some(cache) = self.shelf_cache_path.as_deref() {
+            let _ = std::fs::remove_file(cache);
+        }
         self.synckey = None;
         self.signed_in = false;
         self.save();
@@ -755,15 +902,82 @@ impl WereadState {
         self.login_cancel = None;
     }
 
-    /// Update the cached shelf card's displayed reading percentage for `book_id`.
-    pub fn set_book_progress(&mut self, book_id: &str, progress: i64) {
-        let clamped = progress.clamp(0, 100);
-        if let Some(book) = self.books.iter_mut().find(|book| book.id == book_id) {
-            book.progress = Some(clamped);
-            if clamped >= 100 {
-                book.finished = true;
+    /// Persist the in-memory WeRead shelf cache when its path is known.
+    pub fn save_shelf_cache(&self) {
+        if let Some(path) = self.shelf_cache_path.as_deref() {
+            save_shelf_cache_file(path, &self.books, &self.authors);
+        }
+    }
+
+    /// Resolve a WeRead book's author name from the synced/cached shelf metadata,
+    /// falling back to the downloaded local book's extracted metadata when present.
+    pub fn resolve_author(&self, book_id: &str, lib: &aristotle_library::Library) -> String {
+        if let Some(author) = self
+            .authors
+            .get(book_id)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            return author.to_string();
+        }
+        if let Some(hash) = self.downloads.hash_of(book_id) {
+            if let Some(rec) = lib.book(&hash) {
+                let author = rec
+                    .meta
+                    .authors
+                    .iter()
+                    .map(|a| a.name.trim())
+                    .filter(|name| !name.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !author.is_empty() {
+                    return author;
+                }
             }
         }
+        String::new()
+    }
+
+    /// Update the cached shelf card's displayed reading percentage for `book_id`,
+    /// clearing any stale `finished` flag when progress is below 100%.
+    pub fn set_book_progress(&mut self, book_id: &str, progress: i64) {
+        let clamped = progress.clamp(0, 100);
+        let next_progress = if clamped > 0 { Some(clamped) } else { None };
+        let next_finished = clamped >= 100;
+        let mut changed = false;
+        if let Some(book) = self.books.iter_mut().find(|book| book.id == book_id) {
+            if book.progress != next_progress || book.finished != next_finished {
+                book.progress = next_progress;
+                book.finished = next_finished;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_shelf_cache();
+        }
+    }
+
+    /// Update one cached shelf card from the local library record's status and
+    /// reading progress, persisting the shelf cache if anything changed.
+    pub fn set_book_from_record(
+        &mut self,
+        book_id: &str,
+        rec: &aristotle_library::index::BookRecord,
+    ) -> bool {
+        let (next_progress, next_finished) = weread_state_from_record(rec);
+        let mut changed = false;
+        if let Some(book) = self.books.iter_mut().find(|book| book.id == book_id) {
+            if book.progress != next_progress || book.finished != next_finished {
+                book.progress = next_progress;
+                book.finished = next_finished;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_shelf_cache();
+        }
+        changed
     }
 
     /// The WeRead host names the device's firewall must allow.
@@ -960,30 +1174,122 @@ impl App {
         }
     }
 
-    /// Keep WeRead shelf card percentages synchronized with local library progress
-    /// when a downloaded book has newer or non-zero local reading progress.
+    /// Keep WeRead shelf card reading progress and finished state synchronized
+    /// with the local library for every downloaded book, persisting the cache if
+    /// anything changed.
     fn sync_weread_shelf_progress(&mut self) {
-        let last_sync = self.weread.last_sync;
+        let mut changed = false;
         for book in &mut self.weread.books {
+            book.download = self.weread.downloads.state(&book.id);
             let Some(hash) = self.weread.downloads.hash_of(&book.id) else {
                 continue;
             };
             let Some(rec) = self.lib.book(&hash) else {
                 continue;
             };
-            if let Some(progress) = rec.progress.as_ref() {
-                let local_pct = (progress.fraction.clamp(0.0, 1.0) * 100.0).floor() as i64;
-                let stale = book.progress.is_none()
-                    || book.progress == Some(0)
-                    || last_sync.is_some_and(|sync| progress.updated > sync);
-                if local_pct > 0 && stale {
-                    book.progress = Some(local_pct);
-                }
-            }
-            if rec.status == aristotle_library::index::Status::Finished {
-                book.finished = true;
+            let (next_progress, next_finished) = weread_state_from_record(rec);
+            if book.progress != next_progress || book.finished != next_finished {
+                book.progress = next_progress;
+                book.finished = next_finished;
+                changed = true;
             }
         }
+        if changed {
+            self.weread.save_shelf_cache();
+        }
+    }
+
+    /// Synchronize one WeRead shelf card (in memory and persisted cache) from a
+    /// local `BookRecord` identified by its library hash.
+    pub(crate) fn sync_weread_book_from_library(&mut self, book_hash: &str) -> bool {
+        self.weread.ensure_loaded(&self.net.paths.state);
+        let Some(book_id) = self.weread.downloads.book_id_of_hash(book_hash) else {
+            return false;
+        };
+        let Some(rec) = self.lib.book(book_hash).cloned() else {
+            return false;
+        };
+        self.weread.set_book_from_record(&book_id, &rec)
+    }
+
+    /// Seed unconflicted downloaded local copies of WeRead books from the latest
+    /// fetched WeRead shelf snapshot, clearing any stale `Finished` state when
+    /// remote is explicitly unread or still in progress.
+    pub(crate) fn seed_weread_progress_into_library(&mut self) -> bool {
+        let mut changed = false;
+        let books = self.weread.books.clone();
+        for book in books {
+            let Some(hash) = self.weread.downloads.hash_of(&book.id) else {
+                continue;
+            };
+            let Some(rec) = self.lib.book(&hash).cloned() else {
+                continue;
+            };
+            // Preserve books that already have local reading activity.
+            if rec.progress.as_ref().is_some_and(|p| p.updated > 0) {
+                continue;
+            }
+            let remote_finished = book.finished || book.progress.is_some_and(|p| p >= 100);
+            let remote_pct = book.progress.unwrap_or(0).clamp(0, 100);
+            if remote_finished {
+                let needs_update = rec.status != aristotle_library::index::Status::Finished
+                    || rec.progress.as_ref().is_none_or(|p| p.fraction < 0.995);
+                if needs_update {
+                    let locator = rec
+                        .progress
+                        .as_ref()
+                        .map(|p| p.locator.clone())
+                        .unwrap_or(aristotle_library::Locator::Page { index: 0 });
+                    self.lib.set_progress(
+                        &hash,
+                        aristotle_library::Progress {
+                            fraction: 1.0,
+                            locator,
+                            updated: 0,
+                            source: Some("weread-shelf".into()),
+                            page: None,
+                        },
+                    );
+                    self.lib
+                        .set_status(&hash, aristotle_library::index::Status::Finished);
+                    changed = true;
+                }
+            } else if remote_pct > 0 {
+                let fraction = (remote_pct as f32 / 100.0).clamp(0.01, 0.99);
+                let needs_update = rec.status != aristotle_library::index::Status::Reading
+                    || rec
+                        .progress
+                        .as_ref()
+                        .is_none_or(|p| (p.fraction - fraction).abs() >= 0.005);
+                if needs_update {
+                    let locator = rec
+                        .progress
+                        .as_ref()
+                        .map(|p| p.locator.clone())
+                        .unwrap_or(aristotle_library::Locator::Page { index: 0 });
+                    self.lib.set_progress(
+                        &hash,
+                        aristotle_library::Progress {
+                            fraction,
+                            locator,
+                            updated: 0,
+                            source: Some("weread-shelf".into()),
+                            page: None,
+                        },
+                    );
+                    self.lib
+                        .set_status(&hash, aristotle_library::index::Status::Reading);
+                    changed = true;
+                }
+            } else if rec.status != aristotle_library::index::Status::Unread
+                || rec.progress.is_some()
+            {
+                self.lib
+                    .set_status(&hash, aristotle_library::index::Status::Unread);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Rebuild the WeRead shelf from the books in memory.
@@ -1014,12 +1320,13 @@ impl App {
         };
         let width = self.ui.bounds().w;
         let channels = self.channel_visibility();
-        let (tree, shelf) = ui_shelf::WereadShelfView::build_for_width_with_channels(
+        let (tree, shelf) = ui_shelf::WereadShelfView::build_for_width_with_options(
             &mut self.ui.text,
             &self.styles,
             &view,
             width,
             channels,
+            self.weread.alpha_filter,
         );
         self.ui.set_tree_with(tree, refresh);
         self.ui.layout();
@@ -1067,7 +1374,7 @@ impl App {
         credentials: Credentials,
         result: Result<ShelfSync, inkread_core::weread::WeReadError>,
     ) -> Result<(), Error> {
-        if token != self.weread.token {
+        if token != self.weread.token || !self.weread.signed_in {
             return Ok(());
         }
         self.weread.loading = false;
@@ -1079,12 +1386,19 @@ impl App {
                     && sync.synckey.is_some()
                     && sync.synckey == self.weread.synckey;
                 if !unchanged_empty {
-                    let books = shelf_books(&sync.books, &self.weread.downloads);
+                    let books = shelf_books_from_sync(&sync, &self.weread.downloads);
+                    let synced_authors = shelf_authors_from_sync(&sync);
                     self.weread.books = books;
+                    self.weread.authors = synced_authors;
                 }
                 self.weread.synckey = sync.synckey;
                 self.weread.last_sync = Some(now_secs());
                 self.weread.message = None;
+                if self.seed_weread_progress_into_library() {
+                    self.saver.save(&self.lib);
+                }
+                self.sync_weread_shelf_progress();
+                self.weread.save_shelf_cache();
             }
             Err(error) => {
                 if auth_terminal(&error) {
@@ -1198,6 +1512,41 @@ impl App {
                     self.refresh_weread_shelf();
                     self.show_weread_shelf(Refresh::Clean, page)?;
                 }
+                a::SEARCH => {
+                    self.show_weread_search(Refresh::Full)?;
+                }
+                a::ALPHA_OPEN => {
+                    if let Screen::WereadShelf(view) = &mut self.screen {
+                        view.set_alpha_open(&mut self.ui.tree, true);
+                    }
+                    self.ui.layout();
+                    self.render_ui()?;
+                }
+                a::ALPHA_CLOSE => {
+                    if let Screen::WereadShelf(view) = &mut self.screen {
+                        view.set_alpha_open(&mut self.ui.tree, false);
+                    }
+                    self.ui.layout();
+                    self.render_ui()?;
+                }
+                a::ALPHA_ALL => {
+                    self.weread.alpha_filter = None;
+                    self.show_weread_shelf(Refresh::Clean, 0)?;
+                }
+                id if (a::ALPHA_BASE
+                    ..a::ALPHA_BASE
+                        + aristotle_ui::screens::search::ALPHA_BUCKETS.len() as u32)
+                    .contains(&id) =>
+                {
+                    let idx = (id - a::ALPHA_BASE) as usize;
+                    let letter = aristotle_ui::screens::search::ALPHA_BUCKETS[idx];
+                    if self.weread.alpha_filter == Some(letter) {
+                        self.weread.alpha_filter = None;
+                    } else {
+                        self.weread.alpha_filter = Some(letter);
+                    }
+                    self.show_weread_shelf(Refresh::Clean, 0)?;
+                }
                 id if (a::FILTER..a::FILTER + ui_shelf::WereadFilter::ALL.len() as u32)
                     .contains(&id) =>
                 {
@@ -1222,31 +1571,114 @@ impl App {
     }
 }
 
+/// Derive `(progress, finished)` for a WeRead shelf card from the local library record.
+pub(crate) fn weread_state_from_record(
+    rec: &aristotle_library::index::BookRecord,
+) -> (Option<i64>, bool) {
+    match rec.status {
+        aristotle_library::index::Status::Finished => (Some(100), true),
+        aristotle_library::index::Status::Unread => (None, false),
+        aristotle_library::index::Status::Reading => {
+            let pct = rec
+                .progress
+                .as_ref()
+                .map(|p| {
+                    if p.fraction <= 0.0 {
+                        0
+                    } else {
+                        ((p.fraction.clamp(0.0, 1.0) * 100.0).floor() as i64).clamp(1, 99)
+                    }
+                })
+                .unwrap_or(0);
+            if pct > 0 {
+                (Some(pct), false)
+            } else {
+                (None, false)
+            }
+        }
+    }
+}
+
 /// The shelf rows as the screen draws them. `archive` is a group or list
 /// id: absent, null, zero and an empty string all mean "not in a list".
+///
+/// Uses [`ShelfBook::effective_reading_progress`] and [`ShelfBook::is_user_finished`]
+/// so WeRead's publication completion flag (`books[].finished == 1`) is never
+/// mistaken for user reading completion.
+#[allow(dead_code)]
 pub fn shelf_books(
     books: &[ShelfBook],
     downloads: &download::WereadDownloads,
 ) -> Vec<ui_shelf::WereadBook> {
     books
         .iter()
-        .map(|book| ui_shelf::WereadBook {
-            id: book.book_id.clone(),
-            title: book
-                .title
-                .clone()
-                .filter(|title| !title.is_empty())
-                .unwrap_or_else(|| book.book_id.clone()),
-            // The contract's shelf row has no author; the card's subtitle is
-            // the format.
-            format: book.format.clone().unwrap_or_default(),
-            progress: book.progress,
-            finished: book.finished.unwrap_or(false),
-            archive: archived(book.archive.as_ref()),
-            secret: book.secret.unwrap_or(false),
-            download: downloads.state(&book.book_id),
+        .map(|book| map_shelf_book(book, None, downloads))
+        .collect()
+}
+
+/// Map a full [`ShelfSync`] payload (combining `books[]` and top-level
+/// `bookProgress[]`) into shelf cards.
+pub fn shelf_books_from_sync(
+    sync: &ShelfSync,
+    downloads: &download::WereadDownloads,
+) -> Vec<ui_shelf::WereadBook> {
+    let progress_by_id: std::collections::HashMap<
+        &str,
+        &inkread_core::weread::model::ShelfBookProgress,
+    > = sync
+        .book_progress
+        .iter()
+        .map(|entry| (entry.book_id.as_str(), entry))
+        .collect();
+    sync.books
+        .iter()
+        .map(|book| {
+            let entry = progress_by_id.get(book.book_id.as_str()).copied();
+            map_shelf_book(book, entry, downloads)
         })
         .collect()
+}
+
+/// Extract non-empty author strings from a [`ShelfSync`] payload, keyed by `bookId`.
+pub fn shelf_authors_from_sync(sync: &ShelfSync) -> std::collections::HashMap<String, String> {
+    let mut authors = std::collections::HashMap::new();
+    for book in &sync.books {
+        if let Some(author) = book.effective_author() {
+            authors.insert(book.book_id.clone(), author.to_string());
+        }
+    }
+    authors
+}
+
+fn map_shelf_book(
+    book: &ShelfBook,
+    progress_entry: Option<&inkread_core::weread::model::ShelfBookProgress>,
+    downloads: &download::WereadDownloads,
+) -> ui_shelf::WereadBook {
+    let progress = book
+        .effective_reading_progress(progress_entry)
+        .filter(|&pct| pct > 0);
+    let finished = book.is_user_finished(progress_entry);
+    ui_shelf::WereadBook {
+        id: book.book_id.clone(),
+        title: book
+            .title
+            .clone()
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| book.book_id.clone()),
+        // The contract's shelf row has no author; the card's subtitle is
+        // the format.
+        format: book.format.clone().unwrap_or_default(),
+        progress: if finished {
+            Some(100)
+        } else {
+            progress.map(|pct| pct.clamp(1, 99))
+        },
+        finished,
+        archive: archived(book.archive.as_ref()),
+        secret: book.secret.unwrap_or(false),
+        download: downloads.state(&book.book_id),
+    }
 }
 
 fn archived(value: Option<&serde_json::Value>) -> bool {

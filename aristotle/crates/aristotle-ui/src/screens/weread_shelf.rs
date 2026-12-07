@@ -39,6 +39,12 @@ pub mod action {
     pub const LOGOUT: ActionId = 5;
     /// The "Nutstore" cell of the segmented control.
     pub const JIANGUOYUN: ActionId = 6;
+    /// Open search for the WeRead shelf.
+    pub const SEARCH: ActionId = 7;
+    /// Open the A–Z / `#` alphabet index overlay.
+    pub const ALPHA_OPEN: ActionId = 8;
+    /// Close the A–Z / `#` alphabet index overlay.
+    pub const ALPHA_CLOSE: ActionId = 9;
     /// `FILTER + i` selects `WereadFilter::ALL[i]`.
     pub const FILTER: ActionId = 10;
     pub const PREV_PAGE: ActionId = 20;
@@ -49,6 +55,10 @@ pub mod action {
     pub const CANCEL: ActionId = 40;
     /// `OPEN + i` opens the downloaded card at row `i`.
     pub const OPEN: ActionId = 50;
+    /// Clear the active A–Z / `#` letter filter.
+    pub const ALPHA_ALL: ActionId = 60;
+    /// `ALPHA_BASE + i` selects `ALPHA_BUCKETS[i]` (`0..27`).
+    pub const ALPHA_BASE: ActionId = 70;
 }
 
 /// Which books the shelf shows.
@@ -147,6 +157,10 @@ pub struct WereadShelfUi {
     row_data: Vec<WereadBook>,
     /// The status text node of each row.
     row_status: Vec<NodeId>,
+    /// A–Z / `#` alphabet index overlay root.
+    pub alpha_overlay: NodeId,
+    /// Whether the alphabet index overlay is open.
+    pub alpha_open: bool,
 }
 
 /// How many cards a page holds. Three keeps every card above the pager on
@@ -189,12 +203,12 @@ fn filter_chips(t: &mut Tree, s: &Styles, filter: WereadFilter) -> NodeId {
 }
 
 fn progress_label(book: &WereadBook) -> String {
-    if book.finished {
+    if book.finished || book.progress.is_some_and(|percent| percent >= 100) {
         return tr(Msg::WereadProgressFinished).to_string();
     }
     match book.progress {
         Some(percent) if percent > 0 => {
-            tf!(Msg::WereadProgress, percent = percent.clamp(0, 100))
+            tf!(Msg::WereadProgress, percent = percent.clamp(1, 99))
         }
         _ => tr(Msg::WereadProgressUnread).to_string(),
     }
@@ -318,7 +332,13 @@ fn book_row(t: &mut Tree, s: &Styles, book: &WereadBook, card_index: usize) -> (
     (card, progress)
 }
 
-fn empty_message(t: &mut Tree, s: &Styles, view: &WereadShelfView) -> NodeId {
+fn empty_message(
+    t: &mut Tree,
+    s: &Styles,
+    view: &WereadShelfView,
+    alpha_filter: Option<char>,
+) -> NodeId {
+    let alpha_empty;
     let (title, hint) = if !view.signed_in {
         // A failed shelf request leaves its message here; the reader then
         // sees why the guide is back ("sign-in expired") and the button.
@@ -333,6 +353,9 @@ fn empty_message(t: &mut Tree, s: &Styles, view: &WereadShelfView) -> NodeId {
         // The failure is the title: "no books" next to "service down" says
         // two different things at once.
         (message, None)
+    } else if let Some(letter) = alpha_filter {
+        alpha_empty = tf!(Msg::LibraryAlphaEmpty, letter = letter);
+        (alpha_empty.as_str(), None)
     } else {
         (tr(Msg::WereadEmpty), None)
     };
@@ -369,6 +392,21 @@ fn empty_message(t: &mut Tree, s: &Styles, view: &WereadShelfView) -> NodeId {
 /// The books shown for `filter`, in the order the shelf draws them.
 fn shown_books(books: &[WereadBook], filter: WereadFilter) -> Vec<&WereadBook> {
     books.iter().filter(|b| filter.accepts(b)).collect()
+}
+
+/// The books shown for `filter` and optional A–Z / `#` bucket.
+fn shown_books_with_alpha(
+    books: &[WereadBook],
+    filter: WereadFilter,
+    alpha_filter: Option<char>,
+) -> Vec<&WereadBook> {
+    books
+        .iter()
+        .filter(|b| {
+            filter.accepts(b)
+                && alpha_filter.is_none_or(|ch| super::search::alpha_bucket(&b.title) == ch)
+        })
+        .collect()
 }
 
 impl<'a> WereadShelfView<'a> {
@@ -414,8 +452,20 @@ impl<'a> WereadShelfView<'a> {
         text: &mut crate::text::TextEngine,
         s: &Styles,
         view: &Self,
+        width: i32,
+        channels: ChannelVisibility,
+    ) -> (Tree, WereadShelfUi) {
+        Self::build_for_width_with_options(text, s, view, width, channels, None)
+    }
+
+    /// Builds the WeRead shelf with optional A–Z / `#` letter filtering.
+    pub fn build_for_width_with_options(
+        text: &mut crate::text::TextEngine,
+        s: &Styles,
+        view: &Self,
         _width: i32,
         channels: ChannelVisibility,
+        alpha_filter: Option<char>,
     ) -> (Tree, WereadShelfUi) {
         let _ = text;
         let mut t = Tree::new();
@@ -426,7 +476,15 @@ impl<'a> WereadShelfView<'a> {
         let title_text = tr(Msg::WereadTitle);
         let title_style = s.font_lg().bold().line_height(1.2).tracking(4.0);
         let title = t.text(Paragraph::plain(title_text, title_style, Align::Left));
-        let header = t.add(Node::row(0).cross(Cross::Center), [title]);
+        let fill = t.spacer(1);
+        let alpha_btn =
+            super::search::build_alpha_button(&mut t, s, alpha_filter, action::ALPHA_OPEN);
+        let search_btn = super::icon_button(&mut t, Icon::Search, 44, action::SEARCH);
+        let header_actions = t.add(Node::row(8).cross(Cross::Center), [alpha_btn, search_btn]);
+        let header = t.add(
+            Node::row(0).cross(Cross::Center),
+            [title, fill, header_actions],
+        );
         let header = t.fixed(None, Some(112), Some(header));
         let header = t.pad(Insets::new(0, home_margin(), 0, home_margin()), header);
         column.push(header);
@@ -496,7 +554,10 @@ impl<'a> WereadShelfView<'a> {
         // thousands of books (MiuRead #17): building a card for each of them
         // would allocate the whole shelf's node tree on every visit and page
         // turn. The page count is arithmetic; the pager moves the number.
-        let filtered = shown_books(view.books, view.filter);
+        let base_filtered = shown_books(view.books, view.filter);
+        let present_alphas =
+            super::search::present_alphas(base_filtered.iter().map(|b| b.title.as_str()));
+        let filtered = shown_books_with_alpha(view.books, view.filter, alpha_filter);
         let count = filtered.len().div_ceil(PER_PAGE).max(1);
         let page = view.page.min(count - 1);
         let mut rows = Vec::new();
@@ -504,7 +565,7 @@ impl<'a> WereadShelfView<'a> {
         let mut row_data = Vec::new();
         let mut row_status = Vec::new();
         let shelf = if filtered.is_empty() {
-            let empty = empty_message(&mut t, s, view);
+            let empty = empty_message(&mut t, s, view, alpha_filter);
             let empty = t.pad(list_insets(), empty);
             t.add(Node::column(0).flex(1), [empty])
         } else {
@@ -552,7 +613,19 @@ impl<'a> WereadShelfView<'a> {
         let col = t.add(Node::column(0).flex(1), column);
         let nav = crate::nav::build(&mut t, s, crate::nav::Tab::Library);
         let content = t.add(Node::column(0), [col, nav.root]);
-        t.set_root(content);
+        let alpha_overlay = super::search::build_alpha_overlay(
+            &mut t,
+            s,
+            &super::search::AlphaOverlayConfig {
+                selected: alpha_filter,
+                present: present_alphas,
+                action_close: action::ALPHA_CLOSE,
+                action_all: action::ALPHA_ALL,
+                action_letter_base: action::ALPHA_BASE,
+            },
+        );
+        let root = t.add(Node::new(Kind::Stack), [content, alpha_overlay]);
+        t.set_root(root);
 
         let ui = WereadShelfUi {
             page,
@@ -564,12 +637,19 @@ impl<'a> WereadShelfView<'a> {
             row_books,
             row_data,
             row_status,
+            alpha_overlay,
+            alpha_open: false,
         };
         (t, ui)
     }
 }
 
 impl WereadShelfUi {
+    /// Opens or closes the A–Z / `#` alphabet index overlay in place.
+    pub fn set_alpha_open(&mut self, t: &mut Tree, open: bool) {
+        t.set_hidden(self.alpha_overlay, !open);
+        self.alpha_open = open;
+    }
     /// Updates the pager after layout: page label and arrow states.
     pub fn sync(&self, t: &mut Tree) {
         let count = self.count.max(1);
@@ -627,6 +707,9 @@ impl WereadShelfUi {
 
     /// Swipe pages the list. Returns true when the page changed.
     pub fn handle_swipe(&mut self, _t: &mut Tree, dir: Direction) -> bool {
+        if self.alpha_open {
+            return false;
+        }
         match dir {
             Direction::Up | Direction::Left if self.page + 1 < self.count => {
                 self.page += 1;
@@ -865,8 +948,15 @@ mod tests {
             listed.finished = true;
             assert_eq!(progress_label(&listed), tr(Msg::WereadProgressFinished));
             listed.finished = false;
-            listed.progress = None;
+            listed.progress = Some(100);
+            assert_eq!(progress_label(&listed), tr(Msg::WereadProgressFinished));
+            listed.progress = Some(0);
             assert_eq!(progress_label(&listed), tr(Msg::WereadProgressUnread));
+            listed.progress = None;
+            listed.download = WereadDownloadState::Downloaded;
+            assert_eq!(progress_label(&listed), tr(Msg::WereadProgressUnread));
+            assert!(book_meta(&listed).contains("Downloaded"));
+            assert!(!book_meta(&listed).contains(tr(Msg::WereadProgressFinished)));
         });
     }
 
@@ -919,5 +1009,37 @@ mod tests {
             });
             assert!(found);
         });
+    }
+
+    #[test]
+    fn weread_shelf_exposes_search_and_alpha_index_filtering() {
+        let mut b1 = book("1", false);
+        b1.title = "红楼梦".into();
+        let mut b2 = book("2", false);
+        b2.title = "三体".into();
+        let books = vec![b1, b2];
+        let mut text = TextEngine::new(Fonts::embedded());
+        let styles = Styles::new(FamilyId(0));
+        let (tree, mut shelf) = WereadShelfView::build_for_width_with_options(
+            &mut text,
+            &styles,
+            &view(&books, true),
+            SCREEN_WIDTH,
+            ChannelVisibility::default(),
+            Some('H'),
+        );
+        let mut ui = Ui::new(tree, text, SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32);
+        ui.layout();
+        assert_eq!(shelf.rows.len(), 1);
+        let actions: Vec<ActionId> = (0..ui.tree.len())
+            .map(|n| NodeId(n as u32))
+            .filter_map(|n| ui.tree.node(n).action)
+            .collect();
+        assert!(actions.contains(&action::SEARCH));
+        assert!(actions.contains(&action::ALPHA_OPEN));
+        shelf.set_alpha_open(&mut ui.tree, true);
+        assert!(shelf.alpha_open);
+        shelf.set_alpha_open(&mut ui.tree, false);
+        assert!(!shelf.alpha_open);
     }
 }

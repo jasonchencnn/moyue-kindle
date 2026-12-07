@@ -2150,7 +2150,8 @@ fn settings_screens(profile: Screen, out: &Path) {
     };
     let mut text = TextEngine::new(fonts());
     let styles = Styles::new(FamilyId(0)).with_density(profile.density);
-    let (tree, ids) = settings_screen::Settings::build(&mut text, &styles, &view);
+    let size = Size::new(profile.width as i32, profile.height as i32);
+    let (tree, ids) = settings_screen::Settings::build_for_size(&mut text, &styles, &view, size);
     let mut ui = Ui::with_screen(tree, text, profile);
     ui.layout();
     ids.sync(&mut ui.tree);
@@ -2184,7 +2185,7 @@ fn settings_screens(profile: Screen, out: &Path) {
     let mut own = view.clone();
     own.sleep_screen = 4;
     let mut text = TextEngine::new(fonts());
-    let (tree, ids) = settings_screen::Settings::build(&mut text, &styles, &own);
+    let (tree, ids) = settings_screen::Settings::build_for_size(&mut text, &styles, &own, size);
     let mut ui = Ui::with_screen(tree, text, profile);
     ui.layout();
     // The second page holds the sleep screen row.
@@ -2212,7 +2213,7 @@ fn settings_screens(profile: Screen, out: &Path) {
         ..view
     };
     let mut text = TextEngine::new(fonts());
-    let (tree, ids) = settings_screen::Settings::build(&mut text, &styles, &view);
+    let (tree, ids) = settings_screen::Settings::build_for_size(&mut text, &styles, &view, size);
     let mut ui = Ui::with_screen(tree, text, profile);
     ui.layout();
     ids.sync(&mut ui.tree);
@@ -3112,10 +3113,11 @@ fn targets(profile: Screen, out: &Path) {
         extra: Default::default(),
     };
     let mut text = TextEngine::new(fonts());
-    let (tree, ids) = settings_screen::Settings::build(
+    let (tree, ids) = settings_screen::Settings::build_for_size(
         &mut text,
         &Styles::new(FamilyId(0)).with_density(profile.density),
         &view,
+        Size::new(profile.width as i32, profile.height as i32),
     );
     let mut ui = Ui::with_screen(tree, text, profile);
     ui.layout();
@@ -3532,6 +3534,7 @@ fn scan_screens(profile: Screen, out: &Path) {
             whole: false,
             destination: destination.into(),
             fonts_destination: "/mnt/us/fonts".into(),
+            dicts_destination: String::new(),
         },
     };
     let mut text = TextEngine::new(fonts());
@@ -3554,6 +3557,7 @@ fn scan_screens(profile: Screen, out: &Path) {
             whole: false,
             destination: destination.into(),
             fonts_destination: "/mnt/us/fonts".into(),
+            dicts_destination: String::new(),
         },
     };
     let mut text = TextEngine::new(fonts());
@@ -3574,6 +3578,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                 in_destination: false,
                 is_font: false,
                 font_migratable: false,
+                is_dict: false,
+                dict_migratable: false,
                 status_badge: None,
             },
             scan_screen::ReviewBook {
@@ -3584,6 +3590,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                 in_destination: false,
                 is_font: false,
                 font_migratable: false,
+                is_dict: false,
+                dict_migratable: false,
                 status_badge: None,
             },
             scan_screen::ReviewBook {
@@ -3594,6 +3602,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                 in_destination: false,
                 is_font: false,
                 font_migratable: false,
+                is_dict: false,
+                dict_migratable: false,
                 status_badge: None,
             },
             scan_screen::ReviewBook {
@@ -3604,6 +3614,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                 in_destination: true,
                 is_font: false,
                 font_migratable: false,
+                is_dict: false,
+                dict_migratable: false,
                 status_badge: None,
             },
             scan_screen::ReviewBook {
@@ -3614,6 +3626,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                 in_destination: false,
                 is_font: false,
                 font_migratable: false,
+                is_dict: false,
+                dict_migratable: false,
                 status_badge: None,
             },
         ]
@@ -3627,6 +3641,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                 in_destination: false,
                 is_font: false,
                 font_migratable: false,
+                is_dict: false,
+                dict_migratable: false,
                 status_badge: None,
             },
             scan_screen::ReviewBook {
@@ -3637,6 +3653,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                 in_destination: false,
                 is_font: false,
                 font_migratable: false,
+                is_dict: false,
+                dict_migratable: false,
                 status_badge: None,
             },
             scan_screen::ReviewBook {
@@ -3647,6 +3665,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                 in_destination: false,
                 is_font: false,
                 font_migratable: false,
+                is_dict: false,
+                dict_migratable: false,
                 status_badge: None,
             },
             scan_screen::ReviewBook {
@@ -3657,6 +3677,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                 in_destination: true,
                 is_font: false,
                 font_migratable: false,
+                is_dict: false,
+                dict_migratable: false,
                 status_badge: None,
             },
             scan_screen::ReviewBook {
@@ -3667,6 +3689,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                 in_destination: false,
                 is_font: false,
                 font_migratable: false,
+                is_dict: false,
+                dict_migratable: false,
                 status_badge: None,
             },
         ]
@@ -3714,6 +3738,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                         in_destination: false,
                         is_font: false,
                         font_migratable: false,
+                        is_dict: false,
+                        dict_migratable: false,
                         status_badge: None,
                     },
                     scan_screen::ReviewBook {
@@ -3724,6 +3750,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                         in_destination: false,
                         is_font: false,
                         font_migratable: false,
+                        is_dict: false,
+                        dict_migratable: false,
                         status_badge: None,
                     },
                 ]
@@ -3737,6 +3765,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                         in_destination: false,
                         is_font: false,
                         font_migratable: false,
+                        is_dict: false,
+                        dict_migratable: false,
                         status_badge: None,
                     },
                     scan_screen::ReviewBook {
@@ -3747,6 +3777,8 @@ fn scan_screens(profile: Screen, out: &Path) {
                         in_destination: false,
                         is_font: false,
                         font_migratable: false,
+                        is_dict: false,
+                        dict_migratable: false,
                         status_badge: None,
                     },
                 ]
@@ -3786,6 +3818,7 @@ fn scan_screens(profile: Screen, out: &Path) {
             migrated: 4,
             failed: 1,
             cancelled: false,
+            keep_originals: false,
             errors: if is_zh {
                 vec!["documents/诗歌/老残游记.pdf: 文件已变化".into()]
             } else {

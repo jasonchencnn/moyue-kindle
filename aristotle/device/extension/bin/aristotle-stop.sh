@@ -19,27 +19,30 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 EXT=$(dirname "$HERE")
 CTL=$R/var/local/aristotle/aristotlectl
 
-say() {
-    printf '%s\n' "$*"
-    eips 0 1 "$*                                        " > /dev/null 2>&1
-}
-
 if initctl status aristotle-ui 2> /dev/null | grep -q start/running; then
-    say "Stopping Aristotle..."
-    sh "$CTL" app stop
+    echo "Stopping Aristotle..."
+    sh "$CTL" app stop || exit 1
 fi
 if pidof aristotle > /dev/null; then
-    say "Stopping Aristotle..."
+    echo "Stopping Aristotle..."
     killall -TERM aristotle 2> /dev/null
     i=0
     while pidof aristotle > /dev/null && [ $i -lt 20 ]; do
         sleep 1
         i=$((i + 1))
     done
-    # run-aristotle.sh brings the stock GUI back once the app has gone.
-    sleep 2
+    if pidof aristotle > /dev/null; then
+        echo "Aristotle is still shutting down" >&2
+        exit 1
+    fi
 fi
-if ! initctl status lab126_gui 2> /dev/null | grep -q start/running || [ -e "$R/var/run/aristotle-takeover" ]; then
-    sh "$EXT/takeover.sh" stop
+# A live launcher owns recovery even after its app process has exited.
+if [ -e "$R/var/run/aristotle-takeover" ]; then
+    runner=$(cat "$R/var/tmp/aristotle-launch.lock/pid" 2>/dev/null)
+    case "$runner" in
+    '' | *[!0-9]*) ;;
+    *) if [ "$runner" -gt 1 ] && kill -0 "$runner" 2>/dev/null; then exit 0; fi ;;
+    esac
 fi
-say "Back to the Kindle interface"
+# The parent job by itself does not prove x and framework restarted.
+sh "$EXT/takeover.sh" stop

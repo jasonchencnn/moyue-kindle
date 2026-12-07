@@ -364,9 +364,38 @@ impl App {
         });
     }
 
+    /// Synchronize one book's local reading status & progress into all three
+    /// third-party shelf caches (Readest Cloud, WeRead, Nutstore/Jianguoyun) in
+    /// both memory and persisted disk caches.
+    pub(crate) fn sync_third_party_book_state(&mut self, book_id: &str) {
+        if book_id.is_empty() {
+            return;
+        }
+        self.sync_cloud_book_from_library(book_id);
+        self.sync_weread_book_from_library(book_id);
+        if let Some(rec) = self.lib.book(book_id).cloned() {
+            self.jianguoyun.preload_cache(self.lib.data_dir());
+            self.jianguoyun
+                .sync_book_from_library(self.lib.data_dir(), book_id, &rec);
+        }
+    }
+
     /// Send changed progress; only successful completion advances the baseline.
     /// `closing` forgets the book; `wait` sends on this thread when quitting.
     pub(crate) fn sync_push(&mut self, closing: bool, wait: bool) {
+        let active_book_id = self
+            .sync
+            .opened
+            .as_ref()
+            .map(|o| o.id.clone())
+            .or_else(|| self.readest.opened_book.clone())
+            .or_else(|| match &self.screen {
+                Screen::Reader(r) => Some(r.session.id.clone()),
+                _ => None,
+            });
+        if let Some(book_id) = active_book_id.as_deref() {
+            self.sync_third_party_book_state(book_id);
+        }
         let Some(account) = self.sync_account() else {
             if closing {
                 self.sync.opened = None;

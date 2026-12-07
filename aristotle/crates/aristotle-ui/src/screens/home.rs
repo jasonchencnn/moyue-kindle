@@ -16,14 +16,17 @@
 use super::library::{Book, StatusLine};
 use crate::geom::{Insets, Rect, Size};
 use crate::icons::Icon;
+use crate::layout_spec::{HomeSpec, HomeType, RecentSpec};
 use crate::status::{self, LoadingNodes, StatusBar};
 use crate::text::{Align, Paragraph, TextEngine, TextStyle};
-use crate::theme::{home_margin, PanelLayout, Styles, CARD_BG, INK, INK_2, PAPER, RULE};
+use crate::theme::{home_margin, Styles, CARD_BG, INK, INK_2, PAPER, RULE};
 use crate::tree::{
     ActionId, Constraints, Cross, Feedback, Kind, Node, NodeId, PaintCx, Tree, Widget,
 };
 use crate::widgets::Cover;
 use aristotle_i18n::{tf, tr, Msg};
+
+use crate::theme_render::{self, PreparedPage, RenderedPage, Variables};
 
 pub mod lunar;
 pub mod pet;
@@ -41,22 +44,6 @@ pub mod action {
     pub const NEXT_QUOTE: ActionId = 20;
 }
 
-/// The space between the status bar and the first block.
-const TOP_PAD: i32 = 28;
-/// The space between the last block and the navigation bar.
-const BOTTOM_PAD: i32 = 32;
-/// The space between two blocks of the content area.
-const BLOCK_GAP: i32 = 40;
-/// The height of the card of the book being read, without its padding.
-const CARD_H: i32 = 360;
-/// The padding inside the card of the book being read.
-const CARD_PAD: i32 = 36;
-/// The size of the cover on the card of the book being read.
-const CARD_COVER: (i32, i32) = (240, 320);
-/// The size of a cover in the row of recent books.
-const RECENT_COVER: (i32, i32) = (144, 192);
-/// The width of the column that holds the button of the reading card.
-const BUTTON_COL: i32 = 264;
 /// The side of the dots that show the page of the recent block.
 const DOT: i32 = 12;
 /// How many books the recent block shows on one page.
@@ -179,6 +166,7 @@ pub struct HomeUi {
     pub loading: LoadingNodes,
     /// Panel density used to scale the desk cat on compact/low-DPI panels.
     density: crate::geom::Density,
+    themed: Option<RenderedPage>,
 }
 
 impl HomeUi {
@@ -193,21 +181,19 @@ impl HomeUi {
     }
 
     /// Builds the home screen for a panel of `size` native pixels.
-    /// Six-inch panels tighten vertical rhythm and card heights so the clock,
-    /// reading card, statistics, recent row and quotation card all fit above
-    /// the navigation bar without collapsing.
+    ///
+    /// The sizes come from the [`HomeSpec`] of the panel: six-inch panels
+    /// get the prototype's roomy rhythm, the 7-inch flagship the reference
+    /// look, the 10-inch one a table of its own, and a panel held sideways
+    /// the tight landscape table.
     pub fn build_for_size(
         text: &mut TextEngine,
         s: &Styles,
         home: &Home,
         size: Size,
     ) -> (Tree, Self) {
-        // Landscape viewports are wider but significantly shorter than portrait
-        // (e.g. 1680x1264 on Oasis 2), so use the compact vertical rhythm to
-        // keep all cards and the bottom navigation bar inside the screen.
-        let compact =
-            PanelLayout::for_size(size, s.density) == PanelLayout::Compact || size.w > size.h;
-        let ty = Type::new(s, compact);
+        let spec = HomeSpec::for_size(size, s.density);
+        let ty = Type::new(s, &spec.ty);
         let mut t = Tree::new();
         let screen_w = size.w;
 
@@ -215,7 +201,7 @@ impl HomeUi {
         // middle and the wireless link with the charge and its battery on
         // the right. It stands above the padded area of the blocks, the way
         // the prototype has it: the bar is 88 px tall and the blocks start
-        // 28 px below it.
+        // `top_pad` below it.
         let bar = status_bar(&mut t, &ty, &home.status, home.clock);
         let status_time = bar.time;
         let status = t.add(
@@ -241,7 +227,7 @@ impl HomeUi {
                     style,
                     &home.clock_text,
                     screen_w,
-                    compact,
+                    spec,
                 );
                 inner.push(card);
                 Some(time)
@@ -253,7 +239,7 @@ impl HomeUi {
         let mut blocks = Vec::new();
         let mut card = None;
         if let Some(b) = home.reading {
-            let c = reading_card(&mut t, text, s, &ty, b, compact);
+            let c = reading_card(&mut t, text, s, &ty, b, spec);
             blocks.push(c);
             card = Some(c);
         } else {
@@ -267,34 +253,48 @@ impl HomeUi {
             blocks.push(hint);
         }
         if let Some(st) = home.stats {
-            blocks.push(stats_row(&mut t, &ty, st, compact));
+            blocks.push(stats_row(&mut t, &ty, st, spec));
         }
-        let recent = recent_block(&mut t, s, &ty, home.recent, compact);
+        let recent = recent_block(&mut t, s, &ty, home.recent, spec);
         blocks.push(recent.block);
-        let quote = home.quote.map(|q| quote_card(&mut t, &ty, q, compact));
+        let quote = home.quote.map(|q| quote_card(&mut t, &ty, q, spec));
 
-        let block_gap = if compact { 16 } else { BLOCK_GAP };
-        let top_pad = if compact { 12 } else { TOP_PAD };
-        let bottom_pad = if compact { 12 } else { BOTTOM_PAD };
-
-        // The blocks stand apart, and the quotation card sits at the
-        // foot of the area, the way the prototype pushes it down.
-        let mut content_children = vec![t.gap(0, block_gap)];
-        for (i, b) in blocks.iter().enumerate() {
-            if i > 0 {
-                content_children.push(t.gap(0, block_gap));
-            }
-            content_children.push(*b);
-        }
-        let (quote_node, quote_nodes) = match quote {
-            Some((node, nodes)) => {
-                content_children.push(t.spacer(1));
-                content_children.push(node);
-                (Some(node), Some(nodes))
-            }
-            None => (None, None),
+        // The blocks stand apart. The spare height is shared by the gaps
+        // instead of collecting above the quotation: every gap keeps its
+        // minimum and then breathes by its weight, so a Paperwhite 3 has
+        // four even gaps rather than one 200 px band. Without the quotation
+        // the gaps that remain take a share too, and the space under the
+        // last block does as well, so the screen does not end in a single
+        // dead band under the books.
+        let gap_weight = if quote.is_some() {
+            spec.gap_weight
+        } else {
+            spec.open_gap_weight
         };
-        let _ = quote_node;
+        let mut content_children = Vec::new();
+        for &block in &blocks {
+            content_children.push(t.gap(0, spec.block_gap));
+            if gap_weight > 0 {
+                content_children.push(t.spacer(gap_weight));
+            }
+            content_children.push(block);
+        }
+        let quote_nodes = match quote {
+            Some((node, nodes)) => {
+                content_children.push(t.gap(0, spec.quote_gap));
+                if spec.quote_weight > 0 {
+                    content_children.push(t.spacer(spec.quote_weight));
+                }
+                content_children.push(node);
+                Some(nodes)
+            }
+            None => {
+                if spec.tail_weight > 0 {
+                    content_children.push(t.spacer(spec.tail_weight));
+                }
+                None
+            }
+        };
         let content = t.add(Node::column(0).flex(1), content_children);
 
         // The clock card and the blocks share the padded area between the
@@ -303,9 +303,9 @@ impl HomeUi {
         let inner = t.add(Node::column(0).flex(1), inner);
         let inner = t.add(
             Node::new(Kind::Padding(Insets::new(
-                top_pad,
+                spec.top_pad,
                 home_margin(),
-                bottom_pad,
+                spec.bottom_pad,
                 home_margin(),
             )))
             .flex(1),
@@ -342,8 +342,60 @@ impl HomeUi {
                 dots: recent.dots,
                 loading: bar.loading,
                 density: s.density,
+                themed: None,
             },
         )
+    }
+
+    /// Builds the native home, or replaces its visual layout with a prepared theme.
+    pub fn build_with_theme(
+        text: &mut TextEngine,
+        styles: &Styles,
+        home: &Home<'_>,
+        size: Size,
+        theme: Option<(&PreparedPage, &Variables)>,
+    ) -> (Tree, Self) {
+        let (mut tree, mut view) = Self::build_for_size(text, styles, home, size);
+        if let Some((page, vars)) = theme {
+            use crate::nav::{action::TAB, Tab};
+            let book = |id: crate::tree::ActionId| {
+                home.recent.get(id.saturating_sub(action::RECENT) as usize)
+            };
+            let themed = page.compose(
+                &mut tree,
+                vars,
+                |id| match id {
+                    action::RESUME => home.reading.is_some(),
+                    action::NEXT_QUOTE => home.quote.is_some(),
+                    action::ALL_BOOKS => true,
+                    id if (TAB..TAB + 3).contains(&id) => true,
+                    id => book(id).is_some(),
+                },
+                |t, id, font| {
+                    if id == action::NEXT_QUOTE {
+                        return theme_render::native_icon(t, Icon::Refresh);
+                    }
+                    let label = match id {
+                        action::RESUME => home.reading.map_or("", |b| b.title.as_str()),
+                        action::ALL_BOOKS => tr(Msg::HomeAllBooks),
+                        id if (TAB..TAB + 3).contains(&id) => Tab::ALL[(id - TAB) as usize].label(),
+                        id => book(id).map_or("", |b| b.title.as_str()),
+                    };
+                    theme_render::native_label(t, label, font)
+                },
+            );
+            tree.set_root(themed.root);
+            view.pet = None;
+            view.themed = Some(themed);
+        }
+        (tree, view)
+    }
+
+    /// Updates the dynamic text in the active theme.
+    pub fn update_theme(&self, tree: &mut Tree, vars: &Variables) {
+        if let Some(themed) = &self.themed {
+            themed.update(tree, vars);
+        }
     }
 
     /// Fills the dots of the recent block after its page has changed.
@@ -438,7 +490,7 @@ struct Type {
 }
 
 impl Type {
-    fn new(s: &Styles, compact: bool) -> Self {
+    fn new(s: &Styles, t: &HomeType) -> Self {
         let make = |size: f32, lh: f32, bold: bool| {
             // The sizes are the prototype's, in reference pixels.
             let st = TextStyle::new(s.family, size)
@@ -450,42 +502,22 @@ impl Type {
                 st
             }
         };
-        if compact {
-            Type {
-                clock: make(116.0, 0.86, false),
-                clock_line: make(76.0, 1.0, true),
-                weekday: make(44.0, 1.15, true),
-                book: make(48.0, 1.15, true),
-                number: make(42.0, 1.1, true),
-                section: make(36.0, 1.15, true),
-                date: make(34.0, 1.15, false),
-                quote: make(34.0, 1.35, false),
-                lunar: make(32.0, 1.15, false),
-                button: make(34.0, 1.15, true),
-                meta: make(30.0, 1.25, false),
-                recent: make(32.0, 1.25, true),
-                percent: make(34.0, 1.0, true),
-                small: make(30.0, 1.15, false),
-                chip: make(28.0, 1.0, false),
-            }
-        } else {
-            Type {
-                clock: make(160.0, 0.86, false),
-                clock_line: make(96.0, 1.0, true),
-                weekday: make(56.0, 1.2, true),
-                book: make(64.0, 1.2, true),
-                number: make(48.0, 1.1, true),
-                section: make(40.0, 1.2, true),
-                date: make(40.0, 1.2, false),
-                quote: make(40.0, 1.5, false),
-                lunar: make(36.0, 1.2, false),
-                button: make(36.0, 1.2, true),
-                meta: make(34.0, 1.4, false),
-                recent: make(34.0, 1.3, true),
-                percent: make(40.0, 1.0, true),
-                small: make(32.0, 1.2, false),
-                chip: make(32.0, 1.0, false),
-            }
+        Type {
+            clock: make(t.clock, t.clock_lh, false),
+            clock_line: make(t.clock_line, t.clock_line_lh, true),
+            weekday: make(t.weekday, t.weekday_lh, true),
+            book: make(t.book, t.book_lh, true),
+            number: make(t.number, t.number_lh, true),
+            section: make(t.section, t.section_lh, true),
+            date: make(t.date, t.date_lh, false),
+            quote: make(t.quote, t.quote_lh, false),
+            lunar: make(t.lunar, t.lunar_lh, false),
+            button: make(t.button, t.button_lh, true),
+            meta: make(t.meta, t.meta_lh, false),
+            recent: make(t.recent, t.recent_lh, true),
+            percent: make(t.percent, t.percent_lh, true),
+            small: make(t.small, t.small_lh, false),
+            chip: make(t.chip, t.chip_lh, false),
         }
     }
 }
@@ -521,8 +553,9 @@ fn clock_card(
     style: ClockStyle,
     text: &ClockText,
     screen_w: i32,
-    compact: bool,
+    spec: &HomeSpec,
 ) -> (NodeId, NodeId) {
+    let clock = &spec.clock;
     let time = match style {
         ClockStyle::Line => t.label(&text.time, ty.clock_line.clone()),
         _ => t.label(&text.time, ty.clock.clone()),
@@ -533,7 +566,7 @@ fn clock_card(
             let date = t.label(&text.date, ty.section.clone());
             let mut term_row = None;
             if let Some(term) = &text.term {
-                let chip = chip(t, ty, term, if compact { 16 } else { 22 }, compact);
+                let chip = chip(t, ty, term, spec.chip_pad_x, spec.chip_pad_y);
                 term_row = Some(chip);
             }
             // The term stands beside the calendar when the two fit on one
@@ -545,32 +578,39 @@ fn clock_card(
                     let time_w = engine.measure(&text.time, &ty.clock).ceil() as i32;
                     // The card's own padding, and the two gaps of the row
                     // that holds the time and the date.
-                    let room =
-                        screen_w - 2 * d.px(home_margin()) - 2 * d.px(40) - time_w - 2 * d.px(40);
+                    let room = screen_w
+                        - 2 * d.px(home_margin())
+                        - 2 * d.px(clock.pad_x)
+                        - time_w
+                        - 2 * d.px(clock.gap);
                     let lunar_w = engine.measure(&text.lunar, &ty.lunar).ceil() as i32;
                     let term_w = text
                         .term
                         .as_ref()
-                        .map(|term| engine.measure(term, &ty.chip).ceil() as i32 + 2 * d.px(22))
+                        .map(|term| {
+                            engine.measure(term, &ty.chip).ceil() as i32 + 2 * d.px(spec.chip_pad_x)
+                        })
                         .unwrap_or(0);
-                    lunar_w + d.px(20) + term_w <= room
+                    lunar_w + d.px(clock.term_gap) + term_w <= room
                 })
                 .unwrap_or(false);
-            let col_gap = if compact { 8 } else { 12 };
             match term_row {
                 None => {
                     let lunar = t.label(&text.lunar, ty.lunar.clone());
-                    t.add(Node::column(col_gap).cross(Cross::End), [date, lunar])
+                    t.add(Node::column(clock.col_gap).cross(Cross::End), [date, lunar])
                 }
                 Some(chip) if beside => {
                     let lunar = t.label(&text.lunar, ty.lunar.clone());
-                    let g = t.gap(20, 1);
+                    let g = t.gap(clock.term_gap, 1);
                     let row = t.add(Node::row(0).cross(Cross::Center), [lunar, g, chip]);
-                    t.add(Node::column(col_gap).cross(Cross::End), [date, row])
+                    t.add(Node::column(clock.col_gap).cross(Cross::End), [date, row])
                 }
                 Some(chip) => {
                     let lunar = t.label(&text.lunar, ty.lunar.clone());
-                    t.add(Node::column(col_gap).cross(Cross::End), [date, lunar, chip])
+                    t.add(
+                        Node::column(clock.col_gap).cross(Cross::End),
+                        [date, lunar, chip],
+                    )
                 }
             }
         }
@@ -578,7 +618,7 @@ fn clock_card(
             let weekday = t.label(&text.weekday, ty.weekday.clone());
             let date = t.label(&text.month_day, ty.date.clone());
             t.add(
-                Node::column(if compact { 6 } else { 10 }).cross(Cross::End),
+                Node::column(clock.weekday_gap).cross(Cross::End),
                 [weekday, date],
             )
         }
@@ -593,11 +633,17 @@ fn clock_card(
         ClockStyle::Off => unreachable!("the clock card is not built when it is off"),
     };
 
-    let (padding, radius, gap) = match (style, compact) {
-        (ClockStyle::Line, true) => (Insets::vh(14, 28), 20, 24),
-        (ClockStyle::Line, false) => (Insets::vh(24, 36), 24, 32),
-        (_, true) => (Insets::vh(16, 30), 24, 24),
-        (_, false) => (Insets::vh(28, 40), 32, 40),
+    let (padding, radius, gap) = match style {
+        ClockStyle::Line => (
+            Insets::vh(clock.line_pad_y, clock.line_pad_x),
+            clock.line_radius,
+            clock.line_gap,
+        ),
+        _ => (
+            Insets::vh(clock.pad_y, clock.pad_x),
+            clock.radius,
+            clock.gap,
+        ),
     };
     let fill = t.spacer(1);
     let row = t.add(Node::row(gap).cross(Cross::Center), [time, fill, right]);
@@ -611,9 +657,8 @@ fn clock_card(
 }
 
 /// A small outlined label, the way the prototype marks the card.
-fn chip(t: &mut Tree, ty: &Type, text: &str, pad_x: i32, compact: bool) -> NodeId {
+fn chip(t: &mut Tree, ty: &Type, text: &str, pad_x: i32, pad_y: i32) -> NodeId {
     let label = t.label(text, ty.chip.clone());
-    let pad_y = if compact { 8 } else { 14 };
     t.add(
         Node::new(Kind::Padding(Insets::vh(pad_y, pad_x)))
             .bg(PAPER)
@@ -630,27 +675,24 @@ fn reading_card(
     s: &Styles,
     ty: &Type,
     b: &Book,
-    compact: bool,
+    spec: &HomeSpec,
 ) -> NodeId {
-    let card_h = if compact { 288 } else { CARD_H };
-    let card_pad = if compact { 22 } else { CARD_PAD };
-    let card_cover = if compact { (180, 240) } else { CARD_COVER };
-    let button_col_min = if compact { 220 } else { BUTTON_COL };
+    let r = &spec.reading;
 
     // The chip that says what the card is.
     let chip = chip(
         t,
         ty,
         tr(Msg::HomeReadingNow),
-        if compact { 16 } else { 22 },
-        compact,
+        spec.chip_pad_x,
+        spec.chip_pad_y,
     );
 
     // The title of the book.
     let mut tp = Paragraph::plain(&b.title, ty.book.clone(), Align::Left);
     tp.style.max_lines = Some(2);
     let title = t.text(tp);
-    let title = t.pad(Insets::new(if compact { 10 } else { 22 }, 0, 0, 0), title);
+    let title = t.pad(Insets::new(r.title_gap, 0, 0, 0), title);
 
     // The author and the chapter on one line, as the prototype has it.
     let mut sub = b.author.clone();
@@ -663,7 +705,7 @@ fn reading_card(
     let mut sp = Paragraph::plain(&sub, ty.meta.clone().gray(INK_2), Align::Left);
     sp.style.max_lines = Some(1);
     let sub = t.text(sp);
-    let sub = t.pad(Insets::new(if compact { 4 } else { 6 }, 0, 0, 0), sub);
+    let sub = t.pad(Insets::new(r.sub_gap, 0, 0, 0), sub);
 
     let head = t.add(Node::column(0).cross(Cross::Start), [chip, title, sub]);
     // What is left of the book, when the statistics can say: whole hours,
@@ -675,7 +717,7 @@ fn reading_card(
                 &tf!(Msg::HomeLeftHours, hours = hours),
                 ty.meta.clone().gray(INK_2),
             );
-            let left = t.pad(Insets::new(if compact { 2 } else { 4 }, 0, 0, 0), left);
+            let left = t.pad(Insets::new(r.left_gap, 0, 0, 0), left);
             t.add(Node::column(0).cross(Cross::Start), [head, left])
         }
         None => head,
@@ -685,12 +727,12 @@ fn reading_card(
     let pct = (b.progress * 100.0).floor();
     let bar = t.custom(Bar {
         value: b.progress,
-        height: 12,
+        height: r.bar_h,
         track: PAPER,
     });
     let bar = t.add(Node::column(0).flex(1), [bar]);
     let number = t.label(&format!("{pct:.0}%"), ty.percent.clone());
-    let g = t.gap(if compact { 16 } else { 24 }, 1);
+    let g = t.gap(r.pct_gap, 1);
     let where_ = t.add(Node::row(0).cross(Cross::Center), [bar, g, number]);
 
     // The title at the top of the column, the bar at its foot.
@@ -700,7 +742,7 @@ fn reading_card(
     let info = t.add(
         Node::new(Kind::Fixed {
             w: None,
-            h: Some(card_h),
+            h: Some(r.h),
         })
         .flex(1),
         [info],
@@ -712,18 +754,18 @@ fn reading_card(
         .with_source_tag(b.source.label())
         .with_image(b.cover.clone());
     let cover = t.custom(cover);
-    let cover = t.fixed(Some(card_cover.0), Some(card_cover.1), Some(cover));
+    let cover = t.fixed(Some(r.cover_w), Some(r.cover_h), Some(cover));
 
     // The button that goes back into the book, in the corner of the card.
     // Its column is as wide as the button, so the words of a language
     // with longer words stay on one line.
-    let (button, button_w) = resume_button(t, text, s, ty, compact);
+    let (button, button_w) = resume_button(t, text, s, ty, spec);
     let spacer = t.spacer(1);
     let button_col = t.add(Node::column(0).cross(Cross::End), [spacer, button]);
     let button_col = t.add(
         Node::new(Kind::Fixed {
-            w: Some(button_col_min.max(button_w)),
-            h: Some(card_h),
+            w: Some(r.button_col.max(button_w)),
+            h: Some(r.h),
         }),
         [button_col],
     );
@@ -731,17 +773,17 @@ fn reading_card(
     // The cover stands in the middle of the card, the other two columns
     // fill its height.
     let row = t.add(
-        Node::row(if compact { 24 } else { 36 }).cross(Cross::Center),
+        Node::row(r.row_gap).cross(Cross::Center),
         [cover, info, button_col],
     );
-    let row = t.fixed(None, Some(card_h), Some(row));
+    let row = t.fixed(None, Some(r.h), Some(row));
 
     // The card is a light gray box with round corners, and the whole of
     // it opens the book.
     t.add(
-        Node::new(Kind::Padding(Insets::all(card_pad)))
+        Node::new(Kind::Padding(Insets::all(r.pad)))
             .bg(CARD_BG)
-            .border(0, CARD_BG, if compact { 24 } else { 32 })
+            .border(0, CARD_BG, r.radius)
             .action(action::RESUME)
             .feedback(Feedback::Invert),
         [row],
@@ -755,8 +797,9 @@ fn resume_button(
     text: &mut TextEngine,
     s: &Styles,
     ty: &Type,
-    compact: bool,
+    spec: &HomeSpec,
 ) -> (NodeId, i32) {
+    let r = &spec.reading;
     let label = tr(Msg::HomeContinue);
     let style = ty.button.clone().gray(PAPER);
     // `text.measure` returns native pixels at `s.density`; convert back to
@@ -768,9 +811,8 @@ fn resume_button(
     let g = t.gap(12, 1);
     let row = t.add(Node::row(0).cross(Cross::Center), [words, g, chevron]);
     let row = t.align(0.5, 0.5, row);
-    let pad_x = if compact { 24 } else { 36 };
     let button = t.add(
-        Node::new(Kind::Padding(Insets::vh(0, pad_x)))
+        Node::new(Kind::Padding(Insets::vh(0, r.button_pad_x)))
             .bg(INK)
             .border(0, INK, 20)
             .action(action::RESUME)
@@ -778,21 +820,20 @@ fn resume_button(
         [row],
     );
     // The words, the gap, the chevron and the padding on both sides.
-    let width = ref_w + 12 + 28 + 2 * pad_x;
-    let height = if compact { 76 } else { 88 };
-    (t.fixed(Some(width), Some(height), Some(button)), width)
+    let width = ref_w + 12 + 28 + 2 * r.button_pad_x;
+    (t.fixed(Some(width), Some(r.button_h), Some(button)), width)
 }
 
 /// The row of three statistics: what was read today, the days in a row
 /// and the hours of the week.
-fn stats_row(t: &mut Tree, ty: &Type, stats: Stats, compact: bool) -> NodeId {
+fn stats_row(t: &mut Tree, ty: &Type, stats: Stats, spec: &HomeSpec) -> NodeId {
     let today = stat_card(
         t,
         ty,
         tr(Msg::HomeStatToday),
         &format!("{}", stats.today_minutes),
         tr(Msg::HomeStatMinutes),
-        compact,
+        spec,
     );
     let streak = stat_card(
         t,
@@ -800,7 +841,7 @@ fn stats_row(t: &mut Tree, ty: &Type, stats: Stats, compact: bool) -> NodeId {
         tr(Msg::HomeStatStreak),
         &format!("{}", stats.streak_days),
         tr(Msg::HomeStatDays),
-        compact,
+        spec,
     );
     let week = stat_card(
         t,
@@ -808,10 +849,10 @@ fn stats_row(t: &mut Tree, ty: &Type, stats: Stats, compact: bool) -> NodeId {
         tr(Msg::HomeStatWeek),
         &format!("{:.1}", stats.week_hours),
         tr(Msg::HomeStatHours),
-        compact,
+        spec,
     );
     let row = t.add(
-        Node::row(if compact { 14 } else { 20 }).cross(Cross::Start),
+        Node::row(spec.stats.gap).cross(Cross::Start),
         [today, streak, week],
     );
     t.fixed(None, None, Some(row))
@@ -824,23 +865,22 @@ fn stat_card(
     label: &str,
     number: &str,
     unit: &str,
-    compact: bool,
+    spec: &HomeSpec,
 ) -> NodeId {
+    let s = &spec.stats;
     let label = t.label(label, ty.small.clone().gray(INK_2));
     let number = t.label(number, ty.number.clone());
     let unit = t.label(unit, ty.small.clone());
-    let g = t.gap(if compact { 8 } else { 10 }, 1);
+    let g = t.gap(s.col_gap, 1);
     let value = t.add(Node::row(0).cross(Cross::End), [number, g, unit]);
-    let col = t.add(Node::column(4).cross(Cross::Start), [label, value]);
-    let pad = if compact {
-        Insets::vh(14, 18)
-    } else {
-        Insets::vh(20, 24)
-    };
+    let col = t.add(
+        Node::column(s.inner_gap).cross(Cross::Start),
+        [label, value],
+    );
     t.add(
-        Node::new(Kind::Padding(pad))
+        Node::new(Kind::Padding(Insets::vh(s.pad_y, s.pad_x)))
             .bg(CARD_BG)
-            .border(0, CARD_BG, if compact { 20 } else { 24 })
+            .border(0, CARD_BG, s.radius)
             .flex(1),
         [col],
     )
@@ -861,7 +901,14 @@ pub struct RecentBlock {
 /// The block of the books opened lately: the heading with the way into the
 /// whole library, the books three to a page, and the dots that show which
 /// page is up.
-fn recent_block(t: &mut Tree, s: &Styles, ty: &Type, books: &[Book], compact: bool) -> RecentBlock {
+fn recent_block(
+    t: &mut Tree,
+    s: &Styles,
+    ty: &Type,
+    books: &[Book],
+    spec: &HomeSpec,
+) -> RecentBlock {
+    let r = &spec.recent;
     // The heading, and the way into the whole library.
     let title = t.label(tr(Msg::HomeRecent), ty.section.clone());
     let fill = t.spacer(1);
@@ -879,35 +926,30 @@ fn recent_block(t: &mut Tree, s: &Styles, ty: &Type, books: &[Book], compact: bo
     );
     let heading = t.add(Node::row(0).cross(Cross::Center), [title, fill, all]);
     // The link is 64 px tall, so the heading is too.
-    let heading = t.fixed(None, Some(64), Some(heading));
+    let heading = t.fixed(None, Some(r.heading_h), Some(heading));
 
-    // The books, three to a page.
-    let recent_cover = if compact { (108, 144) } else { RECENT_COVER };
-    let row_h = recent_cover.1;
+    // The books, `per_page` to a page.
     let mut cells = Vec::new();
     let mut rows = Vec::new();
-    for page in books.chunks(RECENT_PER_PAGE) {
+    for page in books.chunks(r.per_page) {
         let mut row = Vec::new();
         for b in page {
             let i = cells.len();
-            let cell = recent_cell(t, s, ty, b, i, recent_cover, compact);
+            let cell = recent_cell(t, s, ty, b, i, r);
             cells.push(cell);
             row.push(cell);
         }
         // A short page keeps its places: the empty cells take the room of
         // the books that are not there.
-        for _ in page.len()..RECENT_PER_PAGE {
+        for _ in page.len()..r.per_page {
             row.push(t.spacer(1));
         }
-        let row = t.add(
-            Node::row(if compact { 18 } else { 32 }).cross(Cross::Start),
-            row,
-        );
-        rows.push(t.fixed(None, Some(row_h), Some(row)));
+        let row = t.add(Node::row(r.row_gap).cross(Cross::Start), row);
+        rows.push(t.fixed(None, Some(r.cover_h), Some(row)));
     }
     let pages_node = t.add(crate::tree::pages(0), rows.clone());
     // One row to a page: the block is as tall as a row of books.
-    let books_row = t.fixed(None, Some(row_h), Some(pages_node));
+    let books_row = t.fixed(None, Some(r.cover_h), Some(pages_node));
 
     // The dots, one for every page.
     let dots: Vec<NodeId> = (0..rows.len())
@@ -924,12 +966,12 @@ fn recent_block(t: &mut Tree, s: &Styles, ty: &Type, books: &[Book], compact: bo
         .collect();
 
     // The heading stands above the books.
-    let gap = t.gap(0, if compact { 10 } else { 24 });
+    let gap = t.gap(0, r.heading_gap);
     let mut children = vec![heading, gap, books_row];
     // The dots show which page is up, but only when there is more than
     // one: a single page has nothing to point at.
     if dots.len() > 1 {
-        let gap = t.gap(0, if compact { 10 } else { 16 });
+        let gap = t.gap(0, r.dots_gap);
         let row = t.add(Node::row(12), dots.clone());
         let row = t.add(Node::column(0).cross(Cross::Center), [row]);
         children.push(gap);
@@ -947,21 +989,13 @@ fn recent_block(t: &mut Tree, s: &Styles, ty: &Type, books: &[Book], compact: bo
 
 /// One book of the recent block: its cover, its title, and how far it has
 /// come.
-fn recent_cell(
-    t: &mut Tree,
-    s: &Styles,
-    ty: &Type,
-    b: &Book,
-    i: usize,
-    cover_size: (i32, i32),
-    compact: bool,
-) -> NodeId {
+fn recent_cell(t: &mut Tree, s: &Styles, ty: &Type, b: &Book, i: usize, r: &RecentSpec) -> NodeId {
     let cover = Cover::new(&b.title, &b.author, s.family)
         .with_mark(b.mark())
         .with_source_tag(b.source.label())
         .with_image(b.cover.clone());
     let cover = t.custom(cover);
-    let cover = t.fixed(Some(cover_size.0), Some(cover_size.1), Some(cover));
+    let cover = t.fixed(Some(r.cover_w), Some(r.cover_h), Some(cover));
 
     let mut tp = Paragraph::plain(&b.title, ty.recent.clone(), Align::Left);
     tp.style.max_lines = Some(1);
@@ -969,22 +1003,16 @@ fn recent_cell(
     let pct = (b.progress * 100.0).floor();
     let bar = t.custom(Bar {
         value: b.progress,
-        height: 10,
+        height: r.bar_h,
         track: CARD_BG,
     });
     let bar = t.add(Node::column(0).flex(1), [bar]);
     let pct = t.label(&format!("{pct:.0}%"), ty.small.clone());
-    let g = t.gap(if compact { 8 } else { 12 }, 1);
+    let g = t.gap(r.pct_gap, 1);
     let line = t.add(Node::row(0).cross(Cross::Center), [bar, g, pct]);
 
-    let info = t.add(
-        Node::column(if compact { 8 } else { 10 }).cross(Cross::Start),
-        [title, line],
-    );
-    let cell = t.add(
-        Node::row(if compact { 12 } else { 20 }).cross(Cross::Center),
-        [cover, info],
-    );
+    let info = t.add(Node::column(r.info_gap).cross(Cross::Start), [title, line]);
+    let cell = t.add(Node::row(r.cell_gap).cross(Cross::Center), [cover, info]);
     t.add(
         Node::new(Kind::Padding(Insets::all(0)))
             .action(action::RECENT + i as ActionId)
@@ -999,12 +1027,11 @@ fn quote_card(
     t: &mut Tree,
     ty: &Type,
     q: &quotes::QuoteItem,
-    compact: bool,
+    spec: &HomeSpec,
 ) -> (NodeId, QuoteNodes) {
+    let qs = &spec.quote;
     let mut qp = Paragraph::plain(format!("「{}」", q.text), ty.quote.clone(), Align::Left);
-    if compact {
-        qp.style.max_lines = Some(2);
-    }
+    qp.style.max_lines = Some(qs.lines);
     let text = t.text(qp);
 
     // The line under the quotation: the author and the book, or the mark
@@ -1025,27 +1052,23 @@ fn quote_card(
     );
     let mark_label = t.label(tr(Msg::HomeQuoteBrand), ty.small.clone().bold().gray(PAPER));
     let mark_box = t.add(
-        Node::new(Kind::Padding(Insets::vh(
-            if compact { 6 } else { 10 },
-            if compact { 14 } else { 18 },
-        )))
-        .bg(INK)
-        .border(0, INK, 16)
-        .hidden(!q.is_original),
+        Node::new(Kind::Padding(Insets::vh(qs.mark_pad_y, qs.mark_pad_x)))
+            .bg(INK)
+            .border(0, INK, 16)
+            .hidden(!q.is_original),
         [mark_label],
     );
     // The byline takes the room the mark does not, so the words of the
     // mark stand at the very right of the card.
     let byline_row = t.add(Node::row(0).cross(Cross::Center), [byline, mark_box]);
     let words = t.add(
-        Node::column(if compact { 6 } else { 8 }).cross(Cross::Start),
+        Node::column(qs.text_gap).cross(Cross::Start),
         [text, byline_row],
     );
     let words = t.add(Node::column(0).flex(1), [words]);
 
     // The button that asks for another quotation.
-    let btn_side = if compact { 72 } else { 88 };
-    let icon = t.icon(Icon::Refresh, if compact { 32 } else { 36 }, INK);
+    let icon = t.icon(Icon::Refresh, qs.icon, INK);
     let icon = t.align(0.5, 0.5, icon);
     let button = t.add(
         Node::new(Kind::Padding(Insets::all(0)))
@@ -1055,23 +1078,13 @@ fn quote_card(
             .feedback(Feedback::Invert),
         [icon],
     );
-    let button = t.fixed(Some(btn_side), Some(btn_side), Some(button));
+    let button = t.fixed(Some(qs.button), Some(qs.button), Some(button));
 
-    let row = t.add(
-        Node::row(if compact { 16 } else { 24 }).cross(Cross::Start),
-        [words, button],
-    );
-    let card_pad = if compact {
-        Insets::vh(14, 22)
-    } else {
-        Insets::vh(26, 30)
-    };
+    let row = t.add(Node::row(qs.row_gap).cross(Cross::Start), [words, button]);
     let card = t.add(
-        Node::new(Kind::Padding(card_pad)).bg(CARD_BG).border(
-            0,
-            CARD_BG,
-            if compact { 20 } else { 24 },
-        ),
+        Node::new(Kind::Padding(Insets::vh(qs.pad_y, qs.pad_x)))
+            .bg(CARD_BG)
+            .border(0, CARD_BG, qs.radius),
         [row],
     );
     (

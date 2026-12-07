@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::sync::mpsc::{Receiver, Sender};
 
 use aristotle_hal::system;
-use aristotle_net::translate::{Config, Translation, Translator};
+use aristotle_net::translate::{custom_allowlist_host, Backend, Config, Translation, Translator};
 
 use crate::net;
 
@@ -27,17 +27,39 @@ const HOSTS: [(&str, &str); 3] = [
     ("api.mymemory.translated.net:443", "translate"),
 ];
 
-/// Make sure the device's firewall lets the translation services through.
+/// Make sure the device's firewall lets the free translation services
+/// through, the way a reader who never configured one needs.
 ///
 /// A device in `scoped` mode reaches only the hosts its `net-allow` names,
 /// so the services are added before the first request. In `off` mode, or
 /// without the agent, this does nothing.
+// The reader always passes the configuration the settings name
+// ([`allow_hosts_for`]); this is the default path for a caller without
+// preferences.
+#[allow(dead_code)]
 pub fn allow_hosts() {
+    allow_hosts_for(&Config::default());
+}
+
+/// Make sure the device's firewall lets the services of `config` through.
+///
+/// The free services are always named, and the reader's own service adds
+/// the `host:port` of the endpoint it will be asked at: a scoped device
+/// would otherwise refuse the request it was just configured for.
+pub fn allow_hosts_for(config: &Config) {
     let policy = net::Net::policy();
-    let wanted: BTreeSet<(String, &'static str)> = HOSTS
+    let mut wanted: BTreeSet<(String, &'static str)> = HOSTS
         .iter()
         .map(|(entry, feature)| (entry.to_string(), *feature))
         .collect();
+    if let Some(entry) = config
+        .custom
+        .as_ref()
+        .filter(|_| config.backend == Backend::Custom)
+        .and_then(|custom| custom_allowlist_host(&custom.endpoint))
+    {
+        wanted.insert((entry, "translate"));
+    }
     for (entry, feature) in aristotle_net::policy::missing_entries(&policy, &wanted) {
         match system::net_allow(true, &entry, feature) {
             Ok(message) => crate::perf!("net: allowlist: {message}"),
@@ -78,18 +100,27 @@ pub struct Service {
 }
 
 impl Service {
-    /// Start the thread.
+    /// Start the thread with the default settings: the free services.
+    // The reader starts the service with the configuration its settings
+    // name ([`Service::start_with`]); this is the default path.
+    #[allow(dead_code)]
+    pub fn start() -> Service {
+        Self::start_with(Config::default())
+    }
+
+    /// Start the thread with `config`: the free services, or the reader's
+    /// own when the settings name one.
     ///
     /// The service reads the device's policy when it starts, so it only
     /// reaches the hosts the device allows.
-    pub fn start() -> Service {
+    pub fn start_with(config: Config) -> Service {
         let (tx, requests) = std::sync::mpsc::channel::<Request>();
         let (answers, rx) = crate::wake::channel();
         let _ = std::thread::Builder::new()
             .name("translate".into())
             .spawn(move || {
                 let policy = net::Net::policy();
-                let translator = Translator::new(policy, Config::default());
+                let translator = Translator::new(policy, config);
                 for request in requests {
                     let Request::Translate { seq, text } = request;
                     let result = match translator.translate(&text) {

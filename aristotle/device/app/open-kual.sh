@@ -3,7 +3,7 @@
 # Open the installed KUAL booklet after the stock framework is ready.
 set -eu
 R=${AGENT_TEST_ROOT:-}
-WAIT=${KUAL_WAIT:-90}
+WAIT=${KUAL_WAIT:-150}
 case "$WAIT" in '' | *[!0-9]*) echo 'invalid KUAL wait budget' >&2; exit 1 ;; esac
 if [ "${#WAIT}" -gt 3 ] || [ "$WAIT" -lt 1 ] || [ "$WAIT" -gt 180 ]; then
     echo 'KUAL wait budget must be 1 to 180 seconds' >&2
@@ -14,14 +14,20 @@ if [ ! -f "$R/opt/amazon/ebook/booklet/KUALBooklet.jar" ]; then
     exit 1
 fi
 command -v timeout > /dev/null || exit 1
-now() { cut -d. -f1 /proc/uptime; }
+
+# BusyBox 1.34 (Kindle 5.16) takes a positional duration; older builds use -t.
+timeout_seconds_option=
+case $(timeout --help 2>&1) in *'[-t '*) timeout_seconds_option=-t ;; esac
+now() {
+    if [ -n "$R" ]; then date +%s; else cut -d. -f1 /proc/uptime; fi
+}
 deadline=$(($(now) + WAIT))
 next_request=0
 bounded() {
     left=$((deadline - $(now)))
     [ "$left" -gt 0 ] || return 1
     [ "$left" -lt 3 ] || left=3
-    timeout -t "$left" -s KILL "$@"
+    timeout -s KILL $timeout_seconds_option "$left" "$@"
 }
 while [ "$(now)" -lt "$deadline" ]; do
     if bounded initctl status framework 2> /dev/null | grep -q start/running; then

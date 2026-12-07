@@ -23,7 +23,7 @@ pub enum Format {
     Epub,
     /// Mobipocket (KF7), including joint KF7/KF8 files.
     Mobi,
-    /// KF8-only files (MOBI header version 8), usually `.azw3`.
+    /// KF8-only files (MOBI header version 8 or later), usually `.azw3`.
     Azw3,
     Pdf,
     Txt,
@@ -70,7 +70,7 @@ impl Format {
 /// `.lua`, `.json`, ...) is skipped without a read, which keeps a scan of a
 /// cluttered documents folder cheap.
 pub const CANDIDATE_EXTENSIONS: &[&str] = &[
-    "epub", "kepub", "mobi", "azw", "azw3", "prc", "pdb", "pdf", "txt", "cbz", "zip",
+    "epub", "kepub", "mobi", "azw", "azw3", "pdoc", "prc", "pdb", "pdf", "txt", "cbz", "zip",
 ];
 
 /// Files the stock Kindle keeps in `documents` that are not books.
@@ -138,7 +138,7 @@ fn read_head(path: &Path, buf: &mut [u8]) -> Result<usize> {
 
 fn mobi_flavour(path: &Path) -> Result<Format> {
     Ok(match crate::mobi::header_version(path) {
-        Ok(8) => Format::Azw3,
+        Ok(8..) => Format::Azw3,
         _ => Format::Mobi,
     })
 }
@@ -230,6 +230,22 @@ mod tests {
         assert!(is_candidate(Path::new(
             "/mnt/us/documents/Platon/Uczta.EPUB"
         )));
+        assert!(is_candidate(Path::new(
+            "/mnt/us/documents/Downloads/Items01/SendToKindle.pdoc"
+        )));
+        assert!(!is_candidate(Path::new(
+            "/mnt/us/documents/Downloads/Items01/PrintReplica.azw4"
+        )));
         assert!(!is_candidate(Path::new("/mnt/us/documents/x.apnx")));
+    }
+
+    #[test]
+    fn sniffs_kindle_pdoc_personal_document() {
+        let dir = crate::testdir("format-pdoc");
+        let pdoc = dir.join("email-book.pdoc");
+        let mobi = crate::mobi::testutil::build("Email Book", &[], &[], 6);
+        std::fs::write(&pdoc, mobi).unwrap();
+        assert!(is_candidate(&pdoc));
+        assert_eq!(sniff(&pdoc).unwrap(), Some(Format::Mobi));
     }
 }

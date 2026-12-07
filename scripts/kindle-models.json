@@ -1,0 +1,306 @@
+{
+  "schema": 1,
+  "source": "https://github.com/koreader/koreader/blob/master/frontend/device/kindle/device.lua",
+  "source_sha256": "c7e7685cae0d9464493111cf1264bb0bfaa6a064c81809373ec92e5c8bbba7f9",
+  "models": [
+    {
+      "id": "pw3",
+      "label": "Kindle Paperwhite 3",
+      "device_codes": [
+        "0G1",
+        "0G2",
+        "0G4",
+        "0G5",
+        "0G6",
+        "0G7",
+        "0KB",
+        "0KC",
+        "0KD",
+        "0KE",
+        "0KF",
+        "0KG",
+        "0LK",
+        "0LL"
+      ]
+    },
+    {
+      "id": "pw4",
+      "label": "Kindle Paperwhite 4",
+      "device_codes": [
+        "0PP",
+        "0T1",
+        "0T2",
+        "0T3",
+        "0T4",
+        "0T5",
+        "0T6",
+        "0T7",
+        "0TJ",
+        "0TK",
+        "0TL",
+        "0TM",
+        "0TN",
+        "102",
+        "103",
+        "16Q",
+        "16R",
+        "16S",
+        "16T",
+        "16U",
+        "16V"
+      ]
+    },
+    {
+      "id": "pw5",
+      "label": "Kindle Paperwhite 5",
+      "device_codes": [
+        "1Q0",
+        "1PX",
+        "1VD",
+        "21A",
+        "2BJ",
+        "2DK"
+      ]
+    },
+    {
+      "id": "pw5se",
+      "label": "Kindle Paperwhite 5 Signature Edition",
+      "device_codes": [
+        "1LG",
+        "219",
+        "2BH"
+      ]
+    },
+    {
+      "id": "ko1",
+      "label": "Kindle Oasis 1",
+      "device_codes": [
+        "0GC",
+        "0GD",
+        "0GR",
+        "0GS",
+        "0GT",
+        "0GU"
+      ]
+    },
+    {
+      "id": "ko2",
+      "label": "Kindle Oasis 2",
+      "device_codes": [
+        "0LM",
+        "0LN",
+        "0LP",
+        "0LQ",
+        "0P1",
+        "0P2",
+        "0P6",
+        "0P7",
+        "0P8",
+        "0S1",
+        "0S2",
+        "0S3",
+        "0S4",
+        "0S7",
+        "0SA"
+      ]
+    },
+    {
+      "id": "ko3",
+      "label": "Kindle Oasis 3",
+      "device_codes": [
+        "11L",
+        "0WQ",
+        "0WP",
+        "0WN",
+        "0WM",
+        "0WL"
+      ]
+    },
+    {
+      "id": "voyage",
+      "label": "Kindle Voyage",
+      "device_codes": [
+        "13",
+        "54",
+        "2A",
+        "4F",
+        "52",
+        "53"
+      ]
+    },
+    {
+      "id": "kt3",
+      "label": "Kindle 8（2016）",
+      "device_codes": [
+        "0DU",
+        "0K9",
+        "0KA"
+      ]
+    },
+    {
+      "id": "scribe",
+      "label": "Kindle Scribe",
+      "device_codes": [
+        "27J",
+        "2BL",
+        "263",
+        "227",
+        "2BM",
+        "23L",
+        "23M",
+        "270"
+      ]
+    },
+    {
+      "id": "basic3",
+      "label": "Kindle 10（2019）",
+      "device_codes": [
+        "10L",
+        "0WF",
+        "0WG",
+        "0WH",
+        "0WJ",
+        "0VB"
+      ]
+    },
+    {
+      "id": "basic4",
+      "label": "Kindle 11（2022）",
+      "device_codes": [
+        "22D",
+        "25T",
+        "23A",
+        "2AQ",
+        "2AP",
+        "1XH",
+        "22C"
+      ]
+    },
+    {
+      "id": "basic5",
+      "label": "Kindle 11（2024）",
+      "device_codes": [
+        "A89",
+        "3L2",
+        "3L3",
+        "3L4",
+        "3L5",
+        "3L6",
+        "3KM"
+      ]
+    },
+    {
+      "id": "pw6",
+      "label": "Kindle Paperwhite 6",
+      "device_codes": [
+        "33W",
+        "33X",
+        "346",
+        "349",
+        "3H3",
+        "3H5",
+        "3H8",
+        "3HA",
+        "3J5",
+        "3JS"
+      ]
+    },
+    {
+      "id": "scribe2",
+      "label": "Kindle Scribe 2",
+      "device_codes": [
+        "3V0",
+        "3V1",
+        "3X5",
+        "3UV",
+        "3X4",
+        "3X3",
+        "41E",
+        "410"
+      ]
+    },
+    {
+      "id": "scribe3",
+      "label": "Kindle Scribe 3",
+      "device_codes": [
+        "4PG",
+        "4PE",
+        "4PL",
+        "4F8",
+        "4FA",
+        "454"
+      ]
+    },
+    {
+      "id": "colorsoft",
+      "label": "Kindle Colorsoft",
+      "device_codes": [
+        "3H2",
+        "3H4",
+        "3H6",
+        "3H7",
+        "3H9",
+        "3JT",
+        "3J6",
+        "455",
+        "456",
+        "4EP",
+        "34X",
+        "3HB",
+        "5R6",
+        "5R7",
+        "5R8",
+        "5R9",
+        "5RA",
+        "5RB",
+        "65R",
+        "65S",
+        "65T"
+      ]
+    },
+    {
+      "id": "scribe-colorsoft",
+      "label": "Kindle Scribe Colorsoft",
+      "device_codes": [
+        "4VX",
+        "4PF",
+        "4PH",
+        "4F9",
+        "4FB",
+        "46P"
+      ]
+    },
+    {
+      "id": "pw1",
+      "label": "Kindle Paperwhite 1",
+      "device_codes": [
+        "24",
+        "1B",
+        "1D",
+        "1F",
+        "1C",
+        "20"
+      ]
+    },
+    {
+      "id": "pw2",
+      "label": "Kindle Paperwhite 2",
+      "device_codes": [
+        "D4",
+        "5A",
+        "D5",
+        "D6",
+        "D7",
+        "D8",
+        "F2",
+        "17",
+        "60",
+        "F4",
+        "F9",
+        "62",
+        "61",
+        "5F"
+      ]
+    }
+  ]
+}

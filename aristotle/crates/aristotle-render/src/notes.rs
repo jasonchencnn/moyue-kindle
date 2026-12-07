@@ -23,9 +23,10 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use percent_encoding::percent_decode_str;
 use plato_core::document::html::dom::NodeRef;
 use plato_core::document::html::xml::XmlParser;
-use plato_core::helpers::Normalize;
+use plato_core::helpers::{decode_entities, Normalize};
 use zip::ZipArchive;
 
 use crate::richtext::{self, Block, RichText};
@@ -269,15 +270,31 @@ impl Source {
     }
 
     fn text(&mut self, path: &str) -> Option<&str> {
-        if let Some(pos) = self.cached.iter().position(|(p, _)| p == path) {
+        let norm = normalize_archive_path(path);
+        if let Some(pos) = self.cached.iter().position(|(p, _)| p == &norm) {
             return Some(self.cached[pos].1.as_str());
         }
         let mut s = String::new();
-        self.zip.by_name(path).ok()?.read_to_string(&mut s).ok()?;
+        let mut read_ok = false;
+        if let Ok(mut entry) = self.zip.by_name(&norm) {
+            read_ok = entry.read_to_string(&mut s).is_ok();
+        }
+        if !read_ok {
+            let decoded = percent_decode_str(&norm).decode_utf8_lossy().into_owned();
+            if decoded != norm {
+                if let Ok(mut entry) = self.zip.by_name(&decoded) {
+                    s.clear();
+                    read_ok = entry.read_to_string(&mut s).is_ok();
+                }
+            }
+        }
+        if !read_ok {
+            return None;
+        }
         if self.cached.len() >= 4 {
             self.cached.remove(0);
         }
-        self.cached.push((path.to_string(), s));
+        self.cached.push((norm, s));
         self.cached.last().map(|(_, s)| s.as_str())
     }
 
@@ -286,7 +303,7 @@ impl Source {
     pub fn id_offset(&mut self, path: &str, id: &str) -> Option<usize> {
         let src = self.text(path)?;
         let tree = XmlParser::new(src).parse();
-        let node = tree.root().find_by_id(id)?;
+        let node = find_target_node(tree.root(), id)?;
         Some(node.offset())
     }
 
@@ -332,53 +349,122 @@ impl Source {
         frag: &str,
         link_text: &str,
     ) -> Option<(String, RichText)> {
+        let frag_trimmed = frag.trim();
+        let frag_decoded = percent_decode_str(frag_trimmed)
+            .decode_utf8_lossy()
+            .into_owned();
+        let target_norm = normalize_archive_path(target_path);
         let (link_semantics, xml_marker) = source_base
-            .and_then(|base| self.text(base))
-            .map(|src| {
+            .and_then(|base| self.text(base).map(|s| (base, s)))
+            .map(|(base, src)| {
                 let tree = XmlParser::new(src).parse();
-                let found = tree
-                    .root()
-                    .descendants()
-                    .find(|n| {
-                        n.tag_name() == Some("a")
-                            && n.attribute("href")
-                                .is_some_and(|h| h.ends_with(&format!("#{frag}")))
-                    })
-                    .map(|a| {
-                        let text = a.text().trim().to_string();
-                        let marker = if !text.is_empty() {
-                            text
-                        } else {
-                            a.descendants()
-                                .find(|c| c.tag_name() == Some("img"))
-                                .and_then(|img| img.attribute("alt"))
-                                .map(|alt| alt.trim().to_string())
-                                .unwrap_or_default()
-                        };
-                        (noteref_markup(a), marker)
-                    });
-                found.unwrap_or((false, String::new()))
+                let mut fallback = None;
+                let mut exact = None;
+                for n in tree.root().descendants() {
+                    if n.tag_name() != Some("a") {
+                        continue;
+                    }
+                    let Some(raw_href) = n.attribute("href") else {
+                        continue;
+                    };
+                    let decoded_href = decode_entities(raw_href.trim());
+                    let Some((href_file, href_frag)) = decoded_href.split_once('#') else {
+                        continue;
+                    };
+                    let href_frag_trimmed = href_frag.trim();
+                    let href_frag_decoded = percent_decode_str(href_frag_trimmed)
+                        .decode_utf8_lossy()
+                        .into_owned();
+                    if href_frag_trimmed != frag_trimmed && href_frag_decoded != frag_decoded {
+                        continue;
+                    }
+                    let info = extract_anchor_info(n);
+                    let path_matches = if href_file.is_empty() {
+                        normalize_archive_path(base) == target_norm
+                    } else {
+                        target(base, &decoded_href)
+                            .is_some_and(|t| normalize_archive_path(&t.path) == target_norm)
+                    };
+                    if path_matches {
+                        exact = Some(info);
+                        break;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(info);
+                    }
+                }
+                exact.or(fallback).unwrap_or((false, String::new()))
             })
             .unwrap_or((false, String::new()));
-        let effective_marker = if link_text.trim().is_empty() {
-            xml_marker
-        } else {
-            link_text.trim().to_string()
-        };
+        let trimmed_link_text = link_text.trim();
+        let effective_marker =
+            if trimmed_link_text.is_empty() || (!xml_marker.is_empty() && is_marker(&xml_marker)) {
+                xml_marker.clone()
+            } else {
+                trimmed_link_text.to_string()
+            };
         let src = self.text(target_path)?;
         let tree = XmlParser::new(src).parse();
-        let node = tree.root().find_by_id(frag)?;
+        let node = find_target_node(tree.root(), frag_trimmed)?;
         let text = note_text(node);
         if text.is_empty() {
             return None;
         }
         let note_like = link_semantics
             || is_marker(&effective_marker)
+            || is_marker(&xml_marker)
+            || is_marker(trimmed_link_text)
             || note_markup(node)
-            || note_id(frag)
+            || note_id(frag_trimmed)
+            || note_id(&frag_decoded)
             || node.ancestor_elements().any(note_markup);
         note_like.then_some((effective_marker, text))
     }
+}
+
+fn normalize_archive_path(path: &str) -> String {
+    let trimmed = path.trim().trim_start_matches('/');
+    Path::new(trimmed)
+        .normalize()
+        .to_string_lossy()
+        .trim_start_matches("./")
+        .to_string()
+}
+
+/// Find the element targeted by `frag` in `root`: checks `id`, percent-decoded
+/// `id`, and EPUB 2 / Word `<a name="...">` / `xml:id="..."` anchors.
+fn find_target_node<'a>(root: NodeRef<'a>, frag: &str) -> Option<NodeRef<'a>> {
+    if frag.is_empty() {
+        return None;
+    }
+    if let Some(n) = root.find_by_id(frag) {
+        return Some(n);
+    }
+    let decoded = percent_decode_str(frag).decode_utf8_lossy();
+    if decoded.as_ref() != frag {
+        if let Some(n) = root.find_by_id(decoded.as_ref()) {
+            return Some(n);
+        }
+    }
+    root.descendants().find(|n| {
+        n.attribute("name")
+            .or_else(|| n.attribute("xml:id"))
+            .is_some_and(|v| v == frag || v == decoded.as_ref())
+    })
+}
+
+fn extract_anchor_info(a: NodeRef) -> (bool, String) {
+    let text = a.text().trim().to_string();
+    let marker = if !text.is_empty() {
+        text
+    } else {
+        a.descendants()
+            .find(|c| c.tag_name() == Some("img"))
+            .and_then(|img| img.attribute("alt"))
+            .map(|alt| alt.trim().to_string())
+            .unwrap_or_default()
+    };
+    (noteref_markup(a), marker)
 }
 
 fn has_word(value: Option<&str>, words: &[&str]) -> bool {
@@ -388,69 +474,150 @@ fn has_word(value: Option<&str>, words: &[&str]) -> bool {
     })
 }
 
+fn is_noteref_class(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    c.contains("noteref")
+        || c.contains("note-ref")
+        || c.contains("footnote")
+        || c.contains("footer_note")
+        || c.contains("footernote")
+        || c.contains("fnref")
+        || c.contains("zhushi")
+        || c == "fn"
+        || c == "note"
+        || c == "zhu"
+}
+
+fn is_footnote_icon_src(src: &str) -> bool {
+    let base = src
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(src)
+        .to_ascii_lowercase();
+    let stem = base.split('.').next().unwrap_or(&base);
+    stem == "note"
+        || stem == "notes"
+        || stem == "fn"
+        || stem == "zhu"
+        || stem.contains("footnote")
+        || stem.contains("noteref")
+        || stem.contains("zhushi")
+        || stem.contains("duokan_note")
+        || stem.contains("duokan-note")
+        || stem.starts_with("note_")
+        || stem.starts_with("note-")
+        || stem.ends_with("_note")
+        || stem.ends_with("-note")
+}
+
 /// `epub:type="noteref"` or publisher-specific footnote link markup
-/// (including Duokan `duokan-footnote`, WeRead `qqreader-footnote`/`wr-footnote`,
-/// iReader/Zhangyue, and image-icon note links like `<a ...><img alt="注"/></a>`).
+/// (including Duokan `duokan-footnote`, WeRead `qqreader-footnote`/`wr-footnote`/
+/// `reader_footer_note`, iReader/Zhangyue, `sup > a > img`, `span.duokan-footnote > a`,
+/// and image-icon note links like `<a ...><img alt="注"/></a>`).
 fn noteref_markup(a: NodeRef) -> bool {
+    let image_only = a.text().trim().is_empty();
     has_word(a.attribute("epub:type"), &["noteref"])
         || has_word(a.attribute("role"), &["doc-noteref"])
-        || a.classes().any(|c| {
-            let c = c.to_ascii_lowercase();
-            c.contains("noteref")
-                || c.contains("note-ref")
-                || c.contains("footnote")
-                || c.contains("fnref")
-                || c.contains("zhushi")
-                || c == "zhu"
+        || a.classes().any(is_noteref_class)
+        || a.parent_element().is_some_and(|parent| {
+            parent.classes().any(is_noteref_class)
+                || (image_only && parent.tag_name() == Some("sup"))
         })
-        || a.descendants().any(|child| {
-            child.tag_name() == Some("img")
-                && child.attribute("alt").is_some_and(|alt| {
-                    let t = alt.trim();
-                    t == "注" || t == "註" || t.eq_ignore_ascii_case("note") || is_marker(t)
-                })
+        || a.descendants().any(|child| match child.tag_name() {
+            Some("img") => {
+                child.classes().any(is_noteref_class)
+                    || child.attribute("alt").is_some_and(|alt| {
+                        let t = alt.trim();
+                        t == "注"
+                            || t == "註"
+                            || t == "注释"
+                            || t == "註釋"
+                            || t.eq_ignore_ascii_case("note")
+                            || t.eq_ignore_ascii_case("footnote")
+                            || is_marker(t)
+                    })
+                    || (image_only && child.attribute("src").is_some_and(is_footnote_icon_src))
+            }
+            Some("svg") => child.classes().any(is_noteref_class),
+            _ => false,
         })
 }
 
 /// Footnote semantics on a target element.
 fn note_markup(n: NodeRef) -> bool {
-    has_word(
-        n.attribute("epub:type"),
-        &[
-            "footnote",
-            "endnote",
-            "rearnote",
-            "note",
-            "footnotes",
-            "endnotes",
-            "rearnotes",
-        ],
-    ) || has_word(
-        n.attribute("role"),
-        &["doc-footnote", "doc-endnote", "doc-endnotes"],
-    ) || n.classes().any(|c| {
-        let c = c.to_ascii_lowercase();
-        c.contains("footnote")
-            || c.contains("endnote")
-            || c.contains("przypis")
-            || c.contains("zhushi")
-            || c == "zhu"
-            || c == "annotation"
-    })
+    n.tag_name() == Some("aside")
+        || has_word(
+            n.attribute("epub:type"),
+            &[
+                "footnote",
+                "endnote",
+                "rearnote",
+                "note",
+                "footnotes",
+                "endnotes",
+                "rearnotes",
+            ],
+        )
+        || has_word(
+            n.attribute("role"),
+            &["doc-footnote", "doc-endnote", "doc-endnotes"],
+        )
+        || n.classes().any(|c| {
+            let c = c.to_ascii_lowercase();
+            c.contains("footnote")
+                || c.contains("footer_note")
+                || c.contains("footernote")
+                || c.contains("endnote")
+                || c.contains("przypis")
+                || c.contains("zhushi")
+                || c.contains("note-content")
+                || c.contains("notecontent")
+                || c.contains("note-item")
+                || c.contains("note-body")
+                || c.contains("notebody")
+                || c.contains("notetext")
+                || c.contains("fn-text")
+                || c.contains("fntext")
+                || c == "zhu"
+                || c == "annotation"
+        })
 }
 
 /// Ids publishers and converters give notes: fn3, ftn3, note-3, footnote3,
 /// przypis3, calibre's filepos12345, Word's _ftn3, Duokan's df-1/duokan-note-1,
-/// WeRead's reader_note_1, Chinese publisher zhu1/zhushi-1.
+/// WeRead's reader_note_1, Chinese publisher zhu1/zhushi-1, chapter-prefixed
+/// `ch1_fn1` / `c01-note2`, or `longfn1`.
+///
+/// Overly broad single-letter prefixes (`n1`, `f1`) are intentionally excluded
+/// so plain internal cross-references are not hijacked as footnotes; short ids
+/// still work whenever link/target markup or a footnote marker is present.
 pub fn note_id(id: &str) -> bool {
-    let id = id.to_ascii_lowercase();
-    let id = id.trim_start_matches('_');
+    let lower = id.to_ascii_lowercase();
+    let trimmed = lower.trim_start_matches('_');
+    if matches_note_id_stem(trimmed) {
+        return true;
+    }
+    // Chapter/section-prefixed note ids such as `ch1_fn1`, `c01-note2`, `p1_df-3`.
+    if let Some((_, suffix)) = trimmed.split_once(['_', '-']) {
+        if matches_note_id_stem(suffix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_note_id_stem(id: &str) -> bool {
     [
         "fn",
         "ftn",
         "note",
         "footnote",
+        "foot_note",
+        "foot-note",
         "endnote",
+        "end_note",
+        "end-note",
+        "longfn",
         "przyp",
         "przypis",
         "filepos",
@@ -458,7 +625,9 @@ pub fn note_id(id: &str) -> bool {
         "nt",
         "df",
         "duokan-note",
+        "duokan_note",
         "reader_note",
+        "reader-note",
         "wrnote",
         "zhushi",
         "zhu",
@@ -468,8 +637,22 @@ pub fn note_id(id: &str) -> bool {
     .any(|p| {
         id.strip_prefix(p).is_some_and(|rest| {
             let rest = rest.trim_start_matches(['-', '_', ':', '.']);
-            !rest.is_empty()
-                && rest
+            let mut chars = rest.chars();
+            let Some(first) = chars.next() else {
+                return false;
+            };
+            if !first.is_ascii_digit() {
+                return false;
+            }
+            // Allow digits, separators, and an optional single trailing disambiguation letter (`fn1a`).
+            let bytes = rest.as_bytes();
+            let core = if bytes.len() >= 2 && bytes[bytes.len() - 1].is_ascii_alphabetic() {
+                &rest[..rest.len() - 1]
+            } else {
+                rest
+            };
+            !core.is_empty()
+                && core
                     .chars()
                     .all(|c| c.is_ascii_digit() || c == '-' || c == '_')
         })
@@ -493,7 +676,7 @@ pub fn is_marker(text: &str) -> bool {
         || t.chars().all(|c| "*†‡§¶#※＊".contains(c))
         || t.chars().all(|c| ('①'..='⑳').contains(&c))
         || t.chars().all(|c| "ivxlcIVXLC".contains(c))
-        || (t.chars().count() == 1 && t.chars().all(|c| c.is_alphabetic()))
+        || (t.chars().count() == 1 && t.chars().all(|c| c.is_ascii_alphabetic()))
         || t.chars().all(|c| "⁰¹²³⁴⁵⁶⁷⁸⁹".contains(c))
 }
 
@@ -531,7 +714,13 @@ fn visible_len(n: NodeRef) -> usize {
 ///   many notes, the siblings after the anchor up to the next anchor.
 pub fn note_text(node: NodeRef) -> RichText {
     let own = visible_len(node);
-    let text = if is_block(&node) && own > 6 && node.tag_name() != Some("body") {
+    let own_trimmed = node.text();
+    let own_trimmed = own_trimmed.trim();
+    let self_contained_block = is_block(&node)
+        && node.tag_name() != Some("body")
+        && own > 0
+        && (own > 6 || matches!(node.tag_name(), Some("aside" | "li")) || !is_marker(own_trimmed));
+    let text = if self_contained_block {
         richtext::from_node(node)
     } else {
         // Climb to the block that holds the anchor.
@@ -771,5 +960,382 @@ mod tests {
             "#,
         );
         assert!(!locks_normal.locks_line_height);
+    }
+
+    #[test]
+    fn real_world_chinese_footnote_patterns_and_edge_cases() {
+        // 1. Short Chinese/Latin notes (<= 6 UTF-8 bytes) must stay self-contained without
+        //    pulling in subsequent body paragraphs.
+        let short_xml = r#"<html><body>
+            <aside epub:type="footnote" id="fn1"><p>同上</p></aside>
+            <p>不该混入弹窗的正文段落。</p>
+            <p id="fn2">略</p>
+            <p>另一段正文。</p>
+        </body></html>"#;
+        assert_eq!(note(short_xml, "fn1"), "同上");
+        assert_eq!(note(short_xml, "fn2"), "略");
+
+        // 2. Percent-encoded Chinese anchor IDs & EPUB 2 <a name="..."> anchors.
+        let encoded_xml = r#"<html><body>
+            <p id="注1">中文锚点注释内容。</p>
+            <p><a name="epub2_note"></a>EPUB2 name 锚点注释内容。</p>
+        </body></html>"#;
+        let tree = XmlParser::new(encoded_xml).parse();
+        let n_zh = find_target_node(tree.root(), "%E6%B3%A81").expect("percent-decoded id");
+        assert_eq!(note_text(n_zh).text(), "中文锚点注释内容。");
+        let n_name = find_target_node(tree.root(), "epub2_note").expect("a[name] anchor");
+        assert_eq!(note_text(n_name).text(), "EPUB2 name 锚点注释内容。");
+
+        // 3. Expanded noteref_markup: WeRead reader_footer_note, span.duokan-footnote > a > img,
+        //    sup > a > img, a.fn > img, img[alt="footnote"], and bare image-only note.png icon.
+        let markup_xml = r##"<html><body>
+            <p>
+              <a class="reader_footer_note" href="#x1"><img src="i.png"/></a>
+              <span class="duokan-footnote"><a href="#x2"><img src="i.png"/></a></span>
+              <sup><a href="#x3"><img src="i.png"/></a></sup>
+              <a class="fn" href="#x4"><img src="i.png"/></a>
+              <a href="#x5"><img src="i.png" alt="footnote"/></a>
+              <a href="#x6"><img src="../Images/note.png"/></a>
+              <a href="#x7">普通交叉引用链接</a>
+            </p>
+        </body></html>"##;
+        let mtree = XmlParser::new(markup_xml).parse();
+        let links: Vec<_> = mtree
+            .root()
+            .descendants()
+            .filter(|n| n.tag_name() == Some("a"))
+            .collect();
+        assert_eq!(links.len(), 7);
+        for (idx, a) in links[..6].iter().enumerate() {
+            assert!(
+                noteref_markup(*a),
+                "link #{} should be noteref_markup",
+                idx + 1
+            );
+        }
+        assert!(
+            !noteref_markup(links[6]),
+            "plain text cross-reference link must not be classified as noteref"
+        );
+
+        // 4. Expanded note_id coverage without false positives (bare `n1`/`f1` must NOT match).
+        for id in [
+            "fn1a",
+            "longfn1",
+            "ch1_fn1",
+            "c01-note2",
+            "p1_df-3",
+            "duokan_note_4",
+        ] {
+            assert!(note_id(id), "expected note_id({id:?}) == true");
+        }
+        for id in [
+            "n1",
+            "f1",
+            "ch1_n1",
+            "ch1_f1",
+            "chapter3",
+            "section1",
+            "target-sec",
+            "fig1",
+            "fnord",
+            "toc",
+            "note",
+        ] {
+            assert!(!note_id(id), "expected note_id({id:?}) == false");
+        }
+    }
+
+    fn write_test_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32(data);
+            let len = data.len() as u32;
+            let name_bytes = name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        std::fs::write(path, out).expect("write inline test epub");
+    }
+
+    #[test]
+    fn inline_epub_source_resolves_all_footnote_variants_and_rejects_plain_short_id_links() {
+        let epub = std::env::temp_dir().join(format!(
+            "aristotle-notes-portable-{}.epub",
+            std::process::id()
+        ));
+        let ch1 = r##"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <p>同页注<a class="noteref" epub:type="noteref" role="doc-noteref" href="#fn1"><sup>[1]</sup></a>，
+     跨文件尾注<a class="footnote" href="notes.xhtml#endnote1"><sup>①</sup></a>、
+     <a class="footnote" href="notes.xhtml#endnote2"><sup>*</sup></a>、
+     <a class="fn" href="notes.xhtml#endnote3"><sup>4</sup></a>，
+     多段长注<a class="noteref" epub:type="noteref" href="#longfn1"><sup>[长注1]</sup></a>，
+     多看图注<a class="duokan-footnote" href="#df-1"><img src="note.png" alt="注"/></a>，
+     微信图注<a class="reader_footer_note" href="#wr_1"><img src="i.png"/></a>，
+     URL编码锚点<a class="footnote" href="#%E6%B3%A81"><sup>[2]</sup></a>，
+     EPUB2锚点<a class="footnote" href="notes.xhtml#epub2_note"><sup>[3]</sup></a>，
+     带语义短ID<a epub:type="noteref" href="#n2">1</a>。</p>
+  <p>普通跳转：<a href="#n1">详见第一部分</a>、<a href="#f1">查看图一</a>、<a href="ch2.xhtml">下一章</a>。</p>
+  <p id="n1">这是普通正文第一部分，并非脚注。</p>
+  <div id="f1"><p>这是普通图一说明，并非脚注。</p></div>
+  <aside epub:type="footnote" role="doc-footnote" id="fn1"><p>[1] 宋代刻书分官刻、家刻与坊刻三大系统。</p></aside>
+  <aside epub:type="footnote" role="doc-footnote" id="longfn1"><p>第一段：背景考证。</p><p>第二段：交互预期。</p></aside>
+  <ol class="duokan-footnote-content"><li class="duokan-footnote-item" id="df-1"><p>同上</p></li></ol>
+  <div id="wr_1"><p>微信读书纯图片图标注释。</p></div>
+  <div id="注1"><p>百分比编码中文锚点注释。</p></div>
+  <aside epub:type="footnote" id="n2"><p>带明确脚注语义的短 ID 注释。</p></aside>
+</body>
+</html>"##;
+        let notes = r##"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <div class="footnote-block" epub:type="endnote" role="doc-endnote" id="endnote1"><p>① 出自《文心雕龙》。<a href="ch1.xhtml">↩</a></p></div>
+  <div class="footnote-block" epub:type="endnote" role="doc-endnote" id="endnote2"><p>* 星号脚注。<a href="ch1.xhtml">↩</a></p></div>
+  <div class="footnote-block" epub:type="endnote" role="doc-endnote" id="endnote3"><p>4 class="fn" 尾注。<a href="ch1.xhtml">↩</a></p></div>
+  <p><a name="epub2_note"></a>EPUB2 name 锚点尾注内容。</p>
+</body>
+</html>"##;
+        let ch2 = r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>第二章正文。</p></body></html>"#;
+
+        write_test_stored_zip(
+            &epub,
+            &[
+                ("mimetype", b"application/epub+zip"),
+                ("OEBPS/ch1.xhtml", ch1.as_bytes()),
+                ("OEBPS/notes.xhtml", notes.as_bytes()),
+                ("OEBPS/ch2.xhtml", ch2.as_bytes()),
+            ],
+        );
+
+        let mut src = Source::open(&epub).expect("open inline test epub");
+        let _ = std::fs::remove_file(&epub);
+
+        // Positive cases: all footnote patterns must resolve.
+        let (m, t) = src
+            .footnote_with_marker("OEBPS/ch1.xhtml", "#fn1", "干扰正文[1]")
+            .expect("same-file epub3 + noisy link_text");
+        assert_eq!(m, "[1]");
+        assert!(t.text().contains("宋代刻书"));
+
+        assert!(src
+            .footnote("OEBPS/ch1.xhtml", "notes.xhtml#endnote1", "")
+            .unwrap()
+            .text()
+            .contains("文心雕龙"));
+        assert!(src
+            .footnote("OEBPS/ch1.xhtml", "notes.xhtml#endnote2", "")
+            .unwrap()
+            .text()
+            .contains("星号脚注"));
+        assert!(src
+            .footnote("OEBPS/ch1.xhtml", "notes.xhtml#endnote3", "")
+            .unwrap()
+            .text()
+            .contains("class=\"fn\""));
+        let long_t = src
+            .footnote("OEBPS/ch1.xhtml", "#longfn1", "")
+            .expect("multi-paragraph long note");
+        assert!(long_t.text().contains("背景考证") && long_t.text().contains("交互预期"));
+        assert_eq!(
+            src.footnote("OEBPS/ch1.xhtml", "#df-1", "")
+                .expect("duokan short note")
+                .text(),
+            "同上"
+        );
+        assert!(src
+            .footnote("OEBPS/ch1.xhtml", "#wr_1", "")
+            .expect("weread reader_footer_note image-only")
+            .text()
+            .contains("微信读书"));
+        assert!(src
+            .footnote("OEBPS/ch1.xhtml", "#%E6%B3%A81", "")
+            .expect("percent-encoded Chinese fragment")
+            .text()
+            .contains("百分比编码"));
+        assert!(src
+            .footnote("OEBPS/ch1.xhtml", "notes.xhtml#epub2_note", "")
+            .expect("EPUB2 a[name] anchor")
+            .text()
+            .contains("EPUB2 name"));
+        assert!(src
+            .footnote("OEBPS/ch1.xhtml", "#n2", "1")
+            .expect("short id WITH explicit noteref/aside semantics")
+            .text()
+            .contains("带明确脚注语义"));
+
+        // Negative cases: plain internal cross-references with bare `#n1`/`#f1` must NOT be hijacked.
+        assert_eq!(
+            src.footnote("OEBPS/ch1.xhtml", "#n1", "详见第一部分"),
+            None,
+            "plain link to #n1 without footnote semantics must remain a normal jump"
+        );
+        assert_eq!(
+            src.footnote("OEBPS/ch1.xhtml", "#f1", "查看图一"),
+            None,
+            "plain link to #f1 without footnote semantics must remain a normal jump"
+        );
+        assert_eq!(src.footnote("OEBPS/ch1.xhtml", "ch2.xhtml", "下一章"), None);
+    }
+
+    #[cfg(feature = "crengine")]
+    #[test]
+    fn moyue_footnote_test_book_resolves_all_footnotes_and_clickable_rects() {
+        use crate::book::Book;
+        use crate::style::Style;
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .unwrap();
+        let epub = repo_root.join("test-books/墨阅注释测试书.epub");
+        if !epub.is_file() {
+            return;
+        }
+        let style = Style::pw4();
+        let mut book = Book::open(&epub, &style, None).expect("open 墨阅注释测试书.epub");
+
+        let mut resolved_ids = Vec::new();
+        let mut plain_links = 0usize;
+        for p in 0..book.len() {
+            let links = book.links(p);
+            let words = book.words(p);
+            for l in &links {
+                assert!(
+                    l.rect.x1 > l.rect.x0 && l.rect.y1 > l.rect.y0,
+                    "link {} on page {p} must have non-empty clickable rect: {:?}",
+                    l.uri,
+                    l.rect
+                );
+                let word_marker: String = words
+                    .iter()
+                    .filter(|w| {
+                        let (x, y) = ((w.rect.x0 + w.rect.x1) / 2, (w.rect.y0 + w.rect.y1) / 2);
+                        l.rect.contains(x, y)
+                    })
+                    .map(|w| w.text.as_str())
+                    .collect();
+                if let Some(note) = book.footnote(l, &word_marker) {
+                    assert!(
+                        !note.text().trim().is_empty(),
+                        "footnote {} must resolve to non-empty popup text",
+                        l.uri
+                    );
+                    // Also verify noisy word_marker never suppresses XML footnote resolution.
+                    let noisy = book
+                        .footnote(l, &format!("干扰正文{word_marker}"))
+                        .expect("noisy word marker must still resolve via XML semantics/marker");
+                    assert_eq!(noisy.text(), note.text());
+                    resolved_ids.push(l.uri.clone());
+                } else {
+                    plain_links += 1;
+                }
+            }
+        }
+
+        // All 8 footnotes across ch1 (fn1..fn3), ch2 (endnote1..endnote3), ch3 (longfn1..longfn2)
+        // must resolve to non-empty popups, while ch4's plain chapter jump stays a non-footnote link.
+        for expected in [
+            "fn1", "fn2", "fn3", "endnote1", "endnote2", "endnote3", "longfn1", "longfn2",
+        ] {
+            assert!(
+                resolved_ids.iter().any(|u| u.ends_with(expected)),
+                "missing footnote `{expected}` in resolved list: {resolved_ids:?}"
+            );
+        }
+        assert!(
+            plain_links >= 1,
+            "ch4 plain chapter link should remain a non-footnote navigation link"
+        );
+    }
+
+    #[cfg(feature = "crengine")]
+    #[test]
+    fn fine_duokan_image_footnote_resolves_with_empty_word_marker() {
+        use crate::book::Book;
+        use crate::style::Style;
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .unwrap();
+        let epub = repo_root.join("engine/fixtures/fine_duokan.epub");
+        let style = Style::pw4();
+        let mut book = Book::open(&epub, &style, None).expect("open fine_duokan.epub");
+
+        let mut found = false;
+        for p in 0..book.len() {
+            for l in book.links(p) {
+                if l.uri.contains("df-1") {
+                    assert!(l.rect.x1 > l.rect.x0 && l.rect.y1 > l.rect.y0);
+                    let (marker, text) = book
+                        .footnote_with_marker(&l, "")
+                        .expect("duokan image-only footnote must resolve");
+                    assert_eq!(marker, "注");
+                    assert!(text.text().contains("多看富文本页下注"));
+                    assert!(
+                        book.link_page(p, &l.uri).is_none(),
+                        "display:none duokan footnote must not report a bogus page 0 jump target"
+                    );
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "df-1 link must be found in fine_duokan.epub");
     }
 }

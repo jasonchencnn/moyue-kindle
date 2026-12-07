@@ -1,0 +1,5 @@
+abi <abi/4.0>,
+include <tunables/global>
+profile moyue-build-bwrap /opt/moyue-adapt/bin/bwrap flags=(unconfined) {
+    userns,
+}

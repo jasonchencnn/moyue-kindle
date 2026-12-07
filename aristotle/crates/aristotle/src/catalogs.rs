@@ -377,6 +377,13 @@ impl App {
     fn on_catalogs_action(&mut self, id: aristotle_ui::tree::ActionId) -> Result<(), Error> {
         let n = self.net.accounts.catalogs.len();
         match id {
+            na::ZLIBRARY => {
+                let settings_page = match &self.screen {
+                    Screen::Network(ns) => ns.settings_page,
+                    _ => 0,
+                };
+                self.open_zlibrary(crate::zlibrary::ZLibraryBack::Catalogs(settings_page))
+            }
             na::ADD => {
                 self.request_text(TextRequest::new(TextField::CatalogUrl, "http://"));
                 Ok(())

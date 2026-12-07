@@ -46,7 +46,7 @@ use crate::error::{Error, Result};
 use crate::format::{self, Format};
 use crate::index::{
     generate_annotation_id, Annotation, AnnotationTombstone, BookRecord, FileStamp, Index, Locator,
-    Progress, Status, INDEX_FILE,
+    Progress, ShelfRecord, Status, INDEX_FILE,
 };
 use crate::metadata;
 use crate::query::{self, Query};
@@ -439,6 +439,15 @@ pub fn now() -> i64 {
     unix_secs(SystemTime::now()).unwrap_or(0)
 }
 
+/// Validation error when creating or renaming a custom shelf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShelfNameError {
+    /// The trimmed name is empty.
+    Empty,
+    /// Another shelf already has this name (case- and diacritic-insensitive).
+    Duplicate,
+}
+
 impl Library {
     /// Opens (or starts) the library stored in `data_dir`.
     pub fn open(data_dir: impl Into<PathBuf>) -> Result<Library> {
@@ -458,6 +467,29 @@ impl Library {
 
     pub fn save(&self) -> Result<()> {
         self.index.save(&self.data_dir.join(INDEX_FILE))
+    }
+
+    /// Migrates the live state to a scanned replacement at the same path.
+    /// Call immediately before folding in this scan.
+    pub fn preserve_replacement_state(
+        &mut self,
+        replacement: &mut BookRecord,
+        scanned_removed: &mut Vec<BookRecord>,
+    ) {
+        let Some(old) = self
+            .index
+            .books
+            .iter()
+            .find(|old| old.file.path == replacement.file.path && old.id != replacement.id)
+        else {
+            return;
+        };
+        replacement.inherit_state(old);
+        // Mark the previous edition as removed so the merge does not retain it.
+        scanned_removed.retain(|rec| rec.id != old.id && rec.id != replacement.id);
+        scanned_removed.push(old.clone());
+        // The live history would otherwise override the migrated state during the merge.
+        self.index.removed.retain(|rec| rec.id != replacement.id);
     }
 
     /// Folds in the index of a scan that ran on its own copy, keeping the
@@ -662,7 +694,7 @@ impl Library {
         let Some(b) = self.book_mut(id) else {
             return false;
         };
-        if b.status == Status::Unread {
+        if b.status == Status::Unread && progress.fraction > 0.0 {
             b.status = Status::Reading;
         }
         b.progress = Some(progress);
@@ -775,6 +807,52 @@ impl Library {
             return false;
         };
         b.status = status;
+        if status == Status::Unread {
+            b.progress = None;
+        }
+        true
+    }
+
+    /// Records a user-initiated manual status toggle (`Finished` or `Unread`)
+    /// with a local Unix-seconds timestamp `when` so sync channels keep the
+    /// override authoritative across refreshes and can push the change upstream.
+    pub fn mark_status(&mut self, id: &str, status: Status, when: i64) -> bool {
+        let Some(b) = self.book_mut(id) else {
+            return false;
+        };
+        let updated = when.max(1);
+        b.status = status;
+        match status {
+            Status::Finished => {
+                let locator = b
+                    .progress
+                    .as_ref()
+                    .map(|p| p.locator.clone())
+                    .unwrap_or(Locator::Page { index: 0 });
+                let page = b.progress.as_ref().and_then(|p| p.page.clone());
+                b.progress = Some(Progress {
+                    fraction: 1.0,
+                    locator,
+                    updated,
+                    source: Some("manual".into()),
+                    page,
+                });
+            }
+            Status::Unread => {
+                b.progress = Some(Progress {
+                    fraction: 0.0,
+                    locator: Locator::Page { index: 0 },
+                    updated,
+                    source: Some("manual".into()),
+                    page: None,
+                });
+            }
+            Status::Reading => {
+                if let Some(p) = b.progress.as_mut() {
+                    p.updated = updated;
+                }
+            }
+        }
         true
     }
 
@@ -787,6 +865,180 @@ impl Library {
         self.index.removed.push(rec.clone());
         self.index.trim_removed(MAX_REMOVED);
         Some(rec)
+    }
+
+    // --------------------------------------------------------- custom shelves
+
+    /// Returns all user-defined custom shelves in the index.
+    pub fn shelves(&self) -> &[ShelfRecord] {
+        &self.index.shelves
+    }
+
+    /// Looks up a custom shelf by its stable ID.
+    pub fn shelf(&self, shelf_id: &str) -> Option<&ShelfRecord> {
+        self.index.shelves.iter().find(|s| s.id == shelf_id)
+    }
+
+    /// Creates a new custom shelf with the trimmed `name`.
+    pub fn create_shelf(
+        &mut self,
+        name: &str,
+    ) -> std::result::Result<&ShelfRecord, ShelfNameError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(ShelfNameError::Empty);
+        }
+        let folded = text::fold(trimmed);
+        if self
+            .index
+            .shelves
+            .iter()
+            .any(|s| text::fold(&s.name) == folded)
+        {
+            return Err(ShelfNameError::Duplicate);
+        }
+        let ts = now();
+        self.index.shelves.push(ShelfRecord {
+            id: generate_annotation_id(),
+            name: trimmed.to_string(),
+            book_ids: Vec::new(),
+            created_at: ts,
+            updated_at: ts,
+        });
+        Ok(self.index.shelves.last().expect("shelf just pushed"))
+    }
+
+    /// Renames an existing custom shelf. Returns `Ok(false)` if `shelf_id` does not exist.
+    pub fn rename_shelf(
+        &mut self,
+        shelf_id: &str,
+        new_name: &str,
+    ) -> std::result::Result<bool, ShelfNameError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(ShelfNameError::Empty);
+        }
+        let folded = text::fold(trimmed);
+        if self
+            .index
+            .shelves
+            .iter()
+            .any(|s| s.id != shelf_id && text::fold(&s.name) == folded)
+        {
+            return Err(ShelfNameError::Duplicate);
+        }
+        let Some(shelf) = self.index.shelves.iter_mut().find(|s| s.id == shelf_id) else {
+            return Ok(false);
+        };
+        shelf.name = trimmed.to_string();
+        shelf.updated_at = now();
+        Ok(true)
+    }
+
+    /// Deletes a custom shelf grouping without touching any book record or file.
+    pub fn delete_shelf(&mut self, shelf_id: &str) -> bool {
+        let before = self.index.shelves.len();
+        self.index.shelves.retain(|s| s.id != shelf_id);
+        self.index.shelves.len() != before
+    }
+
+    /// Adds an active book to a custom shelf. Returns `true` if the shelf changed.
+    pub fn add_book_to_shelf(&mut self, shelf_id: &str, book_id: &str) -> bool {
+        if self.book(book_id).is_none() {
+            return false;
+        }
+        let Some(shelf) = self.index.shelves.iter_mut().find(|s| s.id == shelf_id) else {
+            return false;
+        };
+        if shelf.book_ids.iter().any(|id| id == book_id) {
+            return false;
+        }
+        shelf.book_ids.push(book_id.to_string());
+        shelf.updated_at = now();
+        true
+    }
+
+    /// Removes a book from a custom shelf. Returns `true` if the shelf changed.
+    pub fn remove_book_from_shelf(&mut self, shelf_id: &str, book_id: &str) -> bool {
+        let Some(shelf) = self.index.shelves.iter_mut().find(|s| s.id == shelf_id) else {
+            return false;
+        };
+        let before = shelf.book_ids.len();
+        shelf.book_ids.retain(|id| id != book_id);
+        if shelf.book_ids.len() != before {
+            shelf.updated_at = now();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggles membership of `book_id` in `shelf_id`.
+    /// Returns `Some(true)` if added, `Some(false)` if removed, or `None` if invalid.
+    pub fn toggle_book_in_shelf(&mut self, shelf_id: &str, book_id: &str) -> Option<bool> {
+        let contains = self
+            .shelf(shelf_id)?
+            .book_ids
+            .iter()
+            .any(|id| id == book_id);
+        if contains {
+            self.remove_book_from_shelf(shelf_id, book_id);
+            Some(false)
+        } else if self.book(book_id).is_some() {
+            self.add_book_to_shelf(shelf_id, book_id);
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// Replaces the full membership list of `shelf_id` with deduplicated active book IDs.
+    pub fn set_shelf_books(&mut self, shelf_id: &str, book_ids: Vec<String>) -> bool {
+        let active: HashSet<&str> = self.index.books.iter().map(|b| b.id.as_str()).collect();
+        let mut seen = HashSet::new();
+        let filtered: Vec<String> = book_ids
+            .into_iter()
+            .filter(|id| active.contains(id.as_str()) && seen.insert(id.clone()))
+            .collect();
+        let Some(shelf) = self.index.shelves.iter_mut().find(|s| s.id == shelf_id) else {
+            return false;
+        };
+        shelf.book_ids = filtered;
+        shelf.updated_at = now();
+        true
+    }
+
+    /// Returns whether `shelf_id` currently contains `book_id`.
+    pub fn shelf_contains(&self, shelf_id: &str, book_id: &str) -> bool {
+        self.shelf(shelf_id)
+            .is_some_and(|s| s.book_ids.iter().any(|id| id == book_id))
+    }
+
+    /// Counts active books in `shelf_id` and how many of them are currently being read.
+    pub fn shelf_stats(&self, shelf_id: &str) -> (usize, usize) {
+        let Some(shelf) = self.shelf(shelf_id) else {
+            return (0, 0);
+        };
+        let mut total = 0;
+        let mut reading = 0;
+        for id in &shelf.book_ids {
+            if let Some(book) = self.book(id) {
+                total += 1;
+                if book.status == Status::Reading {
+                    reading += 1;
+                }
+            }
+        }
+        (total, reading)
+    }
+
+    /// Returns the custom shelves containing `book_id`.
+    pub fn shelves_for_book(&self, book_id: &str) -> Vec<&ShelfRecord> {
+        self.index
+            .shelves
+            .iter()
+            .filter(|s| s.book_ids.iter().any(|id| id == book_id))
+            .collect()
     }
 
     /// Moves the index to a new root. When the new root is an ancestor of
@@ -1569,6 +1821,7 @@ pub fn apply_sidecars(rec: &mut BookRecord, abs: &Path) -> SidecarOutcome {
             rec.status = match status {
                 Some(s) => s,
                 None if p.fraction >= 0.99 => Status::Finished,
+                None if p.fraction <= 0.0 => Status::Unread,
                 None => Status::Reading,
             };
             rec.progress = Some(p);
@@ -2517,6 +2770,62 @@ mod tests {
     }
 
     #[test]
+    fn returning_to_a_previous_edition_keeps_live_progress() {
+        let dir = crate::testdir("replacement-progress");
+        fs::write(dir.join("book.epub"), b"replacement file").unwrap();
+        let mut lib = Library::open(dir.join("data")).unwrap();
+        lib.index.root = Some(dir.to_str().unwrap().into());
+        let progress = |offset, fraction| Progress {
+            fraction,
+            locator: Locator::Epub { spine: 0, offset },
+            updated: i64::from(offset),
+            source: None,
+            page: None,
+        };
+        let edition_a = BookRecord {
+            id: "a".into(),
+            file: FileStamp {
+                path: "book.epub".into(),
+                size: 16,
+                mtime: 0,
+                mtime_ns: 0,
+            },
+            format: Format::Epub,
+            meta: metadata::Metadata::default(),
+            cover: None,
+            added: 0,
+            last_opened: None,
+            status: Status::Reading,
+            progress: Some(progress(10, 0.1)),
+            settings: Default::default(),
+            annotations: Vec::new(),
+            annotation_tombstones: Vec::new(),
+        };
+        lib.index.books.push(edition_a.clone());
+
+        let mut edition_b = edition_a.clone();
+        edition_b.id = "b".into();
+        edition_b.progress = None;
+        let mut scanned = lib.index.clone();
+        lib.preserve_replacement_state(&mut edition_b, &mut scanned.removed);
+        scanned.books = vec![edition_b];
+        lib.absorb_scan(scanned);
+        assert_eq!(lib.book("b").unwrap().progress, edition_a.progress);
+        assert_eq!(lib.removed()[0].id, "a");
+
+        let latest = progress(70, 0.7);
+        lib.set_progress("b", latest.clone());
+        let mut scanned = lib.index.clone();
+        let mut restored_a = edition_a;
+        lib.preserve_replacement_state(&mut restored_a, &mut scanned.removed);
+        scanned.books = vec![restored_a];
+        lib.absorb_scan(scanned);
+        assert_eq!(lib.book("a").unwrap().progress, Some(latest));
+        assert!(lib.book("b").is_none());
+        assert!(!lib.removed().iter().any(|rec| rec.id == "a"));
+    }
+
+    #[test]
     fn an_explicitly_reselected_removed_book_can_return_with_its_history() {
         let dir = crate::testdir("confirmed-restore");
         let root = dir.join("books");
@@ -2552,5 +2861,130 @@ mod tests {
             0.4
         );
         assert!(!lib.removed().iter().any(|book| book.id == id));
+    }
+
+    #[test]
+    fn zero_progress_keeps_unread_and_marking_unread_clears_progress() {
+        let dir = crate::testdir("zero-progress-and-mark-unread");
+        let root = dir.join("books");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("book.txt"), b"Unread status contract check.").unwrap();
+        let mut lib = Library::open(dir.join("data")).unwrap();
+        lib.scan(&root, &ScanOptions::default()).unwrap();
+        let id = lib.books()[0].id.clone();
+
+        assert_eq!(lib.book(&id).unwrap().status, Status::Unread);
+        lib.set_progress(
+            &id,
+            Progress {
+                fraction: 0.0,
+                locator: Locator::Page { index: 0 },
+                updated: 0,
+                source: Some("cloud".into()),
+                page: None,
+            },
+        );
+        assert_eq!(lib.book(&id).unwrap().status, Status::Unread);
+
+        lib.set_progress(
+            &id,
+            Progress {
+                fraction: 0.55,
+                locator: Locator::Page { index: 5 },
+                updated: 100,
+                source: Some("aristotle".into()),
+                page: None,
+            },
+        );
+        assert_eq!(lib.book(&id).unwrap().status, Status::Reading);
+
+        lib.set_status(&id, Status::Finished);
+        assert_eq!(lib.book(&id).unwrap().status, Status::Finished);
+
+        lib.set_status(&id, Status::Unread);
+        let rec = lib.book(&id).unwrap();
+        assert_eq!(rec.status, Status::Unread);
+        assert!(rec.progress.is_none());
+
+        // Manual status toggles stamp a positive timestamp so sync refreshes
+        // never overwrite manual Unread/Finished with stale remote data.
+        assert!(lib.mark_status(&id, Status::Finished, 1_700_000_500));
+        let rec = lib.book(&id).unwrap();
+        assert_eq!(rec.status, Status::Finished);
+        let p = rec.progress.as_ref().unwrap();
+        assert_eq!(p.fraction, 1.0);
+        assert_eq!(p.updated, 1_700_000_500);
+        assert_eq!(p.source.as_deref(), Some("manual"));
+
+        assert!(lib.mark_status(&id, Status::Unread, 1_700_000_600));
+        let rec = lib.book(&id).unwrap();
+        assert_eq!(rec.status, Status::Unread);
+        let p = rec.progress.as_ref().unwrap();
+        assert_eq!(p.fraction, 0.0);
+        assert_eq!(p.updated, 1_700_000_600);
+        assert_eq!(p.source.as_deref(), Some("manual"));
+    }
+
+    #[test]
+    fn custom_shelves_crud_membership_and_persistence() {
+        let dir = crate::testdir("custom-shelves-crud");
+        let root = dir.join("books");
+        let data = dir.join("data");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("alpha.txt"), b"Alpha book content.").unwrap();
+        fs::write(root.join("beta.txt"), b"Beta book content.").unwrap();
+
+        let mut lib = Library::open(&data).unwrap();
+        lib.scan(&root, &ScanOptions::default()).unwrap();
+        assert_eq!(lib.books().len(), 2);
+        let b1 = lib.books()[0].id.clone();
+        let b2 = lib.books()[1].id.clone();
+
+        // Validation: empty and duplicate names rejected.
+        assert_eq!(lib.create_shelf("   "), Err(ShelfNameError::Empty));
+        let shelf_id = lib.create_shelf("文学经典").unwrap().id.clone();
+        assert_eq!(
+            lib.create_shelf(" 文学经典 "),
+            Err(ShelfNameError::Duplicate)
+        );
+
+        // Add, toggle, and batch-assign books.
+        assert!(lib.add_book_to_shelf(&shelf_id, &b1));
+        assert!(!lib.add_book_to_shelf(&shelf_id, &b1)); // idempotent
+        assert!(lib.shelf_contains(&shelf_id, &b1));
+        assert_eq!(lib.shelf_stats(&shelf_id), (1, 0));
+        assert_eq!(lib.shelves_for_book(&b1).len(), 1);
+
+        assert_eq!(lib.toggle_book_in_shelf(&shelf_id, &b2), Some(true));
+        assert_eq!(lib.shelf_stats(&shelf_id), (2, 0));
+        assert_eq!(lib.toggle_book_in_shelf(&shelf_id, &b1), Some(false));
+        assert!(!lib.shelf_contains(&shelf_id, &b1));
+
+        // Batch replace filters duplicates and unknown IDs.
+        assert!(lib.set_shelf_books(
+            &shelf_id,
+            vec![b1.clone(), b2.clone(), b1.clone(), "missing-id".into()]
+        ));
+        assert_eq!(
+            lib.shelf(&shelf_id).unwrap().book_ids,
+            vec![b1.clone(), b2.clone()]
+        );
+
+        // Rename and persist across reopen.
+        assert_eq!(lib.rename_shelf(&shelf_id, ""), Err(ShelfNameError::Empty));
+        assert_eq!(lib.rename_shelf(&shelf_id, "古典名著"), Ok(true));
+        lib.save().unwrap();
+
+        let mut reopened = Library::open(&data).unwrap();
+        assert_eq!(reopened.shelves().len(), 1);
+        assert_eq!(reopened.shelves()[0].name, "古典名著");
+        assert_eq!(reopened.shelves()[0].book_ids, vec![b1.clone(), b2.clone()]);
+
+        // Deleting a shelf removes only the grouping, never the books or files.
+        assert!(reopened.delete_shelf(&shelf_id));
+        assert!(reopened.shelves().is_empty());
+        assert_eq!(reopened.books().len(), 2);
+        assert!(root.join("alpha.txt").exists());
+        assert!(root.join("beta.txt").exists());
     }
 }

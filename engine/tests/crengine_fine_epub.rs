@@ -782,3 +782,339 @@ fn zero_line_spacing_renders_safely_in_fine_mode() {
         "0% line spacing must produce visibly tighter layout than 170%"
     );
 }
+
+#[test]
+fn footnote_icons_scale_responsively_across_font_sizes_and_dpis() {
+    let engine = CrengineEngine::with_default_fonts().expect("crengine init");
+
+    // 1. Existing Duokan fixture across small/medium/large body fonts at both 300 DPI (PW4/KO2/Scribe)
+    //    and 167 DPI (Kindle 10). Includes 54px which crosses crengine's FONT_SIZE_VERY_BIG (50px),
+    //    ensuring inline zoom-in stays disabled while icons remain legible and well-proportioned.
+    for (dpi, sizes) in [(300u32, [26u32, 36, 42, 54]), (167u32, [16u32, 20, 23, 30])] {
+        let mut prev_width = 0i32;
+        for font_size_px in sizes {
+            let layout = LayoutSettings {
+                font_size_px,
+                dpi,
+                fine_typesetting: true,
+                embedded_styles: true,
+                ..LayoutSettings::default()
+            };
+            let doc = engine
+                .open(&fixture("fine_duokan.epub"), (PAGE_W, PAGE_H), &layout)
+                .expect("open fine_duokan.epub");
+            let mut rect = None;
+            for p in 0..doc.page_count() {
+                for link in doc.page_links(p).expect("page_links") {
+                    if link.href.contains("df-1") && !link.rects.is_empty() {
+                        rect = Some(link.rects[0]);
+                        break;
+                    }
+                }
+                if rect.is_some() {
+                    break;
+                }
+            }
+            let r = rect.expect("duokan footnote rect must exist");
+            let expected = (font_size_px as f32)
+                * inkread_engine::crengine::footnote_icon_rem(font_size_px, dpi);
+            let min_side = (expected - 2.0).floor().max(8.0) as i32;
+            let max_side = (expected + 2.5).ceil() as i32;
+            assert!(
+                r.width >= min_side && r.width <= max_side,
+                "fine_duokan footnote icon out of responsive range at dpi={dpi} font_size={font_size_px}px: got width={}, expected [{min_side}, {max_side}] (target ~{expected:.1})",
+                r.width
+            );
+            assert!(
+                r.width >= prev_width,
+                "dpi={dpi}: icon width should not decrease as font grows ({} < {prev_width})",
+                r.width
+            );
+            prev_width = r.width;
+        }
+    }
+
+    // 2. Synthetic EPUB with oversized (120x120) icon + aggressive publisher CSS + common real-world
+    //    markup patterns (a.duokan-footnote with inline style, a.footnote, sup > a > img, img[alt="注"],
+    //    epub:type="noteref", qqreader-footnote).
+    let container = br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+    let opf = br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:moyue:footnote-size-cap</dc:identifier>
+    <dc:title>Footnote Size Cap</dc:title>
+    <dc:language>zh-CN</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="icon" href="note.svg" media-type="image/svg+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#;
+    let note_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120"><circle cx="60" cy="60" r="50" fill="#222"/></svg>"##.as_bytes();
+    let ch1 = r##"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><style>
+  a.duokan-footnote img, img.duokan-footnote, a.footnote img, sup img, img.qqreader-footnote {
+    width: 1.8em !important;
+    height: 1.8em !important;
+    min-width: 1.2em !important;
+    min-height: 1.2em !important;
+  }
+</style></head>
+<body>
+  <p>测试一<a class="duokan-footnote" href="#n1"><img src="note.svg" width="96" height="96" style="width:60px;height:60px" alt="注"/></a>，
+     测试二<a class="footnote" href="#n2"><img src="note.svg" alt="注"/></a>，
+     测试三<sup><a href="#n3"><img src="note.svg"/></a></sup>，
+     测试四<a href="#n4"><img src="note.svg" alt="注"/></a>，
+     测试五<a class="qqreader-footnote" href="#n5"><img class="qqreader-footnote" src="note.svg"/></a>，
+     测试六<a epub:type="noteref" href="#n6"><img src="note.svg"/></a>。</p>
+  <aside epub:type="footnote" id="n1"><p>注1</p></aside>
+  <aside epub:type="footnote" id="n2"><p>注2</p></aside>
+  <aside epub:type="footnote" id="n3"><p>注3</p></aside>
+  <aside epub:type="footnote" id="n4"><p>注4</p></aside>
+  <aside epub:type="footnote" id="n5"><p>注5</p></aside>
+  <aside epub:type="footnote" id="n6"><p>注6</p></aside>
+</body>
+</html>"##.as_bytes();
+
+    let tmp_epub = std::env::temp_dir().join(format!(
+        "inkread-footnote-size-cap-{}.epub",
+        std::process::id()
+    ));
+    write_stored_zip(
+        &tmp_epub,
+        &[
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/ch1.xhtml", ch1),
+            ("OEBPS/note.svg", note_svg),
+        ],
+    );
+
+    let font_size_px = 42u32;
+    let layout = LayoutSettings {
+        font_size_px,
+        dpi: 300,
+        fine_typesetting: true,
+        embedded_styles: true,
+        ..LayoutSettings::default()
+    };
+    let doc = engine
+        .open(&tmp_epub, (PAGE_W, PAGE_H), &layout)
+        .expect("open synthetic footnote epub");
+    let _ = std::fs::remove_file(&tmp_epub);
+
+    let expected =
+        (font_size_px as f32) * inkread_engine::crengine::footnote_icon_rem(font_size_px, 300);
+    let min_side = (expected - 2.0).floor() as i32;
+    let max_side = (expected + 2.5).ceil() as i32;
+    let links = doc.page_links(0).expect("page_links");
+    assert!(
+        links.len() >= 6,
+        "expected 6 footnote links on page 0, got {}",
+        links.len()
+    );
+    for link in &links {
+        let r = link.rects[0];
+        assert!(
+            r.width >= min_side && r.width <= max_side,
+            "footnote link {} icon out of responsive range at font_size={font_size_px}px: got width={}, expected [{min_side}, {max_side}]",
+            link.href,
+            r.width
+        );
+        // Hidden <aside epub:type="footnote"> targets must report target page = None, not Some(0).
+        if let inkread_engine::LinkTarget::Internal { page, .. } = &link.target {
+            assert_eq!(
+                *page, None,
+                "hidden display:none footnote {} must not report a bogus page 0 jump target",
+                link.href
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_epub_all_footnote_patterns_have_valid_rects_and_visible_endnotes() {
+    let engine = CrengineEngine::with_default_fonts().expect("crengine init");
+    let container = br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+    let opf = br#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:moyue:portable-footnote-suite</dc:identifier>
+    <dc:title>Portable Footnote Suite</dc:title>
+    <dc:language>zh-CN</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="notes" href="notes.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+    <itemref idref="notes"/>
+  </spine>
+</package>"#;
+    let ch1 = r##"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <h1>第一章 同页标准脚注</h1>
+  <p>宋代雕版印刷术高度成熟<a class="noteref" epub:type="noteref" role="doc-noteref" href="#fn1"><sup>[1]</sup></a>，
+     以及中文排版标点挤压<a class="noteref" epub:type="noteref" role="doc-noteref" href="#fn2"><sup>[2]</sup></a>。</p>
+  <aside epub:type="footnote" role="doc-footnote" id="fn1"><p>[1] 杭州、眉山、建阳三大系统。</p></aside>
+  <aside epub:type="footnote" role="doc-footnote" id="fn2"><p>[2] 避头尾规则。</p></aside>
+</body>
+</html>"##
+        .as_bytes();
+    let ch2 = r##"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <h1>第二章 跨文件尾注</h1>
+  <p>《文心雕龙》<a class="footnote" href="notes.xhtml#endnote1"><sup>①</sup></a>、
+     星号注<a class="footnote" href="notes.xhtml#endnote2"><sup>*</sup></a>、
+     数字注<a class="fn" href="notes.xhtml#endnote3"><sup>4</sup></a>。</p>
+</body>
+</html>"##
+        .as_bytes();
+    let notes = r##"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <h1>附录 全部尾注</h1>
+  <div class="footnote-block" epub:type="endnote" role="doc-endnote" id="endnote1">
+    <p>① 出自南朝梁·刘勰《文心雕龙·知音》，应当在目录直达尾注页时完整可见可读。</p>
+  </div>
+  <div class="footnote-block" epub:type="endnote" role="doc-endnote" id="endnote2">
+    <p>* 星号尾注正文，不应被 default.css 的 display:none 隐藏。</p>
+  </div>
+  <div class="footnote-block" epub:type="endnote" role="doc-endnote" id="endnote3">
+    <p>4 class="fn" 尾注正文。</p>
+  </div>
+</body>
+</html>"##
+        .as_bytes();
+
+    let tmp_epub = std::env::temp_dir().join(format!(
+        "inkread-portable-footnotes-{}.epub",
+        std::process::id()
+    ));
+    write_stored_zip(
+        &tmp_epub,
+        &[
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/ch1.xhtml", ch1),
+            ("OEBPS/ch2.xhtml", ch2),
+            ("OEBPS/notes.xhtml", notes),
+        ],
+    );
+
+    let layout = LayoutSettings {
+        font_size_px: 42,
+        dpi: 300,
+        fine_typesetting: true,
+        embedded_styles: true,
+        user_css: Some("body { page-break-before: always; }".to_string()),
+        ..LayoutSettings::default()
+    };
+    let mut doc = engine
+        .open(&tmp_epub, (PAGE_W, PAGE_H), &layout)
+        .expect("open portable footnote epub");
+    let _ = std::fs::remove_file(&tmp_epub);
+
+    let mut hrefs = Vec::new();
+    let mut endnote_target_page = None;
+    for p in 0..doc.page_count() {
+        for link in doc.page_links(p).expect("page_links") {
+            assert!(!link.rects.is_empty());
+            for r in &link.rects {
+                assert!(r.width > 0 && r.height > 0);
+            }
+            if link.href.ends_with("fn1") {
+                if let inkread_engine::LinkTarget::Internal { page, .. } = &link.target {
+                    assert_eq!(
+                        *page, None,
+                        "in-chapter <aside epub:type=footnote> should remain hidden from flow"
+                    );
+                }
+            }
+            if link.href.ends_with("endnote1") {
+                if let inkread_engine::LinkTarget::Internal { page, .. } = &link.target {
+                    endnote_target_page = *page;
+                }
+            }
+            hrefs.push(link.href);
+        }
+    }
+    for expected in ["fn1", "fn2", "endnote1", "endnote2", "endnote3"] {
+        assert!(
+            hrefs.iter().any(|h| h.ends_with(expected)),
+            "missing `{expected}` in {hrefs:?}"
+        );
+    }
+
+    // Standalone endnotes page (`role="doc-endnote"`) must stay visible and readable when
+    // accessed via TOC or jump, not hidden by display:none.
+    let notes_page = endnote_target_page.expect("standalone endnote must have a visible page");
+    let mut notes_buf = GrayBuffer::new(PAGE_W, PAGE_H);
+    doc.render_page(notes_page, &mut notes_buf)
+        .expect("render endnotes page");
+    assert!(
+        ink_in_band(&notes_buf, 180, PAGE_H) > 2_000,
+        "standalone endnote body below heading must render visible ink on page {notes_page}"
+    );
+}
+
+#[test]
+fn moyue_footnote_test_book_exposes_all_footnote_links_with_valid_rects() {
+    let engine = CrengineEngine::with_default_fonts().expect("crengine init");
+    let epub = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test-books/墨阅注释测试书.epub");
+    if !epub.is_file() {
+        return;
+    }
+    let layout = LayoutSettings {
+        font_size_px: 42,
+        dpi: 300,
+        fine_typesetting: true,
+        embedded_styles: true,
+        ..LayoutSettings::default()
+    };
+    let doc = engine
+        .open(&epub, (PAGE_W, PAGE_H), &layout)
+        .expect("open 墨阅注释测试书.epub");
+
+    let mut hrefs = Vec::new();
+    for p in 0..doc.page_count() {
+        for link in doc.page_links(p).expect("page_links") {
+            assert!(
+                !link.rects.is_empty(),
+                "link {} on page {p} must have clickable rects",
+                link.href
+            );
+            for r in &link.rects {
+                assert!(
+                    r.width > 0 && r.height > 0,
+                    "link {} rect must be non-empty: {r:?}",
+                    link.href
+                );
+            }
+            hrefs.push(link.href);
+        }
+    }
+    for expected in [
+        "fn1", "fn2", "fn3", "endnote1", "endnote2", "endnote3", "longfn1", "longfn2",
+    ] {
+        assert!(
+            hrefs.iter().any(|h| h.ends_with(expected)),
+            "expected footnote `{expected}` in 墨阅注释测试书.epub links, got {hrefs:?}"
+        );
+    }
+}

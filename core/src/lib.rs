@@ -1,6 +1,7 @@
 //! Platform-independent core: book identity, locators, notes and merge rules.
 //! Wire formats stay compatible with Readest / KOReader (see docs/readest-sync-notes.md).
 
+pub mod booksource;
 pub mod cloud;
 pub mod hash;
 pub mod jianguoyun;

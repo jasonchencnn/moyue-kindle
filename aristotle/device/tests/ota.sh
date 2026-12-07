@@ -133,6 +133,8 @@ ext = tree / "extensions" / "aristotle"
 app.mkdir(parents=True)
 ext.parent.mkdir(parents=True)
 (app / "data" / "css").mkdir(parents=True)
+(app / "moyue-entry.sh").write_text("#!/bin/sh\n# Icon: /mnt/us/aristotle/moyue-icon.png\n# updated-sh-entry\n")
+os.chmod(app / "moyue-entry.sh", 0o755)
 (app / "licenses").mkdir()
 (app / "aristotle").write_text("#!/bin/sh\necho fake\n")
 os.chmod(app / "aristotle", 0o755)
@@ -459,10 +461,24 @@ write_handover "$WORK/dev/mnt/us/.aristotle/ota" 0.3.2 0LN 0LN-5.16.2.1.1 5.16 \
 run_handover "$WORK/dev" > "$WORK/out" 2>&1
 check "handover updates app and extension without network" \
     "[ $? = 0 ] && grep -q '更新完成：0.3.2' $WORK/out && [ \"\$(cat $WORK/dev/mnt/us/aristotle/VERSION)\" = 0.3.2 ] && grep -q '<version>0.3.2</version>' $WORK/dev/mnt/us/extensions/aristotle/config.xml"
+check "handover does not create SH entry when user did not install one" \
+    "[ ! -e $WORK/dev/mnt/us/documents/墨阅.sh ]"
 check "handover removes handover.conf and downloaded package after install" \
     "[ ! -e $WORK/dev/mnt/us/.aristotle/ota/handover.conf ] && [ ! -e $WORK/dev/mnt/us/.aristotle/ota/pkg-0.3.2.tar.gz ]"
 check "handover preserves user data and credentials" \
     "[ \"\$(cat $WORK/dev/mnt/us/documents/book.epub)\" = 'book bytes' ] && [ \"\$(cat $WORK/dev/mnt/us/.aristotle/reader.json)\" = 'login and settings' ] && grep -q 'ssh-ed25519 test' $WORK/dev/mnt/us/extensions/aristotle/authorized_keys"
+
+# When an existing SH Integration shelf entry is installed, handover updates it
+# from $APP/moyue-entry.sh in place.
+fresh
+mkdir -p "$WORK/dev/mnt/us/.aristotle/ota" "$WORK/dev/mnt/us/documents"
+printf '#!/bin/sh\n# old-sh-entry\n' > "$WORK/dev/mnt/us/documents/墨阅.sh"
+cp "$PKG" "$WORK/dev/mnt/us/.aristotle/ota/pkg-0.3.2.tar.gz"
+write_handover "$WORK/dev/mnt/us/.aristotle/ota" 0.3.2 0LN 0LN-5.16.2.1.1 5.16 \
+    "$WORK/dev/mnt/us/.aristotle/ota/pkg-0.3.2.tar.gz" "$SHA" "$SIZE"
+run_handover "$WORK/dev" > "$WORK/out" 2>&1
+check "handover updates existing SH entry when present" \
+    "[ $? = 0 ] && grep -q 'updated-sh-entry' $WORK/dev/mnt/us/documents/墨阅.sh && ! grep -q 'old-sh-entry' $WORK/dev/mnt/us/documents/墨阅.sh"
 
 fresh
 mkdir -p "$WORK/dev/mnt/us/.aristotle/ota"

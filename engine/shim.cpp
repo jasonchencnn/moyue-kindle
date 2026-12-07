@@ -755,6 +755,10 @@ void apply_fine_typesetting(LVDocView *view, bool fine, bool embedded_fonts, int
     // CSS 绝对单位按面板真实 DPI 换算。不缩放字号本身。
     props->setInt(PROP_RENDER_DPI, render_dpi);
     props->setInt(PROP_RENDER_SCALE_FONT_WITH_DPI, 0);
+    // 禁止 crengine 对行内图片自动 zoom-in：crengine 默认在 font_size>=32px（300 DPI 下
+    // 几乎所有字号）把行内小图强行放大 2x~3x，会把 CSS 限定的 1/4 字大小注释图标撑回整字大小。
+    props->setInt(PROP_IMG_SCALING_ZOOMIN_INLINE_MODE, 0);
+    props->setInt(PROP_IMG_SCALING_ZOOMIN_INLINE_SCALE, 1);
     // 基准字重：书里每个元素的字重都会加上 (weight - 400) 的偏移。
     props->setInt(PROP_FONT_BASE_WEIGHT, font_weight);
     view->propsApply(props);
@@ -1915,27 +1919,34 @@ extern "C" int cr_doc_page_links(const CrDoc *doc, int page, CrLinkList *out, ch
         // 纯图片脚注图标（<a class="duokan-footnote"><img .../></a>）也能命中点击热区。
         LVArray<lvRect> rects;
         link_range->getSegmentRects(rects, true);
-        const int rect_count = rects.length();
-        // 本页范围之外的链接丢掉：它们其实排在下一页。
-        if (rect_count <= 0 || rects[0].top >= page_end) {
+        // 只保留落在本页文档流范围 [page_start, page_end) 内的矩形，
+        // 避免上一页残留或下一页首行跨页链接干扰当前页热区。
+        std::vector<lvRect> page_rects;
+        page_rects.reserve(static_cast<size_t>(rects.length()));
+        for (int r = 0; r < rects.length(); r++) {
+            const lvRect &rc = rects[r];
+            if (rc.bottom <= page_start || rc.top >= page_end) {
+                continue;
+            }
+            page_rects.push_back(rc);
+        }
+        const int rect_count = static_cast<int>(page_rects.size());
+        if (rect_count <= 0) {
             std::free(item.href);
             continue;
         }
         item.rect_count = rect_count;
-        item.rects = nullptr;
-        if (rect_count > 0) {
-            item.rects = static_cast<CrRect *>(
-                    std::calloc(static_cast<size_t>(rect_count), sizeof(CrRect)));
-            if (item.rects == nullptr) {
-                std::free(item.href);
-                free_links(items, filled);
-                set_error(err, err_len, "out of memory");
-                return 5;
-            }
-            for (int r = 0; r < rect_count; r++) {
-                item.rects[r] = to_page_rect(rects[r], page_start, doc->margin_left,
-                                            doc->margin_top);
-            }
+        item.rects = static_cast<CrRect *>(
+                std::calloc(static_cast<size_t>(rect_count), sizeof(CrRect)));
+        if (item.rects == nullptr) {
+            std::free(item.href);
+            free_links(items, filled);
+            set_error(err, err_len, "out of memory");
+            return 5;
+        }
+        for (int r = 0; r < rect_count; r++) {
+            item.rects[r] = to_page_rect(page_rects[static_cast<size_t>(r)], page_start,
+                                         doc->margin_left, doc->margin_top);
         }
         // 目标：'#' 开头的是书内锚点，其余是书外 URL。
         // EPUB 的跨文件链接在解析时已经被改写成书内锚点（见
@@ -1952,7 +1963,11 @@ extern "C" int cr_doc_page_links(const CrDoc *doc, int page, CrLinkList *out, ch
                 if (item.target_xpointer == nullptr) {
                     item.target_page = -1;
                 } else {
-                    item.target_page = doc->view->getBookmarkPage(ptr);
+                    // 目标节点不可见（如 display:none 的脚注容器）时，getBookmarkPage()
+                    // 内部会退回 0（封面页）；先按 cr_doc_page_of_xpointer 同款规则校验
+                    // ptr.toPoint().y < 0，不可见目标标为 -1，防止误跳回第 0 页。
+                    const int target_page = doc->view->getBookmarkPage(ptr);
+                    item.target_page = ptr.toPoint().y < 0 ? -1 : target_page;
                 }
             }
         }

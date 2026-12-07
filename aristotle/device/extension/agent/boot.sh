@@ -57,6 +57,10 @@ HOST_MAC=02:61:72:69:73:02
 TICK=60
 GUI_GRACE=300
 
+# BusyBox 1.34 (Kindle 5.16) takes a positional duration; older builds use -t.
+timeout_seconds_option=
+case $(timeout --help 2>&1) in *'[-t '*) timeout_seconds_option=-t ;; esac
+
 log() {
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"
     # Keep the log small: one rotated copy.
@@ -95,7 +99,7 @@ net_healthy() {
 net_up() {
     # Tell volumd the USB port is for networking, so it doesn't start drive
     # mode when the cable is plugged in.
-    if ! timeout -t 3 -s KILL lipc-set-prop com.lab126.volumd useUsbForNetwork 1 2> /dev/null; then
+    if ! timeout -s KILL $timeout_seconds_option 3 lipc-set-prop com.lab126.volumd useUsbForNetwork 1 2> /dev/null; then
         log "net: volumd did not accept network mode; retrying later"
         return 1
     fi
@@ -159,7 +163,7 @@ restore_userstore() {
             log "net: drive mode did not clear; not mounting userstore"
             return 1
         fi
-        drive=$(timeout -t 1 -s KILL lipc-get-prop com.lab126.volumd driveModeState 2> /dev/null) || drive=unknown
+        drive=$(timeout -s KILL $timeout_seconds_option 1 lipc-get-prop com.lab126.volumd driveModeState 2> /dev/null) || drive=unknown
         [ "$drive" = 0 ] && break
         sleep 1
     done
@@ -229,7 +233,7 @@ gui_alive() {
 gui_bad=0
 gui_good=0
 gui_check() {
-    if [ -e "$TAKEOVER" ]; then
+    if [ -e "$TAKEOVER" ] && sh "$S/takeover.sh" owned; then
         gui_bad=0
         return
     fi
@@ -254,9 +258,8 @@ gui_check() {
     else
         log "watchdog: stock GUI dead for ${GUI_GRACE}s (cvm or Xorg missing); restarting it"
         touch "$S/gui-restarted"
-        stop lab126_gui > /dev/null 2>&1
-        sleep 5
-        start lab126_gui > /dev/null 2>&1
+        sh "$S/takeover.sh" restart-stock >> "$LOG" 2>&1 ||
+            log "watchdog: stock GUI recovery did not start all required jobs"
     fi
 }
 

@@ -9,7 +9,7 @@ use crate::jianguoyun::merge::{decide_progress, merge_book_sync, ProgressDecisio
 use crate::jianguoyun::model::{
     JianguoyunBookSync, JianguoyunConfig, JianguoyunError, RemoteEntry, SYNC_SCHEMA_VERSION,
 };
-use crate::jianguoyun::xml::{parse_propfind_response, PROPFIND_BODY};
+use crate::jianguoyun::xml::{parse_propfind_response, parse_sync_hashes_response, PROPFIND_BODY};
 use crate::sync::transport::{HttpRequest, HttpResponse, HttpTransport};
 
 /// `User-Agent` sent with every WebDAV request.
@@ -95,6 +95,43 @@ impl<T: HttpTransport> JianguoyunClient<T> {
         parse_propfind_response(&body, &target)
     }
 
+    /// List `<32-hex-hash>.json` sync record hashes under `.moyue/sync/` with
+    /// `PROPFIND Depth: 1`.
+    ///
+    /// A missing `.moyue/sync/` collection (`404`) is treated as an empty list
+    /// so accounts that have never pushed sync records still succeed.
+    pub fn list_sync_hashes(&self) -> Result<Vec<String>, JianguoyunError> {
+        let target = self.config.sync_subdir_url()?;
+        let response = match self.send(self.propfind_request(&target, "1")) {
+            Ok(response) if is_success(response.status) => response,
+            Ok(response) if response.status == 404 => return Ok(Vec::new()),
+            Ok(response) => return Err(status_error(&response)),
+            Err(JianguoyunError::NotFound) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let body = String::from_utf8_lossy(&response.body);
+        parse_sync_hashes_response(&body, &target)
+    }
+
+    /// Discover and pull every valid sync record under `.moyue/sync/`.
+    ///
+    /// A missing `.moyue/sync/` collection (`404`) yields an empty list.
+    /// Individual records that disappeared (`404`) or fail JSON/schema
+    /// validation are skipped so one bad file cannot block other books; auth,
+    /// rate-limit (`429`/`503`) and transport errors stop immediately.
+    pub fn pull_all_sync_records(&self) -> Result<Vec<JianguoyunBookSync>, JianguoyunError> {
+        let hashes = self.list_sync_hashes()?;
+        let mut records = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            match self.pull_book_sync(&hash) {
+                Ok(Some(record)) => records.push(record),
+                Ok(None) | Err(JianguoyunError::JsonParse(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(records)
+    }
+
     /// Report whether a remote path exists, using `HEAD`.
     pub fn exists(&self, rel_path: &str) -> Result<bool, JianguoyunError> {
         let url = self.config.join_remote_path(rel_path)?;
@@ -116,13 +153,13 @@ impl<T: HttpTransport> JianguoyunClient<T> {
         book_hash: &str,
     ) -> Result<Option<JianguoyunBookSync>, JianguoyunError> {
         let url = self.config.sync_file_path(book_hash)?;
-        let response = self.send(self.build_request("GET", &url, None))?;
-        if response.status == 404 {
-            return Ok(None);
-        }
-        if !is_success(response.status) {
-            return Err(status_error(&response));
-        }
+        let response = match self.send(self.build_request("GET", &url, None)) {
+            Ok(response) if is_success(response.status) => response,
+            Ok(response) if response.status == 404 => return Ok(None),
+            Ok(response) => return Err(status_error(&response)),
+            Err(JianguoyunError::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let record: JianguoyunBookSync = serde_json::from_slice(&response.body)
             .map_err(|error| JianguoyunError::JsonParse(error.to_string()))?;
         if !record.book_hash.eq_ignore_ascii_case(book_hash.trim()) {
@@ -255,8 +292,22 @@ mod tests {
     use super::*;
     use crate::jianguoyun::mock::MockServer;
     use crate::jianguoyun::model::{JianguoyunNote, JianguoyunProgress};
+    use crate::sync::transport::TransportError;
 
     const HASH: &str = "0123456789abcdef0123456789abcdef";
+
+    struct NotFoundTransport(MockServer);
+
+    impl HttpTransport for NotFoundTransport {
+        fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+            let response = self.0.send(request)?;
+            if response.status == 404 {
+                Err(TransportError::HttpStatus(404, "Not Found".into()))
+            } else {
+                Ok(response)
+            }
+        }
+    }
 
     fn progress(fraction: f64, updated_at_ms: i64, device: &str) -> JianguoyunProgress {
         JianguoyunProgress {
@@ -354,6 +405,13 @@ mod tests {
     fn pull_returns_none_for_missing_record() {
         let server = MockServer::new();
         assert!(client(&server).pull_book_sync(HASH).unwrap().is_none());
+    }
+
+    #[test]
+    fn pull_returns_none_for_transport_not_found() {
+        let server = MockServer::new();
+        let client = JianguoyunClient::new(server.config(), NotFoundTransport(server));
+        assert!(client.pull_book_sync(HASH).unwrap().is_none());
     }
 
     #[test]
@@ -630,5 +688,143 @@ mod tests {
         assert_eq!(parse_retry_after(" 90 "), Some(90));
         assert_eq!(parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
         assert_eq!(parse_retry_after("-1"), None);
+    }
+
+    #[test]
+    fn list_sync_hashes_returns_empty_when_sync_dir_is_missing() {
+        let server = MockServer::new();
+        let hashes = client(&server).list_sync_hashes().unwrap();
+        assert!(hashes.is_empty());
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "PROPFIND");
+        assert_eq!(requests[0].path, "/dav/.moyue/sync/");
+        assert_eq!(requests[0].depth.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn list_sync_hashes_discovers_only_valid_32_hex_json_records() {
+        let server = MockServer::new();
+        let hash_b = "fedcba9876543210fedcba9876543210";
+        server.add_dir(".moyue/sync");
+        server.add_dir(".moyue/sync/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json");
+        server.add_file(&format!(".moyue/sync/{hash_b}.json"), b"{}".to_vec());
+        server.add_file(&format!(".moyue/sync/{HASH}.json"), b"{}".to_vec());
+        server.add_file(".moyue/sync/short.json", b"{}".to_vec());
+        server.add_file(".moyue/sync/readme.txt", b"hi".to_vec());
+        server.add_file(".moyue/sync/.hidden.json", b"{}".to_vec());
+
+        let hashes = client(&server).list_sync_hashes().unwrap();
+        assert_eq!(hashes, vec![HASH.to_string(), hash_b.to_string()]);
+    }
+
+    #[test]
+    fn list_sync_hashes_maps_rate_limit_without_retry() {
+        let server = MockServer::new();
+        server.add_dir(".moyue/sync");
+        server.inject_status_for("PROPFIND", ".moyue/sync", 429, Some(45), 3);
+        assert_eq!(
+            client(&server).list_sync_hashes().unwrap_err(),
+            JianguoyunError::RateLimited {
+                retry_after_secs: Some(45)
+            }
+        );
+        assert_eq!(server.request_count("PROPFIND"), 1);
+    }
+
+    #[test]
+    fn pull_all_sync_records_pulls_valid_records_and_skips_corrupt_ones() {
+        let server = MockServer::new();
+        let hash_b = "fedcba9876543210fedcba9876543210";
+        let hash_bad = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let hash_future = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let rec_a = record("PHONE", 1_000, 0.35);
+        let mut rec_b = record("IPAD", 2_000, 0.90);
+        rec_b.book_hash = hash_b.to_string();
+        rec_b.title = "沙丘".to_string();
+        rec_b.remote_path = "/Books/沙丘.epub".to_string();
+
+        let mut rec_future = record("FUTURE", 3_000, 0.5);
+        rec_future.book_hash = hash_future.to_string();
+        rec_future.version = SYNC_SCHEMA_VERSION + 1;
+
+        server.add_file(
+            &format!(".moyue/sync/{HASH}.json"),
+            serde_json::to_vec(&rec_a).unwrap(),
+        );
+        server.add_file(
+            &format!(".moyue/sync/{hash_b}.json"),
+            serde_json::to_vec(&rec_b).unwrap(),
+        );
+        server.add_file(
+            &format!(".moyue/sync/{hash_bad}.json"),
+            b"{not json".to_vec(),
+        );
+        server.add_file(
+            &format!(".moyue/sync/{hash_future}.json"),
+            serde_json::to_vec(&rec_future).unwrap(),
+        );
+
+        let pulled = client(&server).pull_all_sync_records().unwrap();
+        assert_eq!(pulled, vec![rec_a, rec_b]);
+    }
+
+    #[test]
+    fn pull_all_sync_records_returns_empty_when_sync_dir_missing() {
+        let server = MockServer::new();
+        assert!(client(&server).pull_all_sync_records().unwrap().is_empty());
+        assert_eq!(server.request_count("PROPFIND"), 1);
+        assert_eq!(server.request_count("GET"), 0);
+    }
+
+    #[test]
+    fn sync_discovery_returns_empty_for_transport_not_found() {
+        let server = MockServer::new();
+        let client = JianguoyunClient::new(server.config(), NotFoundTransport(server.clone()));
+        assert!(client.list_sync_hashes().unwrap().is_empty());
+        assert!(client.pull_all_sync_records().unwrap().is_empty());
+        assert_eq!(server.request_count("GET"), 0);
+    }
+
+    #[test]
+    fn pull_all_sync_records_skips_transport_not_found_and_continues() {
+        let server = MockServer::new();
+        let missing_path = ".moyue/sync/00000000000000000000000000000000.json";
+        server.add_file(missing_path, b"{}".to_vec());
+        server.inject_status_for("GET", missing_path, 404, None, 1);
+        let expected = record("PHONE", 1_000, 0.35);
+        server.add_file(
+            &format!(".moyue/sync/{HASH}.json"),
+            serde_json::to_vec(&expected).unwrap(),
+        );
+        let client = JianguoyunClient::new(server.config(), NotFoundTransport(server.clone()));
+        assert_eq!(client.pull_all_sync_records().unwrap(), vec![expected]);
+        assert_eq!(server.request_count("GET"), 2);
+    }
+
+    #[test]
+    fn pull_all_sync_records_stops_on_rate_limit() {
+        let server = MockServer::new();
+        let hash_b = "fedcba9876543210fedcba9876543210";
+        server.add_file(
+            &format!(".moyue/sync/{HASH}.json"),
+            serde_json::to_vec(&record("PHONE", 1_000, 0.4)).unwrap(),
+        );
+        let mut rec_b = record("PHONE", 2_000, 0.8);
+        rec_b.book_hash = hash_b.to_string();
+        server.add_file(
+            &format!(".moyue/sync/{hash_b}.json"),
+            serde_json::to_vec(&rec_b).unwrap(),
+        );
+        server.inject_status("GET", 429, Some(60), 5);
+
+        assert_eq!(
+            client(&server).pull_all_sync_records().unwrap_err(),
+            JianguoyunError::RateLimited {
+                retry_after_secs: Some(60)
+            }
+        );
+        assert_eq!(server.request_count("GET"), 1);
     }
 }

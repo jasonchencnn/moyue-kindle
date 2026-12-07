@@ -24,7 +24,9 @@ use crate::notes;
 use crate::page::{Chrome, Folio, Page};
 use crate::position::{PosMap, Spine};
 use crate::richtext::RichText;
-use crate::style::{Style, Underline, UnderlineScope, UNDERLINE_GRAY};
+#[cfg(feature = "crengine")]
+use crate::style::UNDERLINE_GRAY;
+use crate::style::{Style, Underline, UnderlineScope};
 
 /// A reading position in units that outlive one layout (see
 /// [`crate::position`]): what the library index stores.
@@ -291,6 +293,14 @@ pub struct MobiConversion {
     pub posmap: Option<PosMap>,
 }
 
+impl MobiConversion {
+    fn uses_kindle_positions(&self) -> bool {
+        // Older versions opened the MOBI 7 half of a joint file, so a saved
+        // Kindle byte offset from that version cannot locate its KF8 text.
+        self.info.version < 8 || self.info.kf8_boundary.is_none()
+    }
+}
+
 /// How the book will be hyphenated.
 #[derive(Clone, Debug)]
 pub struct Hyphenation {
@@ -357,6 +367,8 @@ impl Book {
         cache_dir: Option<&Path>,
         progress: Option<&Arc<AtomicU8>>,
     ) -> Result<Book, Error> {
+        #[cfg(not(feature = "crengine"))]
+        let _ = progress;
         let detected = aristotle_library::format::sniff(path)
             .map_err(|e| format_err!("{}: {e}", path.display()))?;
         let mut kind = detected
@@ -364,21 +376,19 @@ impl Book {
             .unwrap_or_else(|| file_kind(path).unwrap_or_default());
         let mut source = path.to_path_buf();
         let mut mobi = None;
-        let is_mobi = kind == "mobi";
-        if let (true, Some(dir)) = (is_mobi, cache_dir) {
-            match crate::mobi::cached_epub(path, dir) {
-                Ok((epub, info, converted_now)) => {
-                    source = epub.clone();
-                    kind = "epub".into();
-                    mobi = Some(MobiConversion {
-                        info,
-                        posmap: crate::mobi::load_posmap(&epub),
-                        epub,
-                        converted_now,
-                    });
-                }
-                Err(e) => eprintln!("{}: {e:#}; reading it with MuPDF", path.display()),
-            }
+        if matches!(kind.as_str(), "mobi" | "azw" | "azw3") {
+            let default_cache = std::env::temp_dir().join("aristotle-cache");
+            let dir = cache_dir.unwrap_or(&default_cache);
+            let (epub, info, converted_now) = crate::mobi::cached_epub(path, dir)
+                .map_err(|e| format_err!("can't convert {}: {e:#}", path.display()))?;
+            source = epub.clone();
+            kind = "epub".into();
+            mobi = Some(MobiConversion {
+                info,
+                posmap: crate::mobi::load_posmap(&epub),
+                epub,
+                converted_now,
+            });
         }
         // The vertical engine reads the book itself: no Plato document, no
         // crengine layout, and no TXT→EPUB conversion. A book it cannot
@@ -434,7 +444,7 @@ impl Book {
             Box::new(epub)
         } else if detected.is_some() {
             let mut opener = PdfOpener::new().ok_or_else(|| format_err!("can't create MuPDF"))?;
-            if matches!(kind.as_str(), "mobi" | "azw3" | "txt") {
+            if kind == "txt" {
                 opener.load_user_stylesheet();
             }
             Box::new(opener.open(path).ok_or_else(|| {
@@ -901,7 +911,9 @@ impl Book {
     /// the page it names lays out that fragment; asking again then gives
     /// the new page, which is drawn in turn until the answer stays put.
     pub fn settled_page_of_xpointer(&mut self, xpointer: &str) -> Option<usize> {
-        let mut page = self.page_of_xpointer(xpointer)?;
+        let page = self.page_of_xpointer(xpointer)?;
+        #[cfg(feature = "crengine")]
+        let mut page = page;
         #[cfg(feature = "crengine")]
         if self.engine == Engine::Crengine && self.is_rerender_delayed() {
             for _ in 0..4 {
@@ -1356,12 +1368,18 @@ impl Book {
             |f: f32| ((f.clamp(0.0, 1.0) * len as f32) as usize).min(len.saturating_sub(1));
         match (self.engine, position) {
             (_, Position::Fraction(f)) => Some(by_fraction(*f)),
-            (Engine::Plato, Position::Spine { item, offset }) if self.mobi.is_none() => {
+            (Engine::Plato, Position::Spine { item, offset })
+                if !self
+                    .mobi
+                    .as_ref()
+                    .is_some_and(MobiConversion::uses_kindle_positions) =>
+            {
                 self.spine.as_ref()?.location(*item, *offset)
             }
             (Engine::Plato, Position::Kindle(p)) => self
                 .mobi
                 .as_ref()
+                .filter(|m| m.uses_kindle_positions())
                 .and_then(|m| m.posmap.as_ref())
                 .map(|m| m.location(*p) as usize),
             (Engine::MupdfReflow, Position::Page(i)) => Some((*i).min(len.saturating_sub(1))),
@@ -1416,9 +1434,9 @@ impl Book {
         }
         #[cfg(feature = "crengine")]
         if self.engine == Engine::Crengine {
-            // A MOBI book read through its converted EPUB has no position
-            // map, so its progress is a share of the book.
-            if self.mobi.is_some() {
+            // Legacy MOBI 7 progress uses a share of the book. KF8 can
+            // save XPointers into its cached EPUB, just like a native EPUB.
+            if self.mobi.as_ref().is_some_and(|mobi| mobi.info.version < 8) {
                 return Position::Fraction(location as f32 / self.len().max(1) as f32);
             }
             return match self
@@ -1432,9 +1450,10 @@ impl Book {
         }
         match self.engine {
             Engine::Plato => {
-                if let Some(map) = self.mobi.as_ref().and_then(|m| m.posmap.as_ref()) {
+                let mobi = self.mobi.as_ref().filter(|m| m.uses_kindle_positions());
+                if let Some(map) = mobi.and_then(|m| m.posmap.as_ref()) {
                     Position::Kindle(map.position_at_or_after(location as u64))
-                } else if let (None, Some(spine)) = (&self.mobi, &self.spine) {
+                } else if let (None, Some(spine)) = (mobi, &self.spine) {
                     let (item, offset) = spine.coordinates(location);
                     Position::Spine { item, offset }
                 } else {
@@ -1833,6 +1852,8 @@ impl Book {
         start: &Position,
         end: &Position,
     ) -> Option<Mark> {
+        #[cfg(not(feature = "crengine"))]
+        let _ = id;
         match self.engine {
             Engine::Plato => {
                 let s = self.location_of(start)?;

@@ -2,9 +2,8 @@
 //! System facts for the settings screen: storage, memory, firmware, local
 //! time, and the USB mode of the device agent.
 //!
-//! Everything here is read-only except [`set_usb_mode`] and [`net_allow`],
-//! which ask the agent (`device/extension/agent/`) through its own
-//! `aristotlectl`, the same command a developer runs over SSH.
+//! USB and network policy changes go through the device agent's
+//! `aristotlectl`. Power operations request an orderly system stop.
 
 use std::fs;
 use std::io;
@@ -362,6 +361,30 @@ pub fn reboot_device() -> io::Result<()> {
     }
 }
 
+/// Request an orderly shutdown through the device's poweroff utility.
+/// Callers should persist application state and obtain confirmation first.
+/// Returns an error if the utility cannot run or rejects the request.
+pub fn poweroff_device() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = Command::new("/sbin/poweroff")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("poweroff: {status}")))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "poweroff is only available on Linux devices",
+    ))
+}
+
 /// How the USB port is used, as the device agent keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsbMode {
@@ -469,6 +492,15 @@ pub fn net_allow(add: bool, entry: &str, feature: &str) -> io::Result<String> {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn poweroff_is_unsupported_on_non_linux_hosts() {
+        assert_eq!(
+            poweroff_device().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+
     fn tzif_one_type(gmtoff: i32, footer: &[u8]) -> Vec<u8> {
         let header = |out: &mut Vec<u8>| {
             out.extend_from_slice(b"TZif2");
@@ -561,7 +593,7 @@ mod tests {
         );
         assert_eq!(
             format_utc_datetime(1_795_402_510).as_deref(),
-            Some("2026-11-24 02:55:10")
+            Some("2026-11-23 02:55:10")
         );
     }
 

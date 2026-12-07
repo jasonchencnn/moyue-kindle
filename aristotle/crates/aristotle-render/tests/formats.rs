@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use aristotle_library::format::{sniff, Format};
 use aristotle_render::book::{Book, Engine, Position};
+use aristotle_render::page::Chrome;
 use aristotle_render::style::Style;
 use plato_core::png::{BitDepth, ColorType, Encoder};
 use zip::write::SimpleFileOptions;
@@ -317,4 +318,166 @@ fn cbz_fixed_layout_fullscreen_autocrop_spread_split_and_night_images() {
         dark_after > dark_before * 2,
         "auto-crop should enlarge the dark content area: before={dark_before}, after={dark_after}"
     );
+}
+
+fn azw3_fixture(joint: bool) -> Vec<u8> {
+    fn header(version: u32, len: usize) -> Vec<u8> {
+        let mut header = vec![0; 16 + 0x108];
+        header[0..2].copy_from_slice(&1u16.to_be_bytes());
+        header[4..8].copy_from_slice(&(len as u32).to_be_bytes());
+        header[8..10].copy_from_slice(&1u16.to_be_bytes());
+        header[16..20].copy_from_slice(b"MOBI");
+        header[20..24].copy_from_slice(&0x108u32.to_be_bytes());
+        header[28..32].copy_from_slice(&65001u32.to_be_bytes());
+        header[36..40].copy_from_slice(&version.to_be_bytes());
+        header
+    }
+
+    let first = format!(
+        "<html><head><link href=\"kindle:flow:0002?mime=text/css\" rel=\"stylesheet\"/></head>\
+         <body><h1>Coral shore</h1>{}</body></html>",
+        "<p>Coral grows slowly, hidden in the shallows beyond the shore.</p>".repeat(40),
+    );
+    let second = format!(
+        "<html><body><h1>Granite ridge</h1>{}</body></html>",
+        "<p>Granite holds the heat of the sun above the sheltered bay.</p>".repeat(40),
+    );
+    let css = "h1 { margin: 0; }";
+    let text = format!("{first}{second}{css}");
+    let mut kf8 = header(8, text.len());
+    kf8[0xc0..0xc4].copy_from_slice(&2u32.to_be_bytes());
+    kf8[0xc4..0xc8].copy_from_slice(&3u32.to_be_bytes());
+    let mut fdst = b"FDST".to_vec();
+    let css_start = first.len() + second.len();
+    for value in [
+        12,
+        3,
+        0,
+        first.len(),
+        first.len(),
+        css_start,
+        css_start,
+        text.len(),
+    ] {
+        fdst.extend_from_slice(&(value as u32).to_be_bytes());
+    }
+
+    let legacy_text = b"<html><body>Legacy placeholder.</body></html>";
+    let mut legacy = header(6, legacy_text.len());
+    legacy[128..132].copy_from_slice(&0x40u32.to_be_bytes());
+    legacy.extend_from_slice(b"EXTH");
+    for value in [24u32, 1, 121, 12, 3] {
+        legacy.extend_from_slice(&value.to_be_bytes());
+    }
+    let mut records: Vec<&[u8]> = Vec::new();
+    if joint {
+        records.extend([legacy.as_slice(), legacy_text, b"BOUNDARY"]);
+    }
+    records.extend([kf8.as_slice(), text.as_bytes(), &fdst]);
+    let mut file = vec![0; 78 + 8 * records.len() + 2];
+    file[60..68].copy_from_slice(b"BOOKMOBI");
+    file[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+    for (n, record) in records.iter().enumerate() {
+        let offset = (file.len() as u32).to_be_bytes();
+        file[78 + 8 * n..82 + 8 * n].copy_from_slice(&offset);
+        file.extend_from_slice(record);
+    }
+    file
+}
+
+#[test]
+fn kf8_only_and_joint_azw3_render_visible_pages_and_follow_the_toc() {
+    let Some(scratch) = scratch() else {
+        return;
+    };
+    let style = Style::pw4();
+    for (name, joint) in [
+        ("pure.azw3", false),
+        ("joint.azw3", true),
+        ("joint.azw", true),
+    ] {
+        let path = scratch.0.join(name);
+        std::fs::write(&path, azw3_fixture(joint)).unwrap();
+        let mut book = Book::open(&path, &style, Some(&scratch.0)).unwrap();
+        let engine = if aristotle_render::book::epub_engine_is_crengine() {
+            Engine::Crengine
+        } else {
+            Engine::Plato
+        };
+        assert_eq!(book.engine(), engine);
+        let conversion = book.mobi().unwrap();
+        assert_eq!(conversion.info.version, 8);
+        assert_eq!(conversion.info.kf8_boundary.is_some(), joint);
+        assert!(!conversion.posmap.as_ref().unwrap().anchors.is_empty());
+        assert!(book.paginate() >= 2);
+        assert_eq!(book.toc_items().len(), 2);
+        let first = book.page_start(0).unwrap();
+        let next = book.next_page(first).unwrap();
+        let second = book.toc_page(1).unwrap();
+        assert!(first < next && next < second);
+        let mut chrome = Chrome::load(&style).unwrap();
+        let (top, height) = style.body();
+        for location in [first, next, second] {
+            let page = book.render_location(location, &mut chrome).unwrap();
+            let ink = page
+                .data
+                .chunks_exact(page.stride)
+                .skip(top as usize)
+                .take(height as usize)
+                .flat_map(|row| &row[..style.width as usize])
+                .filter(|&&p| p < 160)
+                .count();
+            assert!(
+                ink > 1000,
+                "{name} at {location} has only {ink} dark pixels"
+            );
+        }
+        assert!(book.words(first).iter().any(|w| w.text == "Coral"));
+        assert!(book.words(second).iter().any(|w| w.text == "Granite"));
+        let position = book.position_at(next);
+        if joint && engine == Engine::Plato {
+            assert!(matches!(position, Position::Spine { .. }));
+            assert_eq!(book.location_of(&Position::Kindle(512)), None);
+        }
+        let mut reopened = Book::open(&path, &style, Some(&scratch.0)).unwrap();
+        let anchor = reopened.settled_location_of(&position).unwrap();
+        assert_eq!(reopened.page_start(anchor), Some(next));
+    }
+}
+
+#[test]
+fn kf8_vertical_style_renders_with_or_without_a_cjk_font() {
+    let Some(scratch) = scratch() else {
+        return;
+    };
+    let path = scratch.0.join("vertical.azw3");
+    std::fs::write(&path, azw3_fixture(true)).unwrap();
+    let mut style = Style::pw4();
+    style.writing_mode = aristotle_render::style::WritingMode::VerticalRtl;
+    let expected = if aristotle_render::vertical::has_font(&style) {
+        Engine::Vertical
+    } else if aristotle_render::book::epub_engine_is_crengine() {
+        Engine::Crengine
+    } else {
+        Engine::Plato
+    };
+    let mut book = Book::open(&path, &style, Some(&scratch.0)).unwrap();
+    assert_eq!(book.engine(), expected);
+    assert!(book.mobi().is_some());
+    let first = book.page_start(0).unwrap();
+    let next = book.next_page(first).unwrap();
+    let mut chrome = Chrome::load(&style).unwrap();
+    let (top, height) = style.body();
+    for location in [first, next] {
+        let page = book.render_location(location, &mut chrome).unwrap();
+        let ink = page
+            .data
+            .chunks_exact(page.stride)
+            .skip(top as usize)
+            .take(height as usize)
+            .flat_map(|row| &row[..style.width as usize])
+            .filter(|&&p| p < 160)
+            .count();
+        assert!(ink > 1000, "page {location} has only {ink} dark pixels");
+    }
 }

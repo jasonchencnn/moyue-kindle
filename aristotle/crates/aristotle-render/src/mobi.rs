@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! MOBI (Mobipocket 7) books, converted to EPUB so Plato's own engine lays
-//! them out.
+//! MOBI and KF8 books, converted to EPUB for the reflow engines.
 //!
 //! Plato reads MOBI through MuPDF, whose HTML layout has no hyphenation
 //! patterns for Polish, ignores our font and justifies poorly. Converting the
@@ -14,10 +13,8 @@
 //! paragraph attributes, and the HTML-isms Plato's XML parser can't take
 //! (void elements, unquoted attributes, unclosed paragraphs).
 //!
-//! Not handled, so [`crate::book::Book`] falls back to MuPDF: DRM,
-//! HUFF/CDIC compression (Amazon store books), KF8-only files (AZW3). Joint
-//! MOBI/KF8 files use their MOBI 7 part. Not converted yet: the table of
-//! contents (NCX index).
+//! KF8 reconstruction is implemented in `kf8`. Encrypted books and
+//! HUFF/CDIC compression are rejected by the converter.
 //!
 //! `filepos` links (`<a filepos=12345>`, a byte offset into the text: how
 //! MOBI books link footnotes and their back links) become EPUB links: an
@@ -37,13 +34,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::position::PosMap;
+use crate::{kf8, position::PosMap};
 use plato_core::anyhow::{bail, format_err, Context, Error};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 /// Bump when the conversion output changes, to invalidate cached EPUBs.
-const CONVERTER_VERSION: u32 = 3;
+const CONVERTER_VERSION: u32 = 4;
 
 const COMPRESSION_NONE: u16 = 1;
 const COMPRESSION_PALMDOC: u16 = 2;
@@ -58,26 +55,27 @@ pub struct MobiInfo {
     pub compression: u16,
     pub encoding: u32,
     pub version: u32,
-    /// Uncompressed MOBI 7 text bytes declared by the PalmDOC header.
+    /// Uncompressed text bytes of the selected part declared by the PalmDOC header.
     pub text_length: u32,
     pub encrypted: bool,
     /// Record index where a KF8 part starts, in joint MOBI/KF8 files.
     pub kf8_boundary: Option<u32>,
 }
 
-/// A decoded MOBI 7 book.
+/// A decoded MOBI or KF8 book.
 pub struct Mobi {
     pub info: MobiInfo,
+    /// Decoded HTML for MOBI 7, or reconstructed XHTML chapters for KF8.
     pub html: String,
     /// (recindex, extension, bytes)
     pub images: Vec<(u32, &'static str, Vec<u8>)>,
 }
 
-fn u16_at(b: &[u8], off: usize) -> Option<u16> {
+pub(super) fn u16_at(b: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_be_bytes(b.get(off..off + 2)?.try_into().ok()?))
 }
 
-fn u32_at(b: &[u8], off: usize) -> Option<u32> {
+pub(super) fn u32_at(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_be_bytes(b.get(off..off + 4)?.try_into().ok()?))
 }
 
@@ -155,7 +153,7 @@ pub fn trailing_size(rec: &[u8], flags: u16) -> usize {
                     break;
                 }
             }
-            num += value;
+            num = num.saturating_add(value).min(rec.len());
         }
         bits >>= 1;
     }
@@ -184,12 +182,15 @@ fn cp1252(b: u8) -> char {
 /// EXTH 524 is missing.
 fn locale_language(locale: u32) -> Option<&'static str> {
     Some(match locale & 0xff {
+        0x04 => "zh",
         0x05 => "cs",
         0x07 => "de",
         0x09 => "en",
         0x0a => "es",
         0x0c => "fr",
         0x10 => "it",
+        0x11 => "ja",
+        0x12 => "ko",
         0x15 => "pl",
         0x16 => "pt",
         0x19 => "ru",
@@ -220,114 +221,258 @@ pub fn parse(data: &[u8]) -> Result<Mobi, Error> {
 /// Parse a MOBI file; without `text`, only the headers (the returned book
 /// has no text and no images).
 pub fn parse_with(data: &[u8], text: bool) -> Result<Mobi, Error> {
-    if data.get(60..68) != Some(b"BOOKMOBI".as_slice()) {
-        bail!("not a Mobipocket book");
+    let (mut mobi, kf8) = parse_parts(data, text)?;
+    if let Some(kf8) = kf8 {
+        mobi.html = kf8.into_html();
     }
-    let recs = records(data)?;
-    let r0 = *recs.first().ok_or_else(|| format_err!("no records"))?;
+    Ok(mobi)
+}
+
+struct Header {
+    info: MobiInfo,
+    text_records: usize,
+    extra_flags: u16,
+    first_image: Option<usize>,
+}
+
+fn header(record: &[u8]) -> Result<Header, Error> {
     let short = || format_err!("truncated MOBI header");
     let mut info = MobiInfo {
-        compression: u16_at(r0, 0).ok_or_else(short)?,
-        text_length: u32_at(r0, 4).ok_or_else(short)?,
-        encrypted: u16_at(r0, 12).ok_or_else(short)? != 0,
+        compression: u16_at(record, 0).ok_or_else(short)?,
+        text_length: u32_at(record, 4).ok_or_else(short)?,
+        encrypted: u16_at(record, 12).ok_or_else(short)? != 0,
         encoding: 1252,
         ..Default::default()
     };
-    let text_length = info.text_length as usize;
-    let text_records = u16_at(r0, 8).ok_or_else(short)? as usize;
-    let (mut extra_flags, mut first_image) = (0u16, None);
-    if r0.get(16..20) == Some(b"MOBI".as_slice()) {
-        let header_len = u32_at(r0, 20).ok_or_else(short)? as usize;
-        info.encoding = u32_at(r0, 28).ok_or_else(short)?;
-        info.version = u32_at(r0, 36).unwrap_or(0);
-        if let (Some(off), Some(len)) = (u32_at(r0, 84), u32_at(r0, 88)) {
-            info.title = r0
-                .get(off as usize..(off + len) as usize)
-                .map(|b| String::from_utf8_lossy(b).into_owned());
+    let text_records = u16_at(record, 8).ok_or_else(short)? as usize;
+    let (mut extra_flags, mut first_image) = (0, None);
+    if record.get(16..20) == Some(b"MOBI") {
+        let header_len = u32_at(record, 20).ok_or_else(short)? as usize;
+        let end = 16usize.checked_add(header_len).ok_or_else(short)?;
+        let fields = record.get(..end).ok_or_else(short)?;
+        info.encoding = u32_at(fields, 28).ok_or_else(short)?;
+        info.version = u32_at(fields, 36).unwrap_or(0);
+        if let (Some(off), Some(len)) = (u32_at(fields, 84), u32_at(fields, 88)) {
+            let off = off as usize;
+            info.title = off
+                .checked_add(len as usize)
+                .and_then(|end| record.get(off..end))
+                .filter(|b| !b.is_empty())
+                .map(|b| decode(b, info.encoding));
         }
-        info.language = u32_at(r0, 92).and_then(locale_language).map(String::from);
-        first_image = u32_at(r0, 108).filter(|&i| i != 0xffff_ffff && i != 0);
-        if header_len >= 0xe4 {
-            extra_flags = u16_at(r0, 0xf2).unwrap_or(0);
+        first_image = u32_at(fields, 108)
+            .filter(|&i| i != 0 && i != u32::MAX)
+            .map(|i| i as usize);
+        extra_flags = u16_at(fields, 0xf2).unwrap_or(0);
+        if u32_at(fields, 128).unwrap_or(0) & 0x40 != 0 {
+            parse_exth(&record[end..], &mut info);
         }
-        let exth_flags = u32_at(r0, 128).unwrap_or(0);
-        if exth_flags & 0x40 != 0 {
-            parse_exth(r0.get(16 + header_len..).unwrap_or(&[]), &mut info);
-        }
-    }
-    if info.encrypted {
-        bail!("DRM-protected MOBI");
-    }
-    if info.version >= 8 {
-        bail!("KF8-only book (AZW3), not MOBI 7");
-    }
-    if !text {
-        return Ok(Mobi {
-            info,
-            html: String::new(),
-            images: Vec::new(),
+        info.language = info.language.or_else(|| {
+            u32_at(fields, 92)
+                .and_then(locale_language)
+                .map(String::from)
         });
     }
+    Ok(Header {
+        info,
+        text_records,
+        extra_flags,
+        first_image,
+    })
+}
 
-    let mut raw = Vec::with_capacity(text_length);
-    for rec in recs.iter().skip(1).take(text_records) {
-        let body = &rec[..rec.len() - trailing_size(rec, extra_flags)];
-        match info.compression {
-            COMPRESSION_NONE => raw.extend_from_slice(body),
-            COMPRESSION_PALMDOC => palmdoc_decompress(body, &mut raw),
-            COMPRESSION_HUFFCDIC => bail!("HUFF/CDIC compression (store books) is not supported"),
-            other => bail!("unknown MOBI compression {other}"),
-        }
-    }
-    raw.truncate(text_length);
-    let html = if info.encoding == 65001 {
-        String::from_utf8_lossy(&raw).into_owned()
+pub(super) fn decode(bytes: &[u8], encoding: u32) -> String {
+    if encoding == 65001 {
+        String::from_utf8_lossy(bytes).into_owned()
     } else {
-        raw.iter().map(|&b| cp1252(b)).collect()
-    };
+        bytes.iter().map(|&b| cp1252(b)).collect()
+    }
+}
 
-    let mut images = Vec::new();
-    if let Some(first) = first_image {
-        let last = info.kf8_boundary.map_or(recs.len(), |b| b as usize);
-        for (i, rec) in recs.iter().enumerate().take(last).skip(first as usize) {
-            if let Some(ext) = image_extension(rec) {
-                images.push((i as u32 - first + 1, ext, rec.to_vec()));
-            }
+fn is_kf8_header(record: &[u8]) -> bool {
+    record.get(16..20) == Some(b"MOBI") && u32_at(record, 36).is_some_and(|v| v >= 8)
+}
+
+fn kf8_header_index(
+    boundary: Option<u32>,
+    mut record: impl FnMut(usize) -> Option<bool>,
+) -> Option<usize> {
+    let index = boundary.filter(|&n| n > 0)? as usize;
+    match record(index) {
+        Some(true) => Some(index),
+        Some(false) if record(index + 1) == Some(true) => Some(index + 1),
+        _ => None,
+    }
+}
+
+fn selected_header(first: Header, joint: Option<&[u8]>) -> Result<Header, Error> {
+    let mut selected = match joint {
+        Some(record) => {
+            let mut kf8 = header(record)?;
+            kf8.info.kf8_boundary = first.info.kf8_boundary;
+            kf8.info.title = kf8.info.title.or(first.info.title);
+            kf8.info.author = kf8.info.author.or(first.info.author);
+            kf8.info.language = kf8.info.language.or(first.info.language);
+            kf8
+        }
+        None => first,
+    };
+    if selected.info.encrypted {
+        bail!("DRM-protected MOBI/KF8 book");
+    }
+    // Some test and older files carry a boundary field with no KF8 header.
+    if selected.info.version >= 8 {
+        selected.info.kf8_boundary = selected.info.kf8_boundary.filter(|&i| i > 0);
+    }
+    Ok(selected)
+}
+
+fn parse_parts(data: &[u8], text: bool) -> Result<(Mobi, Option<kf8::Content>), Error> {
+    let palm_text = data.get(60..68) == Some(b"TEXtREAd");
+    if !palm_text && data.get(60..68) != Some(b"BOOKMOBI") {
+        bail!("not a Mobipocket book");
+    }
+    let recs = records(data)?;
+    let first = header(recs.first().ok_or_else(|| format_err!("no records"))?)?;
+    let joint = if first.info.version < 8 {
+        kf8_header_index(first.info.kf8_boundary, |i| match recs.get(i)? {
+            r if is_kf8_header(r) => Some(true),
+            r if r.starts_with(b"BOUNDARY") => Some(false),
+            _ => None,
+        })
+    } else {
+        None
+    };
+    let shared_images = first.first_image;
+    let selected = selected_header(first, joint.map(|i| recs[i]))?;
+    let Header {
+        info,
+        text_records,
+        extra_flags,
+        first_image,
+    } = selected;
+    let mut mobi = Mobi {
+        info,
+        html: String::new(),
+        images: Vec::new(),
+    };
+    if !text {
+        return Ok((mobi, None));
+    }
+    match mobi.info.compression {
+        COMPRESSION_NONE | COMPRESSION_PALMDOC => {}
+        COMPRESSION_HUFFCDIC => bail!("HUFF/CDIC compression is not supported"),
+        other => bail!("unknown MOBI compression {other}"),
+    }
+    let start = joint.unwrap_or(0);
+    let last = start + 1 + text_records;
+    let mut raw = Vec::new();
+    for rec in recs
+        .get(start + 1..last)
+        .ok_or_else(|| format_err!("truncated MOBI text records"))?
+    {
+        let body = &rec[..rec.len() - trailing_size(rec, extra_flags)];
+        if mobi.info.compression == COMPRESSION_NONE {
+            raw.extend_from_slice(body);
+        } else {
+            palmdoc_decompress(body, &mut raw);
         }
     }
-    Ok(Mobi { info, html, images })
+    raw.truncate(mobi.info.text_length as usize);
+
+    if let Some(start) = joint {
+        // Hybrid books can share the resources stored before BOUNDARY.
+        if let Some(first) = shared_images {
+            extract_images(&recs, first, start, &mut mobi.images);
+        }
+    }
+    let end = if joint.is_none() && mobi.info.version < 8 {
+        mobi.info
+            .kf8_boundary
+            .filter(|&n| n > 0)
+            .map_or(recs.len(), |n| n as usize)
+    } else {
+        recs.len()
+    };
+    let first = first_image
+        .map(|i| i.saturating_add(start))
+        .filter(|&i| i >= last);
+    if let Some(first) =
+        first.or_else(|| (mobi.info.version >= 8 && mobi.images.is_empty()).then_some(last))
+    {
+        extract_images(&recs, first, end, &mut mobi.images);
+    }
+
+    let kf8 = if mobi.info.version >= 8 {
+        Some(kf8::parse(&recs[start..], &raw, &mobi)?)
+    } else {
+        let decoded = decode(&raw, mobi.info.encoding);
+        mobi.html = if palm_text {
+            format!("<pre>{}</pre>", xml_text(&decoded))
+        } else {
+            decoded
+        };
+        None
+    };
+    Ok((mobi, kf8))
+}
+
+fn extract_images(
+    recs: &[&[u8]],
+    first: usize,
+    end: usize,
+    images: &mut Vec<(u32, &'static str, Vec<u8>)>,
+) {
+    let mut new = Vec::new();
+    for (i, rec) in recs.iter().enumerate().take(end).skip(first) {
+        if let Some(ext) = image_extension(rec) {
+            new.push(((i - first + 1) as u32, ext, rec.to_vec()));
+        }
+    }
+    // The KF8 resource block, when present, takes precedence over shared images.
+    images.retain(|(id, _, _)| new.binary_search_by_key(id, |r| r.0).is_err());
+    images.extend(new);
 }
 
 fn parse_exth(exth: &[u8], info: &mut MobiInfo) {
-    if exth.get(0..4) != Some(b"EXTH".as_slice()) {
+    if exth.get(0..4) != Some(b"EXTH") {
         return;
     }
+    let end = u32_at(exth, 4).unwrap_or(0) as usize;
+    let Some(exth) = exth.get(..end) else { return };
     let count = u32_at(exth, 8).unwrap_or(0);
     let mut off = 12;
     for _ in 0..count {
         let (Some(kind), Some(len)) = (u32_at(exth, off), u32_at(exth, off + 4)) else {
             break;
         };
-        let Some(value) = exth.get(off + 8..off + len as usize) else {
+        let Some(end) = off.checked_add(len as usize) else {
             break;
         };
-        let text = || String::from_utf8_lossy(value).trim().to_string();
+        let Some(value) = exth.get(off + 8..end) else {
+            break;
+        };
+        let text = || {
+            let value = decode(value, info.encoding);
+            let value = value.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+            (!value.is_empty()).then(|| value.to_owned())
+        };
         match kind {
-            100 => info.author = Some(text()),
-            503 => info.title = Some(text()),
-            524 => info.language = Some(text()).filter(|l| !l.is_empty()),
+            100 => info.author = text(),
+            503 => info.title = text().or(info.title.take()),
+            524 => info.language = text(),
             121 => info.kf8_boundary = u32_at(value, 0).filter(|&i| i != u32::MAX),
             _ => {}
         }
-        off += len.max(8) as usize;
+        off = end;
     }
 }
 
-const VOID: &[&str] = &[
+pub(super) const VOID: &[&str] = &[
     "br", "hr", "img", "meta", "link", "input", "col", "area", "base", "wbr", "param", "source",
 ];
 /// Elements that end an open `<p>`, as in HTML.
-const CLOSES_P: &[&str] = &[
+pub(super) const CLOSES_P: &[&str] = &[
     "p",
     "div",
     "h1",
@@ -344,7 +489,7 @@ const CLOSES_P: &[&str] = &[
     "hr",
 ];
 
-fn escape_attr(v: &str) -> String {
+pub(super) fn escape_attr(v: &str) -> String {
     v.replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
@@ -438,7 +583,7 @@ pub fn chapters(html: &str, images: &[(u32, &'static str, Vec<u8>)]) -> Vec<Stri
 }
 
 /// The name of chapter `n`'s file in the EPUB.
-fn chapter_file(n: usize) -> String {
+pub(super) fn chapter_file(n: usize) -> String {
     format!("ch{n:04}.xhtml")
 }
 
@@ -694,7 +839,7 @@ pub fn chapters_mapped(
     (out, maps)
 }
 
-fn xml_text(s: &str) -> String {
+pub(super) fn xml_text(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;")
 }
 
@@ -708,20 +853,29 @@ const MOBI_CSS: &str = "p { margin: 0; text-indent: 1.5em; }\n\
 /// (byte offsets into the uncompressed text, the stock reader's unit) to
 /// Plato locations in the EPUB.
 pub fn write_epub(mobi: &Mobi, path: &Path) -> Result<PosMap, Error> {
-    let lang = mobi.info.language.clone().unwrap_or_else(|| "en".into());
-    let title = mobi.info.title.clone().unwrap_or_else(|| "Untitled".into());
-    // The html is the MOBI text decoded: UTF-8 books keep their byte
-    // offsets, CP1252 books turned every byte into one char.
-    let utf8 = mobi.info.encoding == 65001;
-    let (chapters, maps) = chapters_mapped(&mobi.html, &mobi.images, utf8);
+    if mobi.info.version >= 8 {
+        return write_package(mobi, path, Some(kf8::from_html(mobi)?));
+    }
+    write_package(mobi, path, None)
+}
+
+fn write_package(mobi: &Mobi, path: &Path, kf8: Option<kf8::Content>) -> Result<PosMap, Error> {
+    let lang = mobi.info.language.as_deref().unwrap_or("en");
+    let title = mobi.info.title.as_deref().unwrap_or("Untitled");
+    let mut legacy_chapters = Vec::new();
+    let mut legacy_maps = Vec::new();
+    if kf8.is_none() {
+        (legacy_chapters, legacy_maps) =
+            chapters_mapped(&mobi.html, &mobi.images, mobi.info.encoding == 65001);
+    }
     let (mut seen_bytes, mut seen_chars) = (0usize, 0usize);
-    let mut raw_offset = |html_offset: usize| -> u64 {
-        if utf8 {
-            return html_offset as u64;
+    let mut raw_offset = |html_offset: usize| -> usize {
+        if mobi.info.encoding == 65001 {
+            return html_offset;
         }
         seen_chars += mobi.html[seen_bytes..html_offset].chars().count();
         seen_bytes = html_offset;
-        seen_chars as u64
+        seen_chars
     };
     let mut posmap = PosMap::default();
     // Plato's location of a byte in spine item n is the sum of the sizes of
@@ -741,31 +895,58 @@ pub fn write_epub(mobi: &Mobi, path: &Path) -> Result<PosMap, Error> {
           <rootfile full-path=\"content.opf\" media-type=\"application/oebps-package+xml\"/>\
           </rootfiles></container>\n",
     )?;
-    zip.start_file("mobi.css", opts)?;
-    zip.write_all(MOBI_CSS.as_bytes())?;
-
-    let mut manifest =
-        String::from("<item id=\"css\" href=\"mobi.css\" media-type=\"text/css\"/>\n");
+    let mut manifest = String::new();
     let mut spine = String::new();
-    for (n, (body, map)) in chapters.iter().zip(&maps).enumerate() {
+    if let Some(kf8) = &kf8 {
+        for (n, resource) in kf8.resources.iter().enumerate() {
+            zip.start_file(&resource.path, opts)?;
+            zip.write_all(resource.data.as_bytes())?;
+            manifest.push_str(&format!(
+                "<item id=\"r{n}\" href=\"{}\" media-type=\"{}\"/>\n",
+                resource.path, resource.mime
+            ));
+        }
+        write_ncx(&mut zip, opts, title, &kf8.toc)?;
+        manifest.push_str(
+            "<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>\n",
+        );
+    } else {
+        zip.start_file("mobi.css", opts)?;
+        zip.write_all(MOBI_CSS.as_bytes())?;
+        manifest.push_str("<item id=\"css\" href=\"mobi.css\" media-type=\"text/css\"/>\n");
+    }
+    let count = kf8
+        .as_ref()
+        .map_or(legacy_chapters.len(), |kf8| kf8.chapters.len());
+    for n in 0..count {
         let name = chapter_file(n);
         zip.start_file(&name, opts)?;
-        let head = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-             <html xmlns=\"http://www.w3.org/1999/xhtml\" xml:lang=\"{l}\" lang=\"{l}\"><head>\
-             <title>{t}</title><link rel=\"stylesheet\" type=\"text/css\" href=\"mobi.css\"/>\
-             </head><body>",
-            l = escape_attr(&lang),
-            t = xml_text(&title),
-        );
-        const TAIL: &str = "</body></html>\n";
-        zip.write_all(head.as_bytes())?;
-        zip.write_all(body.as_bytes())?;
-        zip.write_all(TAIL.as_bytes())?;
-        for &(src, out) in map {
-            posmap.push(raw_offset(src), location + (head.len() + out) as u64);
+        if let Some(kf8) = &kf8 {
+            let chapter = &kf8.chapters[n];
+            zip.write_all(chapter.markup.as_bytes())?;
+            for &(source, output) in &chapter.positions {
+                posmap.push(source as u64, location + output as u64);
+            }
+            location += chapter.markup.len() as u64;
+        } else {
+            let body = &legacy_chapters[n];
+            let head = format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+                 <html xmlns=\"http://www.w3.org/1999/xhtml\" xml:lang=\"{l}\" lang=\"{l}\"><head>\
+                 <title>{t}</title><link rel=\"stylesheet\" type=\"text/css\" href=\"mobi.css\"/>\
+                 </head><body>",
+                l = escape_attr(lang),
+                t = xml_text(title),
+            );
+            const TAIL: &str = "</body></html>\n";
+            zip.write_all(head.as_bytes())?;
+            zip.write_all(body.as_bytes())?;
+            zip.write_all(TAIL.as_bytes())?;
+            for &(src, out) in &legacy_maps[n] {
+                posmap.push(raw_offset(src) as u64, location + (head.len() + out) as u64);
+            }
+            location += (head.len() + body.len() + TAIL.len()) as u64;
         }
-        location += (head.len() + body.len() + TAIL.len()) as u64;
         manifest.push_str(&format!(
             "<item id=\"c{n}\" href=\"{name}\" media-type=\"application/xhtml+xml\"/>\n"
         ));
@@ -793,13 +974,53 @@ pub fn write_epub(mobi: &Mobi, path: &Path) -> Result<PosMap, Error> {
          <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n\
          <dc:identifier id=\"id\">aristotle-mobi</dc:identifier>\n\
          <dc:title>{t}</dc:title>\n<dc:creator>{a}</dc:creator>\n<dc:language>{l}</dc:language>\n\
-         </metadata>\n<manifest>\n{manifest}</manifest>\n<spine>\n{spine}</spine>\n</package>\n",
-        t = xml_text(&title),
+         </metadata>\n<manifest>\n{manifest}</manifest>\n<spine{toc_attr}>\n{spine}</spine>\n</package>\n",
+        t = xml_text(title),
         a = xml_text(mobi.info.author.as_deref().unwrap_or("")),
-        l = xml_text(&lang),
+        l = xml_text(lang),
+        toc_attr = if kf8.is_some() { " toc=\"ncx\"" } else { "" },
     )?;
     zip.finish()?;
     Ok(posmap)
+}
+
+fn write_ncx(
+    zip: &mut ZipWriter<File>,
+    opts: SimpleFileOptions,
+    title: &str,
+    entries: &[kf8::TocEntry],
+) -> Result<(), Error> {
+    zip.start_file("toc.ncx", opts)?;
+    write!(
+        zip,
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\"><head>\
+         <meta name=\"dtb:uid\" content=\"aristotle-mobi\"/></head>\
+         <docTitle><text>{}</text></docTitle><navMap>",
+        xml_text(title)
+    )?;
+    let mut open = 0;
+    for (index, entry) in entries.iter().enumerate() {
+        let depth = entry.depth.min(open);
+        while open > depth {
+            zip.write_all(b"</navPoint>")?;
+            open -= 1;
+        }
+        let n = index + 1;
+        write!(
+            zip,
+            "<navPoint id=\"p{n}\" playOrder=\"{n}\"><navLabel><text>{}</text></navLabel>\
+            <content src=\"{}\"/>",
+            xml_text(&entry.label),
+            escape_attr(&entry.href)
+        )?;
+        open += 1;
+    }
+    for _ in 0..open {
+        zip.write_all(b"</navPoint>")?;
+    }
+    zip.write_all(b"</navMap></ncx>")?;
+    Ok(())
 }
 
 /// Where the position map of a cached EPUB is kept.
@@ -836,6 +1057,48 @@ fn read_head(src: &Path) -> std::io::Result<Vec<u8>> {
     Ok(head)
 }
 
+fn read_cached_info(src: &Path) -> Result<MobiInfo, Error> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let head = read_head(src)?;
+    if !matches!(head.get(60..68), Some(b"BOOKMOBI" | b"TEXtREAd")) {
+        bail!("not a Mobipocket book");
+    }
+    let offsets = records(&head)?;
+    let first = header(offsets.first().ok_or_else(|| format_err!("no records"))?)?;
+    let mut joint = None;
+    if first.info.version < 8 && first.info.kf8_boundary.is_some_and(|i| i > 0) {
+        let mut file = File::open(src)?;
+        let len = file.metadata()?.len();
+        let count = offsets.len();
+        let mut read_record = |index: usize| -> std::io::Result<Vec<u8>> {
+            if index >= count {
+                return Ok(Vec::new());
+            }
+            let from = u32_at(&head, 78 + 8 * index).unwrap_or(0) as u64;
+            let end = u32_at(&head, 78 + 8 * (index + 1))
+                .filter(|_| index + 1 < count)
+                .map_or(len, u64::from);
+            if end < from || end > len {
+                return Ok(Vec::new());
+            }
+            file.seek(SeekFrom::Start(from))?;
+            let mut record = Vec::new();
+            (&mut file).take(end - from).read_to_end(&mut record)?;
+            Ok(record)
+        };
+        let index = first.info.kf8_boundary.unwrap() as usize;
+        let candidate = read_record(index)?;
+        let candidate = if candidate.starts_with(b"BOUNDARY") {
+            read_record(index + 1)?
+        } else {
+            candidate
+        };
+        joint = is_kf8_header(&candidate).then_some(candidate);
+    }
+    Ok(selected_header(first, joint.as_deref())?.info)
+}
+
 /// The cached EPUB for the MOBI at `src`, converting it if the cache has
 /// none for this file's path, size and modification time. Returns the EPUB
 /// path, the book's MOBI header information, and whether it was converted
@@ -849,7 +1112,6 @@ pub fn cached_epub(src: &Path, cache_dir: &Path) -> Result<(PathBuf, MobiInfo, b
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
         .hash(&mut h);
     let stem: String = src
         .file_stem()
@@ -864,11 +1126,12 @@ pub fn cached_epub(src: &Path, cache_dir: &Path) -> Result<(PathBuf, MobiInfo, b
         // Only the headers: reading the whole file and decompressing the
         // text again would cost a noticeable part of opening the book on
         // the device.
-        let head = read_head(src).with_context(|| format!("can't read {}", src.display()))?;
-        return Ok((out, parse_with(&head, false)?.info, false));
+        let info =
+            read_cached_info(src).with_context(|| format!("can't read {}", src.display()))?;
+        return Ok((out, info, false));
     }
     let data = fs::read(src).with_context(|| format!("can't read {}", src.display()))?;
-    let mobi = parse(&data)?;
+    let (mobi, kf8) = parse_parts(&data, true)?;
     fs::create_dir_all(cache_dir)
         .with_context(|| format!("can't create {}", cache_dir.display()))?;
     // Two threads may convert the same book at once (the reader's open and
@@ -878,16 +1141,24 @@ pub fn cached_epub(src: &Path, cache_dir: &Path) -> Result<(PathBuf, MobiInfo, b
     let n = CONVERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let part = format!("{}-{n}.part", std::process::id());
     let tmp = out.with_extension(format!("epub.{part}"));
-    let posmap = write_epub(&mobi, &tmp)?;
     let map_tmp = out.with_extension(format!("posmap.{part}"));
-    fs::write(&map_tmp, posmap.to_text())?;
-    fs::rename(&map_tmp, posmap_path(&out))?;
-    fs::rename(&tmp, &out)?;
+    let result = (|| -> Result<(), Error> {
+        let posmap = write_package(&mobi, &tmp, kf8)?;
+        fs::write(&map_tmp, posmap.to_text())?;
+        fs::rename(&map_tmp, posmap_path(&out))?;
+        fs::rename(&tmp, &out)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&map_tmp);
+    }
+    result?;
     Ok((out, mobi.info, true))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1077,6 +1348,159 @@ mod tests {
             assert_eq!(warm.kf8_boundary, expected);
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    pub(crate) fn kf8_records(raw: &[u8], compression: u16, encoding: u32) -> (Vec<u8>, Vec<u8>) {
+        let mut header = vec![0; 16 + 0x108];
+        header[0..2].copy_from_slice(&compression.to_be_bytes());
+        header[4..8].copy_from_slice(&(raw.len() as u32).to_be_bytes());
+        header[8..10].copy_from_slice(&1u16.to_be_bytes());
+        header[16..20].copy_from_slice(b"MOBI");
+        header[20..24].copy_from_slice(&0x108u32.to_be_bytes());
+        header[28..32].copy_from_slice(&encoding.to_be_bytes());
+        header[36..40].copy_from_slice(&8u32.to_be_bytes());
+        header[128..132].copy_from_slice(&0x40u32.to_be_bytes());
+        header[0xf2..0xf4].copy_from_slice(&3u16.to_be_bytes());
+        let mut exth = b"EXTH".to_vec();
+        exth.extend_from_slice(&0u32.to_be_bytes());
+        exth.extend_from_slice(&3u32.to_be_bytes());
+        for (key, value) in [
+            (503u32, b"Second edition".as_slice()),
+            (100, b"Sample Author"),
+            (524, b"fr"),
+        ] {
+            exth.extend_from_slice(&key.to_be_bytes());
+            exth.extend_from_slice(&(8 + value.len() as u32).to_be_bytes());
+            exth.extend_from_slice(value);
+        }
+        let len = exth.len() as u32;
+        exth[4..8].copy_from_slice(&len.to_be_bytes());
+        header.extend(exth);
+        let mut body = Vec::new();
+        if compression == COMPRESSION_PALMDOC {
+            for run in raw.chunks(8) {
+                body.push(run.len() as u8);
+                body.extend_from_slice(run);
+            }
+        } else {
+            body.extend_from_slice(raw);
+        }
+        // Two bytes of multibyte overlap, followed by a trailing entry of 3 bytes.
+        body.extend_from_slice(&[0xc3, 1, 0, 0, 0x83]);
+        (header, body)
+    }
+
+    pub(crate) fn palm_records(records: &[&[u8]]) -> Vec<u8> {
+        let mut out = vec![0u8; 78 + 8 * records.len() + 2];
+        out[60..68].copy_from_slice(b"BOOKMOBI");
+        out[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        for (i, r) in records.iter().enumerate() {
+            let at = 78 + 8 * i;
+            let offset = out.len() as u32;
+            out[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+            out.extend_from_slice(r);
+        }
+        out
+    }
+
+    #[test]
+    fn kf8_only_and_joint_select_kf8_on_cold_and_warm_cache() {
+        let dir = testdir("kf8-cache");
+        let (header, body) = kf8_records(
+            "<html><body><h1>Chapitre été</h1><p>Texte.</p></body></html>".as_bytes(),
+            COMPRESSION_NONE,
+            65001,
+        );
+        let pure = palm_records(&[&header, &body]);
+        let (header, body) = kf8_records(
+            b"<html><body><h1>Chapitre \xe9t\xe9</h1><p>Prix \x80.</p></body></html>",
+            COMPRESSION_PALMDOC,
+            1252,
+        );
+        for (name, data, version, boundary) in [
+            ("pure.azw3", pure, 65001, None),
+            (
+                "marker.azw3",
+                {
+                    let legacy = mobi_file("Legacy placeholder", b"legacy placeholder", Some(3));
+                    palm_records(&[
+                        records(&legacy).unwrap()[0],
+                        b"legacy placeholder",
+                        b"GIF89a",
+                        b"BOUNDARY",
+                        &header,
+                        &body,
+                    ])
+                },
+                1252,
+                Some(3),
+            ),
+            (
+                "header.azw",
+                {
+                    let legacy = mobi_file("Legacy placeholder", b"legacy placeholder", Some(4));
+                    palm_records(&[
+                        records(&legacy).unwrap()[0],
+                        b"legacy placeholder",
+                        b"GIF89a",
+                        b"BOUNDARY",
+                        &header,
+                        &body,
+                    ])
+                },
+                1252,
+                Some(4),
+            ),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, &data).unwrap();
+            let parsed = parse(&data).unwrap();
+            assert_eq!(parsed.info.version, 8);
+            assert_eq!(parsed.info.encoding, version);
+            assert!(parsed.html.contains("Chapitre été"));
+            assert!(!parsed.html.contains("legacy placeholder"));
+            if boundary.is_some() {
+                assert!(parsed.html.contains("Prix €"));
+            }
+            let (epub, cold, now) = cached_epub(&path, &dir).unwrap();
+            assert!(now);
+            let (again, warm, now) = cached_epub(&path, &dir).unwrap();
+            assert!(!now);
+            assert_eq!(again, epub);
+            for info in [cold, warm] {
+                assert_eq!(info.version, 8);
+                assert_eq!(info.kf8_boundary, boundary);
+                assert_eq!(info.title.as_deref(), Some("Second edition"));
+                assert_eq!(info.author.as_deref(), Some("Sample Author"));
+                assert_eq!(info.language.as_deref(), Some("fr"));
+            }
+            assert!(!load_posmap(&epub).unwrap().anchors.is_empty());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn kf8_removes_overlap_between_text_records() {
+        let raw = "<p>Texte été</p>".as_bytes();
+        let split = raw.iter().position(|&b| b == 0xc3).unwrap() + 1;
+        let (mut header, _) = kf8_records(raw, COMPRESSION_NONE, 65001);
+        header[8..10].copy_from_slice(&2u16.to_be_bytes());
+        let one = [&raw[..split], &[0xa9, 1, 0, 0, 0x83]].concat();
+        let two = [&raw[split..], &[0, 0, 0, 0x83]].concat();
+        let book = parse(&palm_records(&[&header, &one, &two])).unwrap();
+        assert!(book.html.contains("<p>Texte été</p>"));
+    }
+
+    #[test]
+    fn kf8_rejects_encryption_and_huffcdic() {
+        let (mut header, body) = kf8_records(b"<p>Readable text</p>", COMPRESSION_HUFFCDIC, 65001);
+        let unsupported = |header: &[u8]| match parse(&palm_records(&[header, &body])) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("an unsupported book opened"),
+        };
+        assert!(unsupported(&header).contains("HUFF/CDIC"));
+        header[12..14].copy_from_slice(&2u16.to_be_bytes());
+        assert!(unsupported(&header).contains("DRM"));
     }
 
     /// Stock Kindle positions (bytes of MOBI text) must land on the same

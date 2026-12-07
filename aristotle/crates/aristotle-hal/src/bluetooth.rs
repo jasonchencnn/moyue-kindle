@@ -2,15 +2,19 @@
 //! Bluetooth radio, device discovery, PIN/Passkey pairing, and HID connection
 //! management for Kindle (`bluetoothctl` + `lipc` fallback) and Kobo (`bluetoothctl`).
 //!
-//! All external commands detach stdin/stderr unless driving an interactive
-//! `bluetoothctl` pairing agent, and fall back cleanly off-device (host tests
-//! and desktop previews).
+//! Commands have deadlines and fall back cleanly off-device (host tests and
+//! desktop previews).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+const STATUS_TIMEOUT: Duration = Duration::from_millis(500);
+const KINDLE_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Which system backend is driving Bluetooth on this device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,83 +91,97 @@ pub fn sanitize_pin(pin: &str) -> Option<String> {
 
 /// Query current Bluetooth adapter status and connected device.
 pub fn status() -> BluetoothStatus {
-    if let Ok(show_out) = run_btctl(&["show"]) {
-        if let Some((powered, discovering)) = parse_controller_show(&show_out) {
-            let connected = if powered {
-                list_devices().into_iter().find(|d| d.connected)
-            } else {
-                None
-            };
-            return BluetoothStatus {
-                backend: BluetoothBackend::BlueZ,
-                available: true,
-                powered,
-                discovering,
-                connected_device: connected,
-            };
-        }
+    status_with_devices().0
+}
+
+/// Query controller availability, power, and discovery without listing devices.
+pub fn status_fast() -> BluetoothStatus {
+    if let Some((powered, discovering)) = query_bluez_controller() {
+        return BluetoothStatus {
+            backend: BluetoothBackend::BlueZ,
+            available: true,
+            powered,
+            discovering,
+            connected_device: None,
+        };
     }
 
-    // Fallback: Kindle stock `com.lab126.btfd` property via lipc.
-    if let Some(powered) = query_kindle_bt_powered() {
-        return BluetoothStatus {
+    match query_kindle_bt_powered() {
+        Some(powered) => BluetoothStatus {
             backend: BluetoothBackend::KindleLipc,
             available: true,
             powered,
             discovering: false,
             connected_device: None,
-        };
+        },
+        None => BluetoothStatus::default(),
     }
-
-    BluetoothStatus::default()
 }
 
-/// Enable or disable the Bluetooth radio.
+/// Query adapter status and return the same device list used to identify its connection.
+pub fn status_with_devices() -> (BluetoothStatus, Vec<BluetoothDevice>) {
+    let mut status = status_fast();
+    let devices = if status.powered && status.backend == BluetoothBackend::BlueZ {
+        list_devices()
+    } else {
+        Vec::new()
+    };
+    status.connected_device = devices.iter().find(|d| d.connected).cloned();
+    (status, devices)
+}
+
+/// Enable or disable the Bluetooth radio and verify the adapter's reported state.
 pub fn set_powered(on: bool) -> io::Result<()> {
     let arg = if on { "on" } else { "off" };
     if on {
         // Best-effort unblock rfkill before powering on BlueZ.
-        let _ = Command::new("rfkill")
-            .args(["unblock", "bluetooth"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let mut command = Command::new("rfkill");
+        command.args(["unblock", "bluetooth"]);
+        let _ = run_command(command, COMMAND_TIMEOUT, false);
     }
 
-    if let Ok(out) = run_btctl(&["power", arg]) {
-        if !out.contains("No default controller available") && !out.contains("Failed to set power")
-        {
-            // Keep Kindle btfd in sync if present, ignoring errors.
-            let _ = set_kindle_bt_powered(on);
-            return Ok(());
-        }
-    }
+    let bluez_error = match set_bluez_powered(on, arg) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
 
-    if set_kindle_bt_powered(on).is_ok() {
-        return Ok(());
-    }
+    set_kindle_bt_powered(on).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("bluetooth power {arg} failed ({bluez_error}; {error})"),
+        )
+    })
+}
 
-    // Last resort: rfkill toggle.
-    let status = Command::new("rfkill")
-        .args([if on { "unblock" } else { "block" }, "bluetooth"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if status.success() {
+fn set_bluez_powered(on: bool, arg: &str) -> io::Result<()> {
+    let (exit, out) = run_btctl_command(&["power", arg], COMMAND_TIMEOUT)?;
+    if out.contains("No default controller available") {
+        return Err(io::Error::other("no BlueZ default controller available"));
+    }
+    if let Some(message) = extract_bt_error(&out) {
+        return Err(io::Error::other(message));
+    }
+    if !exit.success() {
+        return Err(io::Error::other(format!("bluetoothctl: {exit}")));
+    }
+    if wait_for_power(on, || query_bluez_controller().map(|(powered, _)| powered)) {
         Ok(())
     } else {
-        Err(io::Error::other(format!("bluetooth power {arg} failed")))
+        Err(io::Error::other(format!(
+            "BlueZ did not report power {arg}"
+        )))
     }
 }
 
 /// Scan for nearby Bluetooth devices for `timeout_secs` seconds and return the
 /// deduplicated, sorted device list.
 pub fn scan(timeout_secs: u64) -> io::Result<Vec<BluetoothDevice>> {
-    let secs = timeout_secs.clamp(2, 15).to_string();
+    let secs = timeout_secs.clamp(2, 15);
     // `bluetoothctl --timeout N scan on` exits automatically after N seconds.
-    let _ = run_btctl(&["--timeout", &secs, "scan", "on"]);
+    let _ = run_btctl_command(
+        &["--timeout", &secs.to_string(), "scan", "on"],
+        Duration::from_secs(secs) + COMMAND_TIMEOUT,
+    );
     Ok(list_devices())
 }
 
@@ -188,6 +206,36 @@ pub fn list_devices() -> Vec<BluetoothDevice> {
     }
     sort_devices(&mut devices);
     devices
+}
+
+/// Try paired or trusted BlueZ devices in known-device order until one connects.
+/// Returns `None` if already connected or if there are no candidates, and the
+/// last error if every candidate fails.
+pub fn auto_connect_preferred() -> Option<io::Result<BluetoothDevice>> {
+    if !query_bluez_controller().is_some_and(|(powered, _)| powered) {
+        return None;
+    }
+    try_preferred_devices(list_devices(), connect)
+}
+
+fn try_preferred_devices(
+    devices: Vec<BluetoothDevice>,
+    mut connect: impl FnMut(&str) -> io::Result<()>,
+) -> Option<io::Result<BluetoothDevice>> {
+    if devices.iter().any(|device| device.connected) {
+        return None;
+    }
+    let mut last_error = None;
+    for mut device in devices.into_iter().filter(|d| d.paired || d.trusted) {
+        match connect(&device.mac) {
+            Ok(()) => {
+                device.connected = true;
+                return Some(Ok(device));
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    last_error.map(Err)
 }
 
 /// Pair (with optional PIN/passkey), trust, and connect to a Bluetooth device.
@@ -244,7 +292,7 @@ pub fn connect(mac: &str) -> io::Result<()> {
         ));
     }
     let _ = run_btctl(&["trust", mac]);
-    let out = run_btctl(&["connect", mac])?;
+    let (_, out) = run_btctl_command(&["connect", mac], CONNECT_TIMEOUT)?;
     if out.contains("Connection successful") || out.contains("AlreadyConnected") {
         Ok(())
     } else {
@@ -296,7 +344,7 @@ fn run_interactive_pair(mac: &str, pin: Option<&str>, confirm_passkey: bool) -> 
     let mut child = match Command::new("bluetoothctl")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
     {
         Ok(c) => c,
@@ -305,10 +353,12 @@ fn run_interactive_pair(mac: &str, pin: Option<&str>, confirm_passkey: bool) -> 
 
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
+        let _ = child.wait();
         return PairOutcome::Failed("failed to open bluetoothctl stdin".to_string());
     };
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
+        let _ = child.wait();
         return PairOutcome::Failed("failed to open bluetoothctl stdout".to_string());
     };
 
@@ -316,6 +366,7 @@ fn run_interactive_pair(mac: &str, pin: Option<&str>, confirm_passkey: bool) -> 
     let init_cmds = format!("agent KeyboardDisplay\ndefault-agent\npair {mac}\n");
     if stdin.write_all(init_cmds.as_bytes()).is_err() || stdin.flush().is_err() {
         let _ = child.kill();
+        let _ = child.wait();
         return PairOutcome::Failed("failed to send pair command".to_string());
     }
 
@@ -471,38 +522,131 @@ fn extract_confirm_passkey(text: &str) -> Option<String> {
 }
 
 fn run_btctl(args: &[&str]) -> io::Result<String> {
-    let out = Command::new("bluetoothctl")
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()?;
-    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-    if !out.stderr.is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str(&String::from_utf8_lossy(&out.stderr));
-    }
-    let clean = strip_ansi(&combined);
-    if out.status.success() || !clean.trim().is_empty() {
+    let (exit, clean) = run_btctl_command(args, COMMAND_TIMEOUT)?;
+    if exit.success() || !clean.trim().is_empty() {
         Ok(clean)
     } else {
-        Err(io::Error::other(format!(
-            "bluetoothctl failed: {}",
-            out.status
-        )))
+        Err(io::Error::other(format!("bluetoothctl failed: {exit}")))
     }
 }
 
-fn query_kindle_bt_powered() -> Option<bool> {
-    for prop in ["BTstatus", "enable", "power"] {
-        if let Ok(v) = crate::powerd::get_prop("com.lab126.btfd", prop, true) {
-            let t = v.trim();
-            if t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on") {
-                return Some(true);
+fn run_btctl_command(args: &[&str], timeout: Duration) -> io::Result<(ExitStatus, String)> {
+    let mut command = Command::new("bluetoothctl");
+    command.args(args);
+    let (status, output) = run_command(command, timeout, true)?;
+    Ok((status, strip_ansi(&output)))
+}
+
+fn run_command(
+    mut command: Command,
+    timeout: Duration,
+    capture_stderr: bool,
+) -> io::Result<(ExitStatus, String)> {
+    const MAX_OUTPUT: u64 = 1024 * 1024;
+    let (reader, writer) = io::pipe()?;
+    let stderr = if capture_stderr {
+        writer.try_clone()?.into()
+    } else {
+        Stdio::null()
+    };
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(stderr)
+        .spawn()?;
+    drop(command);
+
+    // Drain the pipe while the process is running, even if it fills the pipe.
+    let (tx, rx) = mpsc::channel();
+    let read = std::thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        let result = reader
+            .take(MAX_OUTPUT + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
+        let _ = tx.send(result);
+    });
+    let deadline = Instant::now() + timeout;
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "Bluetooth command timed out");
+    let result = (|| {
+        read?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Some(status) = child.try_wait()? {
+                let bytes = rx.recv_timeout(remaining).map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => timed_out(),
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        io::Error::other("Bluetooth output reader stopped")
+                    }
+                })??;
+                if bytes.len() as u64 > MAX_OUTPUT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Bluetooth command output exceeded its limit",
+                    ));
+                }
+                return Ok((status, String::from_utf8_lossy(&bytes).into_owned()));
             }
-            if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off") {
-                return Some(false);
+            if remaining.is_zero() {
+                return Err(timed_out());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn query_bluez_controller() -> Option<(bool, bool)> {
+    let (exit, out) = run_btctl_command(&["show"], STATUS_TIMEOUT).ok()?;
+    if exit.success() {
+        parse_controller_show(&out)
+    } else {
+        None
+    }
+}
+
+fn wait_for_power(on: bool, mut query: impl FnMut() -> Option<bool>) -> bool {
+    wait_for_power_for(on, 15, Duration::from_millis(200), &mut query)
+}
+
+fn wait_for_power_for(
+    on: bool,
+    attempts: usize,
+    interval: Duration,
+    mut query: impl FnMut() -> Option<bool>,
+) -> bool {
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            std::thread::sleep(interval);
+        }
+        if query() == Some(on) {
+            return true;
+        }
+    }
+    false
+}
+
+const KINDLE_BT_SERVICE: &str = "com.lab126.btfd";
+
+fn query_kindle_bt_powered() -> Option<bool> {
+    // Prefer the daemon's status over its enable setting when both exist.
+    let deadline = Instant::now() + KINDLE_STATUS_TIMEOUT;
+    for prop in ["BTstate", "BTstatus", "BTenable", "enable", "power"] {
+        for value_type in ["-i", "-s"] {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let mut command = Command::new("lipc-get-prop");
+            command.args([value_type, KINDLE_BT_SERVICE, prop]);
+            let (status, value) = run_command(command, remaining, false).ok()?;
+            if status.success() {
+                match value.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" | "enabled" => return Some(true),
+                    "0" | "false" | "no" | "off" | "disabled" => return Some(false),
+                    _ => {}
+                }
             }
         }
     }
@@ -511,15 +655,52 @@ fn query_kindle_bt_powered() -> Option<bool> {
 
 fn set_kindle_bt_powered(on: bool) -> io::Result<()> {
     let val = if on { "1" } else { "0" };
-    for prop in ["BTstatus", "enable", "power"] {
-        if crate::powerd::set_prop("com.lab126.btfd", prop, val, true).is_ok() {
-            return Ok(());
+    // KO2 `com.lab126.btfd` `BTenable` is a string (`-s`, i.e. `int = false`) formatted
+    // as `<enableBT>:<audiosrcMajor>` (e.g. `"1:1"` to enable, `"0:1"` to tear down the
+    // active operating mode, falling back to `"0:0"` / `"1:0"`).
+    let active_mode = crate::powerd::get_prop(KINDLE_BT_SERVICE, "currentBTOperatingMode", true)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&m| m > 0)
+        .unwrap_or(1);
+    let primary_pair = format!("{val}:{active_mode}");
+    let fallback_pair = format!("{val}:0");
+    let mut write_error = None;
+    let mut accepted = false;
+    for (prop, value, as_int) in [
+        ("BTenable", primary_pair.as_str(), false),
+        ("BTenable", fallback_pair.as_str(), false),
+        ("BTenable", val, true),
+        ("enable", val, true),
+        ("power", val, true),
+        ("BTstatus", val, true),
+    ] {
+        match crate::powerd::set_prop(KINDLE_BT_SERVICE, prop, value, as_int) {
+            Ok(()) => {
+                accepted = true;
+                // Kindle btfd can take ~4–10s while btd starts/stops before BTstate updates.
+                if wait_for_power_for(on, 60, Duration::from_millis(250), query_kindle_bt_powered) {
+                    return Ok(());
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::NotFound
+                ) =>
+            {
+                return Err(error);
+            }
+            Err(error) => write_error = Some(error),
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Kindle btfd lipc property unavailable",
-    ))
+    if accepted {
+        Err(io::Error::other(
+            "Kindle btfd did not report the requested power state",
+        ))
+    } else {
+        Err(write_error.unwrap_or_else(|| io::Error::other("Kindle btfd power write failed")))
+    }
 }
 
 /// Strip ANSI escape sequences emitted by interactive `bluetoothctl`.
@@ -551,19 +732,26 @@ pub fn parse_controller_show(output: &str) -> Option<(bool, bool)> {
         return None;
     }
     let mut saw_controller = false;
-    let mut powered = false;
+    let mut powered = None;
     let mut discovering = false;
     for line in output.lines() {
         let t = line.trim();
         if t.starts_with("Controller ") {
             saw_controller = true;
         } else if let Some(v) = t.strip_prefix("Powered:") {
-            powered = v.trim().eq_ignore_ascii_case("yes");
+            let value = v.trim();
+            powered = if value.eq_ignore_ascii_case("yes") {
+                Some(true)
+            } else if value.eq_ignore_ascii_case("no") {
+                Some(false)
+            } else {
+                None
+            };
         } else if let Some(v) = t.strip_prefix("Discovering:") {
             discovering = v.trim().eq_ignore_ascii_case("yes");
         }
     }
-    saw_controller.then_some((powered, discovering))
+    saw_controller.then_some((powered?, discovering))
 }
 
 /// Parse `Device AA:BB:CC:DD:EE:FF Name` lines from `bluetoothctl devices`.
@@ -700,6 +888,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn waits_for_late_power_readback() {
+        let mut reads = 0;
+        assert!(wait_for_power(true, || {
+            reads += 1;
+            match reads {
+                1 => None,
+                2..=14 => Some(false),
+                _ => Some(true),
+            }
+        }));
+        assert_eq!(reads, 15);
+    }
+
+    #[test]
     fn validates_mac_and_pin_strictly() {
         assert!(is_valid_mac("AA:BB:CC:DD:EE:FF"));
         assert!(is_valid_mac("01:23:45:67:89:ab"));
@@ -726,6 +928,14 @@ Controller 11:22:33:44:55:66 (public)
         assert_eq!(parse_controller_show(sample), Some((true, true)));
         assert_eq!(
             parse_controller_show("No default controller available\n"),
+            None
+        );
+        assert_eq!(
+            parse_controller_show("Controller 11:22:33:44:55:66 (public)\n"),
+            None
+        );
+        assert_eq!(
+            parse_controller_show("Controller 11:22:33:44:55:66\nPowered: unknown\n"),
             None
         );
     }
@@ -761,6 +971,68 @@ Device 11:22:33:44:55:66 (public)
         assert_eq!(list[1].name, "8BitDo Micro Gamepad");
         assert!(list[1].paired);
         assert_eq!(list[1].rssi, Some(-58));
+    }
+
+    #[test]
+    fn auto_connect_falls_back_until_a_candidate_connects() {
+        let devices = reconnect_devices();
+        let mut attempted = Vec::new();
+        let connected = try_preferred_devices(devices.clone(), |mac| {
+            attempted.push(mac.to_string());
+            if mac == devices[1].mac {
+                Ok(())
+            } else {
+                Err(io::Error::other("device unavailable"))
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            attempted,
+            [devices[0].mac.as_str(), devices[1].mac.as_str()]
+        );
+        assert_eq!(connected.mac, devices[1].mac);
+        assert!(connected.connected);
+    }
+
+    #[test]
+    fn auto_connect_returns_the_last_error() {
+        let devices = reconnect_devices();
+        let error = try_preferred_devices(devices.clone(), |mac| {
+            Err(io::Error::other(mac.to_string()))
+        })
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.to_string(), devices[2].mac);
+    }
+
+    #[test]
+    fn auto_connect_skips_if_connected_or_no_devices_are_preferred() {
+        let mut devices = reconnect_devices();
+        devices[0].connected = true;
+        assert!(try_preferred_devices(devices.clone(), |_| panic!("already connected")).is_none());
+        assert!(try_preferred_devices(devices.split_off(3), |_| panic!("not preferred")).is_none());
+    }
+
+    fn reconnect_devices() -> Vec<BluetoothDevice> {
+        let paired = "Device 11:22:33:44:55:66 First\n";
+        let trusted = "Device AA:BB:CC:DD:EE:FF Second\nDevice AA:BB:CC:DD:EE:00 Third\n";
+        let all = format!("{paired}{trusted}Device 99:88:77:66:55:44 Unpaired\n");
+        parse_device_lists(&all, paired, "", trusted)
+    }
+
+    #[test]
+    fn bluetooth_command_times_out_and_collects_both_output_streams() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf stdout; printf stderr >&2; exit 7"]);
+        let (status, output) = run_command(command, Duration::from_secs(2), true).unwrap();
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(output, "stdoutstderr");
+
+        let mut command = Command::new("sleep");
+        command.arg("60");
+        let error = run_command(command, Duration::from_millis(20), false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

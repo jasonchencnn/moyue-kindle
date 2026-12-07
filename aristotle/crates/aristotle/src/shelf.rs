@@ -46,6 +46,10 @@ pub struct Nav {
     pub folder: Vec<String>,
     /// The open series.
     pub series: Option<String>,
+    /// The open custom shelf ID.
+    pub shelf: Option<String>,
+    /// Active A–Z / `#` letter filter on the local library.
+    pub alpha: Option<char>,
 }
 
 impl Default for Nav {
@@ -56,18 +60,21 @@ impl Default for Nav {
             sort: 0,
             folder: Vec::new(),
             series: None,
+            shelf: None,
+            alpha: None,
         }
     }
 }
 
 impl Nav {
     pub fn at_home(&self) -> bool {
-        self.folder.is_empty() && self.series.is_none()
+        self.folder.is_empty() && self.series.is_none() && self.shelf.is_none()
     }
 
-    /// One level up: out of the series, or to the parent folder.
+    /// One level up: out of the custom shelf, out of the series, or to the parent folder.
     pub fn up(&mut self) {
-        if self.series.take().is_none() {
+        self.alpha = None;
+        if self.shelf.take().is_none() && self.series.take().is_none() {
             self.folder.pop();
         }
     }
@@ -79,6 +86,7 @@ pub enum Target {
     Book(String),
     Folder(String),
     Series(String),
+    Shelf(String),
 }
 
 /// The library as one screen shows it.
@@ -381,7 +389,19 @@ impl ShelfModel {
         // Books come after any folders; collected here, added at the end.
         let mut book_rows: Vec<&BookRecord> = Vec::new();
         let mut name = String::new();
-        if let Some(series) = &nav.series {
+        if let Some(shelf_id) = &nav.shelf {
+            if let Some(shelf) = lib.shelf(shelf_id) {
+                name = shelf.name.clone();
+                let member_ids: std::collections::HashSet<&str> =
+                    shelf.book_ids.iter().map(String::as_str).collect();
+                book_rows.extend(
+                    sorted
+                        .iter()
+                        .copied()
+                        .filter(|r| member_ids.contains(r.id.as_str())),
+                );
+            }
+        } else if let Some(series) = &nav.series {
             name = series.clone();
             let mut books: Vec<&BookRecord> = sorted
                 .iter()
@@ -409,6 +429,17 @@ impl ShelfModel {
                 });
             }
             book_rows.extend(own.into_iter().map(|i| sorted[i]));
+        } else if nav.view == View::Shelves {
+            for shelf in lib.shelves() {
+                let (books, reading) = lib.shelf_stats(&shelf.id);
+                targets.push(Target::Shelf(shelf.id.clone()));
+                items.push(Item::Shelf {
+                    id: shelf.id.clone(),
+                    name: shelf.name.clone(),
+                    books,
+                    reading,
+                });
+            }
         } else if nav.view == View::Series {
             let mut series: BTreeMap<String, (String, usize, usize)> = BTreeMap::new();
             for r in &sorted {
@@ -450,7 +481,12 @@ impl ShelfModel {
     }
 
     pub fn shelf<'a>(&'a self, status: StatusLine<'a>, covers: CoverMode) -> Shelf<'a> {
-        let place = if self.nav.series.is_some() {
+        let place = if let Some(shelf_id) = &self.nav.shelf {
+            Place::Shelf {
+                id: shelf_id.as_str(),
+                name: &self.name,
+            }
+        } else if self.nav.series.is_some() {
             Place::Series { name: &self.name }
         } else if !self.nav.folder.is_empty() {
             Place::Folder { name: &self.name }
@@ -810,5 +846,89 @@ mod tests {
             jianguoyun_and_readest.resolve(&make_rec("other", "documents/readest/x.epub")),
             ui_lib::BookSource::Readest
         );
+    }
+
+    #[test]
+    fn shelf_model_lists_custom_shelves_and_opens_shelf_books() {
+        use aristotle_library::index::{FileStamp, Index};
+
+        let dir = crate::testdir("shelf-model-custom");
+        let root = dir.join("documents");
+        std::fs::create_dir_all(&root).unwrap();
+        let make_rec = |id: &str, title: &str| BookRecord {
+            id: id.into(),
+            file: FileStamp {
+                path: format!("{id}.epub"),
+                size: 10,
+                mtime: 0,
+                mtime_ns: 0,
+            },
+            format: aristotle_library::Format::Epub,
+            meta: aristotle_library::Metadata {
+                title: title.into(),
+                ..Default::default()
+            },
+            cover: None,
+            added: 0,
+            last_opened: None,
+            status: Status::Reading,
+            progress: None,
+            settings: Default::default(),
+            annotations: Vec::new(),
+            annotation_tombstones: Vec::new(),
+        };
+        let index = Index {
+            version: aristotle_library::index::INDEX_VERSION,
+            root: Some(root.to_string_lossy().into_owned()),
+            books: vec![make_rec("b1", "红楼梦"), make_rec("b2", "三体")],
+            ..Default::default()
+        };
+        index.save(&dir.join("library.json")).unwrap();
+        let mut lib = Library::open(&dir).unwrap();
+        let shelf_id = lib.create_shelf("文学").unwrap().id.clone();
+        lib.add_book_to_shelf(&shelf_id, "b1");
+
+        // View::Shelves lists custom shelves with accurate counts.
+        let nav_list = Nav {
+            view: View::Shelves,
+            ..Nav::default()
+        };
+        let model_list = ShelfModel::build(&lib, &nav_list, LibraryLayout::List);
+        assert_eq!(model_list.targets, vec![Target::Shelf(shelf_id.clone())]);
+        assert!(matches!(
+            &model_list.items[0],
+            Item::Shelf {
+                name,
+                books: 1,
+                reading: 1,
+                ..
+            } if name == "文学"
+        ));
+
+        // Opening the custom shelf shows only its books and Place::Shelf.
+        let mut nav_open = Nav {
+            view: View::Shelves,
+            shelf: Some(shelf_id.clone()),
+            alpha: Some('H'),
+            ..Nav::default()
+        };
+        let model_open = ShelfModel::build(&lib, &nav_open, LibraryLayout::Grid);
+        assert_eq!(model_open.targets, vec![Target::Book("b1".into())]);
+        let shelf = model_open.shelf(
+            StatusLine {
+                clock: "12:00",
+                battery: Some(0.8),
+                charging: false,
+            },
+            CoverMode::Cards,
+        );
+        assert!(matches!(
+            shelf.place,
+            Place::Shelf { id, name } if id == shelf_id && name == "文学"
+        ));
+
+        nav_open.up();
+        assert!(nav_open.at_home());
+        assert_eq!(nav_open.alpha, None);
     }
 }

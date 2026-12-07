@@ -224,6 +224,7 @@ mod tests {
             author: "Tester".into(),
             format: "EPUB".into(),
             progress: None,
+            reading_status: None,
             cover_hash: None,
             uploaded_at: Some("2026-11-09T00:00:00Z".into()),
             deleted_at: None,

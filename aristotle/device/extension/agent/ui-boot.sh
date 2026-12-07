@@ -31,8 +31,8 @@ MAX_FAILS=${MAX_FAILS:-3}
 HEALTHY_AFTER=${HEALTHY_AFTER:-120}
 MOUNT_WAIT=${MOUNT_WAIT:-30}
 APP=$S/app/aristotle
-TAKEOVER=$R/var/run/aristotle-takeover
 open_kual=0
+export ARISTOTLE_TAKEOVER_OWNER=$$
 
 log() {
     printf '%s ui: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"
@@ -60,7 +60,10 @@ set_fails() {
 # come back in this boot (aristotle-ui.conf).
 stock() {
     log "stock GUI: $*"
-    ARISTOTLE_TRANSITION_APP="$APP" sh "$S/takeover.sh" stop >> "$LOG" 2>&1
+    if ! ARISTOTLE_TRANSITION_APP="$APP" sh "$S/takeover.sh" stop >> "$LOG" 2>&1; then
+        log "stock GUI recovery failed"
+        exit 1
+    fi
     if [ "$open_kual" = 1 ]; then
         sh "$S/open-kual.sh" >> "$LOG" 2>&1 || log "KUAL unavailable; stock GUI left running"
     fi
@@ -119,23 +122,23 @@ fi
 # the device.
 if ! ARISTOTLE_TRANSITION_APP="$APP" sh "$S/takeover.sh" start >> "$LOG" 2>&1; then
     log "takeover refused"
-    stock "takeover failed"
+    exit 1
 fi
-# The framework may have been starting when its parent job stopped.
+# BusyBox 1.34 (Kindle 5.16) takes a positional duration; older builds use -t.
+timeout_seconds_option=
+case $(timeout --help 2>&1) in *'[-t '*) timeout_seconds_option=-t ;; esac
+
+# At boot Java may have been starting when its parent stopped. Let the
+# firmware finish stopping it before opening the interactive display.
 i=0
-while [ $i -lt 10 ]; do
-    initctl status framework 2> /dev/null | grep -q 'stop/waiting' &&
-        ! pgrep -f /usr/java/bin/cvm > /dev/null && break
-    stop framework > /dev/null 2>&1
+while [ "$i" -lt 10 ]; do
+    timeout -s KILL $timeout_seconds_option 2 initctl status framework 2>/dev/null | grep -q 'stop/waiting' &&
+        ! pgrep -f /usr/java/bin/cvm >/dev/null && break
+    timeout -s KILL $timeout_seconds_option 2 stop -n framework >/dev/null 2>&1 || true
     sleep 1
     i=$((i + 1))
 done
-# What framework_setup does for powerd and blanket once Java is up: no boot
-# splash any more, and powerd may handle the power button.
-lipc-set-prop com.lab126.blanket unload splash 2> /dev/null
-lipc-send-event -r 5 com.lab126.hal bootSplashCleanup 2> /dev/null
-log "stock GUI stopped (uptime $(uptime_s) s)"
-timeout -t 5 -s KILL "$APP" --transition prepare </dev/null >> "$LOG" 2>&1 || log "transition display unavailable"
+log "stock GUI stopping (uptime $(uptime_s) s)"
 
 pid=
 stop_app() {

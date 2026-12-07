@@ -10,6 +10,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
 
 use aristotle_screen::model::{self, KoboModel, KoboProtocol, Model, PageTurnKeys};
@@ -984,7 +985,9 @@ impl Input {
             keys,
             keys_error,
             bt_keys: Vec::new(),
-            last_bt_scan: Instant::now() - BT_RESCAN_INTERVAL,
+            last_bt_scan: Instant::now()
+                .checked_sub(BT_RESCAN_INTERVAL)
+                .unwrap_or_else(Instant::now),
         };
         input.refresh_bluetooth_inputs();
         Ok(input)
@@ -1015,7 +1018,9 @@ impl Input {
             keys,
             keys_error,
             bt_keys: Vec::new(),
-            last_bt_scan: Instant::now() - BT_RESCAN_INTERVAL,
+            last_bt_scan: Instant::now()
+                .checked_sub(BT_RESCAN_INTERVAL)
+                .unwrap_or_else(Instant::now),
         };
         input.refresh_bluetooth_inputs();
         Ok(input)
@@ -1048,7 +1053,11 @@ impl Input {
             if self.bt_keys.iter().any(|opened| opened.path == path) {
                 continue;
             }
-            if let Ok(file) = File::open(&path) {
+            if let Ok(file) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            {
                 self.bt_keys.push(BluetoothKeys { file, path, name });
             }
         }
@@ -1184,6 +1193,11 @@ impl Input {
             } else if revents & libc::POLLIN != 0 {
                 match bt.read() {
                     Ok(k) => events.keys.extend(k),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
                     Err(_) => disconnected.push(idx),
                 }
             }

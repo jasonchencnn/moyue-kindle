@@ -81,6 +81,36 @@ impl Policy {
     }
 }
 
+/// Fetches an immutable theme package from its configured origin. Redirects
+/// stay on that host and port, and the device's scoped policy still applies.
+pub fn fetch_theme_package(
+    device: &Policy,
+    url: Url,
+    limit: u64,
+) -> Result<Vec<u8>, crate::http::Error> {
+    use crate::http::{Client, Error, Request, Timeouts};
+    if !theme_transport(&url) || !device.allows(&url) {
+        return Err(Error::NotAllowed(url.host_port()));
+    }
+    let mut origin = Policy {
+        scoped: true,
+        allowed: Vec::new(),
+    };
+    origin.allow(&url);
+    let client = Client::shared(origin, Timeouts::quick(std::time::Duration::from_secs(15)));
+    let request = Request::get(url).header("Accept", "application/zip, application/json");
+    let response = client.send_with_endpoint_policy(&request, limit, theme_transport)?;
+    if response.status != 200 {
+        return Err(crate::http::status_error(response.status, &response.body));
+    }
+    Ok(response.body)
+}
+
+fn theme_transport(url: &Url) -> bool {
+    // Loopback supports running the theme service and its fixtures locally.
+    url.https() || matches!(url.host(), "127.0.0.1" | "[::1]")
+}
+
 /// The TCP entries of a `net-allow` file, as net.sh reads them.
 pub fn parse_allow(text: &str) -> Vec<Allowed> {
     let mut out = Vec::new();

@@ -5,15 +5,84 @@
 //! progress bar, dividers, bookmark ribbon, and compact height.
 
 use super::library::{page_of, status_line, StatusLine};
-use crate::geom::{Insets, Size};
+use crate::geom::{Density, Insets, Rect, Size};
 use crate::icons::Icon;
 use crate::status::LoadingNodes;
 use crate::text::{Align, Paragraph, TextEngine};
 use crate::theme::{home_margin, Styles, CARD, INK, INK_MID, PAPER, RULE};
-use crate::tree::{pages, ActionId, Cross, Feedback, Kind, Node, NodeId, Tree};
+use crate::tree::{
+    pages, ActionId, Constraints, Cross, Feedback, Kind, Node, NodeId, PaintCx, Refresh, Tree,
+    Widget,
+};
 use crate::widgets::{FineProgressBar, Toggle};
 use aristotle_i18n::{tr, Msg};
 use aristotle_screen::{BarItem, ReaderBarConfig, ReaderBarPreset};
+
+pub(crate) fn theme_progress(
+    t: &mut Tree,
+    page: &crate::theme_render::PreparedPage,
+    density: Density,
+) -> (NodeId, NodeId) {
+    let band = super::reader::menu_bands(page.screen_rect())[1];
+    let appearance = page.tokens().clone();
+    let width = band.w / 3;
+    let mut node = Node::new(crate::tree::Kind::Custom(Box::new(ThemeProgress {
+        value: 0.0,
+        appearance,
+    })));
+    node.hit_passthrough = true;
+    let widget = t.add(node, []);
+    let height = density.px(6).max(2).min(band.h);
+    let track = Rect::new(
+        band.x + (band.w - width) / 2,
+        band.bottom() - height - density.px(2),
+        width,
+        height,
+    );
+    (t.positioned(track, widget), widget)
+}
+
+pub(crate) fn set_theme_progress(t: &mut Tree, node: NodeId, value: f32) {
+    if let Some(bar) = t.widget_mut::<ThemeProgress>(node) {
+        bar.value = value.clamp(0.0, 1.0);
+        t.invalidate(node, Refresh::Auto);
+    }
+}
+
+struct ThemeProgress {
+    value: f32,
+    appearance: crate::theme_v2::Appearance,
+}
+
+impl Widget for ThemeProgress {
+    fn measure(&mut self, c: Constraints, _: &mut TextEngine) -> Size {
+        c.max
+    }
+
+    fn paint(&self, r: Rect, cx: &mut PaintCx) {
+        use crate::theme_v2::LineStyle;
+        let style = &self.appearance;
+        let radius = cx
+            .text
+            .density()
+            .px(i32::from(style.corner_radius.unwrap_or(3))) as f32;
+        cx.painter
+            .fill_round_rect(r, radius, style.fill_gray.map_or(210, |gray| gray * 17));
+        let width = (r.w as f32 * self.value).round() as i32;
+        if width == 0 {
+            return;
+        }
+        let fill = Rect::new(r.x, r.y, width, r.h);
+        let gray = style.gray.map_or(INK, |gray| gray * 17);
+        let pattern = style.line_style.unwrap_or(LineStyle::Solid);
+        if pattern == LineStyle::Solid {
+            cx.painter.fill_round_rect(fill, radius, gray);
+        } else {
+            let height = style.stroke_px(cx.text.density()).unwrap_or(2).min(r.h);
+            crate::theme_render::draw_rule(cx.painter, fill, height, gray, pattern);
+        }
+    }
+}
 
 pub mod action {
     use crate::tree::ActionId;

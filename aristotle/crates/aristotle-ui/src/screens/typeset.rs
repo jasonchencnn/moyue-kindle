@@ -5,6 +5,7 @@
 //! text preview above it.
 
 use crate::geom::{Insets, Size, SCREEN_HEIGHT, SCREEN_WIDTH};
+use crate::layout_spec::TypesetSpec;
 use crate::text::{Align, FamilyId, Paragraph, TextEngine, TextStyle};
 use crate::theme::{Styles, CARD, INK, INK_2, PAPER};
 use crate::tree::{ActionId, Cross, Feedback, Kind, Node, NodeId, Tree};
@@ -618,13 +619,6 @@ pub fn trim_is_on(index: usize) -> bool {
     index == 0
 }
 
-/// Native width below which the sheet gives every chip the width of its
-/// label instead of an equal share of the row.
-const COMPACT_WIDTH: i32 = 700;
-
-/// Horizontal padding of the sheet, in reference pixels.
-const SHEET_PADDING: i32 = 88;
-
 /// Room kept around a row label, in reference pixels.
 const LABEL_GUTTER: i32 = 24;
 
@@ -633,11 +627,12 @@ const CHIP_GUTTER: i32 = 24;
 
 /// The least room a chip keeps between its label and its border, in
 /// reference pixels.
-const CHIP_MIN_PAD: i32 = 10;
+const CHIP_MIN_PAD: i32 = 16;
 
 /// The least room a row label keeps between its text and the edge of its
-/// box, in reference pixels.
-const LABEL_MIN_PAD: i32 = 4;
+/// box, in reference pixels. It is generous because a label measured on a
+/// coarse panel is rounded up to whole reference pixels.
+const LABEL_MIN_PAD: i32 = 16;
 
 /// Room left for the rounding of the density scaling, in reference pixels.
 const BUDGET_SLACK: i32 = 4;
@@ -733,7 +728,7 @@ fn chip_group_widths<S: AsRef<str>>(
             style = style.bold();
         }
         let w = m.width(name.as_ref(), &style);
-        hard.push(w);
+        hard.push(w + CHIP_MIN_PAD);
         pref.push(w + CHIP_GUTTER);
     }
     (hard, pref)
@@ -946,7 +941,8 @@ pub fn build_typeset_screen(
     st: &Styles,
     v: &TypesetView,
 ) -> (NodeId, TypesetIds) {
-    build_typeset_screen_for_size(t, text, st, v, Size::new(SCREEN_WIDTH, SCREEN_HEIGHT))
+    let size = Size::new(st.density.px(SCREEN_WIDTH), st.density.px(SCREEN_HEIGHT));
+    build_typeset_screen_for_size(t, text, st, v, size)
 }
 
 /// Builds the typeset screen for a panel of `size` native pixels.
@@ -969,12 +965,20 @@ pub fn build_typeset_screen_for_size(
     // The tree will scale reference pixels by the density after the screen is
     // built (`Ui::set_tree_with`); the budget works on the reference width
     // the panel will have at that density.
-    // Below the reference width every chip takes the width of its label;
-    // from the reference width up the chips share the row equally, as long
-    // as an equal share holds their labels.
-    let compact = size.w < COMPACT_WIDTH;
+    // The layout mode comes from the panel's family, not from its native
+    // width: a 600 x 800 Kindle and a 758 x 1024 Paperwhite are the same
+    // physical 6-inch page, and the reference-pixel layout is the same too.
+    let spec = TypesetSpec::for_size(size, st.density);
+    let compact = spec.compact;
     let reference_width = (size.w as f32 * 300.0 / dpi).round() as i32;
-    let content_width = (reference_width - 2 * SHEET_PADDING).max(1);
+    let natural_width = (reference_width - 2 * spec.sheet_pad_x).max(1);
+    let content_width = if spec.max_content_w > 0 {
+        natural_width.min(spec.max_content_w)
+    } else {
+        natural_width
+    };
+    let pad_x = ((reference_width - content_width) / 2).max(0);
+    let fonts_per_page = spec.fonts_per_page.max(1);
     let mut m = Measure {
         text,
         density: dpi / 300.0,
@@ -1005,11 +1009,11 @@ pub fn build_typeset_screen_for_size(
     let header_text = format!("{} · {}", v.author, v.title);
     let header_label = t.label(&header_text, st.font_xs().gray(INK_2));
     let header_align = t.align(0.0, 0.5, header_label);
-    let header_pad = t.pad(Insets::vh(0, SHEET_PADDING), header_align);
+    let header_pad = t.pad(Insets::vh(0, pad_x), header_align);
     let top_bar = t.add(
         Node::new(Kind::Fixed {
             w: None,
-            h: Some(96),
+            h: Some(spec.top_bar_h),
         })
         .action(action::COLLAPSE)
         .feedback(Feedback::None),
@@ -1043,15 +1047,13 @@ pub fn build_typeset_screen_for_size(
 
     let mut p1_para = Paragraph::plain(p1_text, body_style, Align::Justify);
     p1_para.style.indent = indent_px;
-    p1_para.style.max_lines = Some(2);
+    p1_para.style.max_lines = Some(spec.preview_lines);
     let p1_node = t.text(p1_para);
 
-    // A narrow panel (`size.w < COMPACT_WIDTH`) has no room for both the live
-    // preview and every control: the sheet takes the screen, and the preview
-    // area is kept as the empty part above it that closes the sheet. Larger
-    // panels show a two-line sample paragraph so six-inch panels never clip or
-    // collapse preview text behind the bottom sheet.
-    let preview_area = if compact || size.w > size.h {
+    // A panel without a live preview has no room for both the sample and
+    // every control: the sheet takes the screen, and the preview area is kept
+    // as the empty part above it that closes the sheet.
+    let preview_area = if !spec.preview || size.w > size.h {
         t.add(
             Node::column(0)
                 .flex(1)
@@ -1081,16 +1083,17 @@ pub fn build_typeset_screen_for_size(
     // Sheet Header: "排版" (40px) + "收起" button (72px).
 
     let collapse_text = tr(Msg::TypesetCollapse);
-    let collapse_btn = chip_button(t, st, collapse_text, action::COLLAPSE, false, None, 72, 1);
+    let hb = spec.header_button_h;
+    let collapse_btn = chip_button(t, st, collapse_text, action::COLLAPSE, false, None, hb, 1);
     let collapse_pad = t.pad(Insets::vh(0, 0), collapse_btn);
     let collapse_w = 140.max((chip_widths(&mut m, collapse_text, false).1 * 6 + 4) / 5);
-    let collapse_fixed = t.fixed(Some(collapse_w), Some(72), Some(collapse_pad));
+    let collapse_fixed = t.fixed(Some(collapse_w), Some(hb), Some(collapse_pad));
 
     let header_spacer = t.spacer(1);
     let add_font_text = tr(Msg::ReaderFontAdd);
-    let add_font = chip_button(t, st, add_font_text, action::ADD_FONT, false, None, 72, 1);
+    let add_font = chip_button(t, st, add_font_text, action::ADD_FONT, false, None, hb, 1);
     let add_font_w = 240.max((chip_widths(&mut m, add_font_text, false).1 * 6 + 4) / 5);
-    let add_font = t.fixed(Some(add_font_w), Some(72), Some(add_font));
+    let add_font = t.fixed(Some(add_font_w), Some(hb), Some(add_font));
     // Fine typesetting shapes the whole book rather than one kind of text,
     // so its switch sits in the header with the sheet's own buttons.
     let fine_text = tr(Msg::TypesetFine);
@@ -1107,10 +1110,10 @@ pub fn build_typeset_screen_for_size(
         action::FINE_BASE,
         v.fine_typesetting,
         None,
-        72,
+        hb,
         1,
     );
-    let fine_on = t.fixed(Some(fine_on_w), Some(72), Some(fine_on));
+    let fine_on = t.fixed(Some(fine_on_w), Some(hb), Some(fine_on));
     let fine_chip_gap = t.gap(CHIP_GAP, 1);
     let fine_off = chip_button(
         t,
@@ -1119,10 +1122,10 @@ pub fn build_typeset_screen_for_size(
         action::FINE_BASE + 1,
         !v.fine_typesetting,
         None,
-        72,
+        hb,
         1,
     );
-    let fine_off = t.fixed(Some(fine_off_w), Some(72), Some(fine_off));
+    let fine_off = t.fixed(Some(fine_off_w), Some(hb), Some(fine_off));
     let header_gap = t.gap(16, 1);
     let header_gap_2 = t.gap(16, 1);
     // The header holds the sheet's title, the fine-typesetting switch and
@@ -1162,10 +1165,26 @@ pub fn build_typeset_screen_for_size(
     // share of the height on a narrow panel, and the six-inch one has none to
     // spare (VERT-101).
     let compact_vert = compact || size.w > size.h;
-    let sheet_row_gap = if compact_vert { 8 } else { 12 };
-    let row_h = if compact_vert { 64 } else { 72 };
-    let font_card_h = if compact_vert { 82 } else { 92 };
-    let font_header_h = if compact_vert { 34 } else { 38 };
+    let sheet_row_gap = if compact_vert {
+        spec.row_gap.min(8)
+    } else {
+        spec.row_gap
+    };
+    let row_h = if compact_vert {
+        spec.row_h.min(68)
+    } else {
+        spec.row_h
+    };
+    let font_card_h = if compact_vert {
+        spec.font_card_h.min(88)
+    } else {
+        spec.font_card_h
+    };
+    let font_header_h = if compact_vert {
+        spec.font_header_h.min(36)
+    } else {
+        spec.font_header_h
+    };
     let row_gap = |t: &mut Tree| t.gap(1, sheet_row_gap);
 
     // Helper: make row label (width 160px)
@@ -1425,12 +1444,12 @@ pub fn build_typeset_screen_for_size(
         t.add(Node::row(20).cross(Cross::Center), [label, badge])
     } else {
         let cjk_sample = tr(Msg::TypesetSampleCjk);
-        let total_pages = v.cjk_fonts.len().max(1).div_ceil(FONTS_PER_PAGE);
+        let total_pages = v.cjk_fonts.len().max(1).div_ceil(fonts_per_page);
         let cjk_page = v.cjk_page.min(total_pages - 1);
-        let cjk_start = cjk_page * FONTS_PER_PAGE;
-        let cjk_end = (cjk_start + FONTS_PER_PAGE).min(v.cjk_fonts.len());
+        let cjk_start = cjk_page * fonts_per_page;
+        let cjk_end = (cjk_start + fonts_per_page).min(v.cjk_fonts.len());
         let shown_cjk = cjk_end.saturating_sub(cjk_start);
-        let cjk_multi = v.cjk_fonts.len() > FONTS_PER_PAGE;
+        let cjk_multi = v.cjk_fonts.len() > fonts_per_page;
         let cjk_has_prev = cjk_multi && cjk_page > 0;
         let cjk_has_next = cjk_multi && cjk_end < v.cjk_fonts.len();
         let (cjk_hard, cjk_pref) = font_chip_widths(
@@ -1442,9 +1461,9 @@ pub fn build_typeset_screen_for_size(
             true,
         );
         let arrow_w = if cjk_multi { 2 * 56 } else { 0 };
-        let gaps = 14 * (FONTS_PER_PAGE as i32 + if cjk_multi { 2 } else { 0 } - 1);
+        let gaps = 14 * (fonts_per_page as i32 + if cjk_multi { 2 } else { 0 } - 1);
         let free = (content_width - arrow_w - gaps).max(1);
-        let cjk_weights = chip_weights(&cjk_hard, &cjk_pref, free, FONTS_PER_PAGE as i32, true)
+        let cjk_weights = chip_weights(&cjk_hard, &cjk_pref, free, fonts_per_page as i32, true)
             .unwrap_or_else(|| vec![1; shown_cjk]);
         let mut cjk_row_children = Vec::new();
         if cjk_multi {
@@ -1477,7 +1496,7 @@ pub fn build_typeset_screen_for_size(
                 cjk_weights[slot],
             ));
         }
-        for _ in shown_cjk..FONTS_PER_PAGE {
+        for _ in shown_cjk..fonts_per_page {
             cjk_row_children.push(t.spacer(1));
         }
         if cjk_multi {
@@ -1514,12 +1533,12 @@ pub fn build_typeset_screen_for_size(
         t.add(Node::row(20).cross(Cross::Center), [label, badge])
     } else {
         let latin_sample = tr(Msg::TypesetSampleLatin);
-        let total_pages = v.latin_fonts.len().max(1).div_ceil(FONTS_PER_PAGE);
+        let total_pages = v.latin_fonts.len().max(1).div_ceil(fonts_per_page);
         let latin_page = v.latin_page.min(total_pages - 1);
-        let latin_start = latin_page * FONTS_PER_PAGE;
-        let latin_end = (latin_start + FONTS_PER_PAGE).min(v.latin_fonts.len());
+        let latin_start = latin_page * fonts_per_page;
+        let latin_end = (latin_start + fonts_per_page).min(v.latin_fonts.len());
         let shown_latin = latin_end.saturating_sub(latin_start);
-        let latin_multi = v.latin_fonts.len() > FONTS_PER_PAGE;
+        let latin_multi = v.latin_fonts.len() > fonts_per_page;
         let latin_has_prev = latin_multi && latin_page > 0;
         let latin_has_next = latin_multi && latin_end < v.latin_fonts.len();
         let (latin_hard, latin_pref) = font_chip_widths(
@@ -1532,10 +1551,10 @@ pub fn build_typeset_screen_for_size(
             false,
         );
         let arrow_w = if latin_multi { 2 * 56 } else { 0 };
-        let gaps = 14 * (FONTS_PER_PAGE as i32 + if latin_multi { 2 } else { 0 } - 1);
+        let gaps = 14 * (fonts_per_page as i32 + if latin_multi { 2 } else { 0 } - 1);
         let free = (content_width - arrow_w - gaps).max(1);
         let latin_weights =
-            chip_weights(&latin_hard, &latin_pref, free, FONTS_PER_PAGE as i32, true)
+            chip_weights(&latin_hard, &latin_pref, free, fonts_per_page as i32, true)
                 .unwrap_or_else(|| vec![1; shown_latin]);
         let mut latin_row_children = Vec::new();
         if latin_multi {
@@ -1568,7 +1587,7 @@ pub fn build_typeset_screen_for_size(
                 latin_weights[slot],
             ));
         }
-        for _ in shown_latin..FONTS_PER_PAGE {
+        for _ in shown_latin..fonts_per_page {
             latin_row_children.push(t.spacer(1));
         }
         if latin_multi {
@@ -2047,7 +2066,7 @@ pub fn build_typeset_screen_for_size(
         ],
     );
     let sheet_pad = t.pad(
-        Insets::new(16, SHEET_PADDING, 20, SHEET_PADDING),
+        Insets::new(spec.top_pad, pad_x, spec.bottom_pad, pad_x),
         sheet_content,
     );
     let sheet_node = t.add(
@@ -2083,10 +2102,17 @@ fn build_fixed_typeset_screen(
     size: Size,
 ) -> (NodeId, TypesetIds) {
     let dpi = st.density.dpi() as f32;
-    let compact = size.w < COMPACT_WIDTH;
+    let spec = TypesetSpec::for_size(size, st.density);
+    let compact = spec.compact;
     let compact_vert = compact || size.w > size.h;
     let reference_width = (size.w as f32 * 300.0 / dpi).round() as i32;
-    let content_width = (reference_width - 2 * SHEET_PADDING).max(1);
+    let natural_width = (reference_width - 2 * spec.sheet_pad_x).max(1);
+    let content_width = if spec.max_content_w > 0 {
+        natural_width.min(spec.max_content_w)
+    } else {
+        natural_width
+    };
+    let pad_x = ((reference_width - content_width) / 2).max(0);
     let mut m = Measure {
         text,
         density: dpi / 300.0,
@@ -2117,11 +2143,11 @@ fn build_fixed_typeset_screen(
     };
     let header_label = t.label(&header_text, st.font_xs().gray(INK_2));
     let header_align = t.align(0.0, 0.5, header_label);
-    let header_pad = t.pad(Insets::vh(0, SHEET_PADDING), header_align);
+    let header_pad = t.pad(Insets::vh(0, pad_x), header_align);
     let top_bar = t.add(
         Node::new(Kind::Fixed {
             w: None,
-            h: Some(96),
+            h: Some(spec.top_bar_h),
         })
         .action(action::COLLAPSE)
         .feedback(Feedback::None),
@@ -2139,9 +2165,10 @@ fn build_fixed_typeset_screen(
 
     // 3. Sheet header: "漫画与版式" + "收起".
     let collapse_text = tr(Msg::TypesetCollapse);
-    let collapse_btn = chip_button(t, st, collapse_text, action::COLLAPSE, false, None, 72, 1);
+    let hb = spec.header_button_h;
+    let collapse_btn = chip_button(t, st, collapse_text, action::COLLAPSE, false, None, hb, 1);
     let collapse_w = 140.max((chip_widths(&mut m, collapse_text, false).1 * 6 + 4) / 5);
-    let collapse_fixed = t.fixed(Some(collapse_w), Some(72), Some(collapse_btn));
+    let collapse_fixed = t.fixed(Some(collapse_w), Some(hb), Some(collapse_btn));
 
     let sheet_title = t.label(tr(Msg::TypesetFixedTitle), st.font_base().bold());
     let header_spacer = t.spacer(1);
@@ -2150,9 +2177,21 @@ fn build_fixed_typeset_screen(
         [sheet_title, header_spacer, collapse_fixed],
     );
 
-    let sheet_row_gap = if compact_vert { 10 } else { 14 };
-    let chip_h = if compact_vert { 64 } else { 72 };
-    let header_h = if compact_vert { 34 } else { 38 };
+    let sheet_row_gap = if compact_vert {
+        spec.row_gap.min(10)
+    } else {
+        spec.row_gap + 2
+    };
+    let chip_h = if compact_vert {
+        spec.row_h.min(64)
+    } else {
+        spec.row_h.min(72)
+    };
+    let header_h = if compact_vert {
+        spec.font_header_h.min(34)
+    } else {
+        spec.font_header_h
+    };
 
     let make_label = |t: &mut Tree, text: &str, width: i32| {
         let l = t.label(text, st.font_xs());
@@ -2401,7 +2440,7 @@ fn build_fixed_typeset_screen(
         ],
     );
     let sheet_pad = t.pad(
-        Insets::new(16, SHEET_PADDING, 24, SHEET_PADDING),
+        Insets::new(spec.top_pad, pad_x, spec.bottom_pad, pad_x),
         sheet_content,
     );
     let sheet_node = t.add(

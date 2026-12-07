@@ -214,8 +214,12 @@ fn archive_groups_and_secrets_are_mapped() {
     let row = |archive: serde_json::Value| ShelfBook {
         book_id: "100001".to_string(),
         title: Some("Book".to_string()),
+        author: None,
+        book_info: None,
         format: Some("epub".to_string()),
         finished: Some(false),
+        finish_reading: None,
+        marked_status: None,
         secret: Some(true),
         progress: Some(42),
         reading_time: Some(60),
@@ -235,6 +239,159 @@ fn archive_groups_and_secrets_are_mapped() {
     assert!(mapped[0].secret);
     assert_eq!(mapped[0].progress, Some(42));
     assert_eq!(mapped[0].format, "epub");
+}
+
+#[test]
+fn shelf_sync_published_books_and_cache_status_roundtrip() {
+    use aristotle_library::index::Status;
+    use aristotle_library::{Library, Locator, Progress, ScanOptions};
+    use inkread_core::weread::model::ShelfBookProgress;
+
+    let sync = ShelfSync {
+        synckey: Some(99),
+        books: vec![
+            ShelfBook {
+                book_id: "unread-pub".into(),
+                title: Some("Unread Published".into()),
+                author: None,
+                book_info: None,
+                format: Some("epub".into()),
+                // Publication finished flag (`1`), NOT user reading completion.
+                finished: Some(true),
+                finish_reading: None,
+                marked_status: Some(1),
+                secret: Some(false),
+                progress: None,
+                reading_time: None,
+                archive: None,
+            },
+            ShelfBook {
+                book_id: "reading-pub".into(),
+                title: Some("Reading Published".into()),
+                author: None,
+                book_info: None,
+                format: Some("epub".into()),
+                finished: Some(true),
+                finish_reading: Some(false),
+                marked_status: Some(1),
+                secret: Some(false),
+                progress: None,
+                reading_time: None,
+                archive: None,
+            },
+            ShelfBook {
+                book_id: "done-pub".into(),
+                title: Some("Done Published".into()),
+                author: None,
+                book_info: None,
+                format: Some("epub".into()),
+                finished: Some(true),
+                finish_reading: Some(true),
+                marked_status: Some(4),
+                secret: Some(false),
+                progress: Some(100),
+                reading_time: Some(900),
+                archive: None,
+            },
+        ],
+        book_progress: vec![ShelfBookProgress {
+            book_id: "reading-pub".into(),
+            progress: Some(48),
+            reading_time: Some(120),
+            update_time: Some(1000),
+            finish_reading: None,
+        }],
+    };
+    let mapped = shelf_books_from_sync(&sync, &WereadDownloads::default());
+    assert_eq!(mapped.len(), 3);
+    assert_eq!(mapped[0].progress, None);
+    assert!(!mapped[0].finished);
+    assert_eq!(mapped[1].progress, Some(48));
+    assert!(!mapped[1].finished);
+    assert_eq!(mapped[2].progress, Some(100));
+    assert!(mapped[2].finished);
+
+    // Updating a cached card clears stale `finished` when local status moves back to Unread/Reading.
+    let dir = crate::testdir("weread-shelf-cache");
+    let books_dir = dir.join("books");
+    std::fs::create_dir_all(&books_dir).unwrap();
+    std::fs::write(books_dir.join("sample.txt"), b"WeRead status test.").unwrap();
+    let mut lib = Library::open(dir.join("data")).unwrap();
+    lib.scan(&books_dir, &ScanOptions::default()).unwrap();
+    let id = lib.books()[0].id.clone();
+
+    let mut state = WereadState::new();
+    state.ensure_loaded(&dir);
+    state.set_credentials(Credentials::new("vid", "access", "refresh", "dev"));
+    state.save();
+    state.books = mapped;
+    state.save_shelf_cache();
+
+    state.set_book_progress("done-pub", 35);
+    assert_eq!(state.books[2].progress, Some(35));
+    assert!(!state.books[2].finished);
+
+    lib.set_status(&id, Status::Unread);
+    let rec = lib.book(&id).unwrap().clone();
+    assert!(state.set_book_from_record("done-pub", &rec));
+    assert_eq!(state.books[2].progress, None);
+    assert!(!state.books[2].finished);
+
+    lib.set_progress(
+        &id,
+        Progress {
+            fraction: 0.62,
+            locator: Locator::Page { index: 6 },
+            updated: 123,
+            source: None,
+            page: None,
+        },
+    );
+    let rec = lib.book(&id).unwrap().clone();
+    assert!(state.set_book_from_record("unread-pub", &rec));
+    assert_eq!(state.books[0].progress, Some(62));
+    assert!(!state.books[0].finished);
+
+    // Reload from disk cache and verify persistence.
+    let mut reloaded = WereadState::new();
+    reloaded.ensure_loaded(&dir);
+    assert_eq!(reloaded.books.len(), 3);
+    assert_eq!(reloaded.books[0].progress, Some(62));
+    assert!(!reloaded.books[0].finished);
+    assert_eq!(reloaded.books[2].progress, None);
+    assert!(!reloaded.books[2].finished);
+
+    // Legacy unversioned bare-array cache with stale `finished: true` must NOT
+    // trust `finished` when progress is absent or < 100.
+    let legacy_cache = serde_json::json!([
+        {"id": "stale-none", "title": "A", "format": "epub", "progress": null, "finished": true},
+        {"id": "stale-mid", "title": "B", "format": "epub", "progress": 48, "finished": true},
+        {"id": "true-done", "title": "C", "format": "epub", "progress": 100, "finished": true}
+    ]);
+    std::fs::write(
+        dir.join(SHELF_CACHE_FILE),
+        serde_json::to_vec(&legacy_cache).unwrap(),
+    )
+    .unwrap();
+    let mut from_legacy = WereadState::new();
+    from_legacy.ensure_loaded(&dir);
+    assert_eq!(from_legacy.books.len(), 3);
+    assert!(!from_legacy.books[0].finished);
+    assert_eq!(from_legacy.books[0].progress, None);
+    assert!(!from_legacy.books[1].finished);
+    assert_eq!(from_legacy.books[1].progress, Some(48));
+    assert!(from_legacy.books[2].finished);
+    assert_eq!(from_legacy.books[2].progress, Some(100));
+
+    // Signing out invalidates in-flight shelf tokens and clears loading state.
+    from_legacy.loading = true;
+    let in_flight_token = from_legacy.token;
+    from_legacy.forget_credentials();
+    assert!(!from_legacy.signed_in);
+    assert!(!from_legacy.loading);
+    assert_ne!(from_legacy.token, in_flight_token);
+    assert!(from_legacy.books.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------- download
@@ -653,4 +810,177 @@ fn a_server_book_id_cannot_escape_the_download_directories() {
     assert_eq!(safe_book_id("100001"), "100001");
     assert_eq!(safe_book_id("../../etc/passwd"), "etcpasswd");
     assert_eq!(safe_book_id(".."), "book");
+}
+
+#[test]
+fn weread_author_persists_resolves_and_matches_search_index() {
+    use aristotle_library::{Library, ScanOptions};
+    use aristotle_ui::screens::library as ui_lib;
+    use aristotle_ui::screens::search::SearchIndex;
+    use inkread_core::weread::model::ShelfBookInfo;
+    use inkread_core::weread::{BookMapping, BookMappingStore};
+
+    let sync = ShelfSync {
+        synckey: Some(12),
+        books: vec![
+            ShelfBook {
+                book_id: "wr-top".into(),
+                title: Some("红楼梦".into()),
+                author: Some("曹雪芹".into()),
+                book_info: None,
+                format: Some("epub".into()),
+                finished: Some(false),
+                finish_reading: None,
+                marked_status: None,
+                secret: None,
+                progress: Some(10),
+                reading_time: None,
+                archive: None,
+            },
+            ShelfBook {
+                book_id: "wr-nested".into(),
+                title: Some("三体".into()),
+                author: None,
+                book_info: Some(ShelfBookInfo {
+                    author: Some("刘慈欣".into()),
+                }),
+                format: Some("epub".into()),
+                finished: Some(false),
+                finish_reading: None,
+                marked_status: None,
+                secret: None,
+                progress: None,
+                reading_time: None,
+                archive: None,
+            },
+            ShelfBook {
+                book_id: "wr-local-fallback".into(),
+                title: Some("本地补全".into()),
+                author: None,
+                book_info: None,
+                format: Some("txt".into()),
+                finished: Some(false),
+                finish_reading: None,
+                marked_status: None,
+                secret: None,
+                progress: None,
+                reading_time: None,
+                archive: None,
+            },
+        ],
+        book_progress: Vec::new(),
+    };
+
+    let dir = crate::testdir("weread-author-search");
+    let books_dir = dir.join("books");
+    std::fs::create_dir_all(&books_dir).unwrap();
+    std::fs::write(
+        books_dir.join("fallback.txt"),
+        "书名：本地补全\n作者：余华\n正文内容。\n",
+    )
+    .unwrap();
+    let mut lib = Library::open(dir.join("data")).unwrap();
+    lib.scan(&books_dir, &ScanOptions::default()).unwrap();
+    let local_hash = lib.books()[0].id.clone();
+
+    let mut state = WereadState::new();
+    state.ensure_loaded(&dir);
+    state.set_credentials(Credentials::new("vid", "access", "refresh", "dev"));
+    state.save();
+    state.books = shelf_books_from_sync(&sync, &state.downloads);
+    state.authors = shelf_authors_from_sync(&sync);
+    state.save_shelf_cache();
+
+    // Register local download mapping for fallback book.
+    std::fs::create_dir_all(dir.join("weread")).unwrap();
+    let map_path = dir.join("weread/books.json");
+    let mut mapping = BookMappingStore::load(&map_path).unwrap();
+    mapping.insert(
+        "wr-local-fallback",
+        BookMapping {
+            hash: local_hash,
+            title: "本地补全".into(),
+            format: "txt".into(),
+            synckey: None,
+        },
+    );
+    mapping.save().unwrap();
+
+    // Reload from persisted cache to verify authors survive restart.
+    let mut reloaded = WereadState::new();
+    reloaded.ensure_loaded(&dir);
+    assert_eq!(reloaded.resolve_author("wr-top", &lib), "曹雪芹");
+    assert_eq!(reloaded.resolve_author("wr-nested", &lib), "刘慈欣");
+    assert_eq!(reloaded.resolve_author("wr-local-fallback", &lib), "余华");
+
+    // Verify full-name, pinyin, and initial search matches all three authors.
+    let ui_books: Vec<ui_lib::Book> = reloaded
+        .books
+        .iter()
+        .map(|b| {
+            let author = reloaded.resolve_author(&b.id, &lib);
+            ui_lib::Book::new(&b.title, &author, 0.0)
+        })
+        .collect();
+    let index = SearchIndex::build(&ui_books);
+    assert_eq!(index.search("曹雪芹"), vec![0]);
+    assert_eq!(index.search("caoxueqin"), vec![0]);
+    assert_eq!(index.search("cxq"), vec![0]);
+    assert_eq!(index.search("lcx"), vec![1]);
+    assert_eq!(index.search("yuhua"), vec![2]);
+    assert_eq!(index.search("yh"), vec![2]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn weread_shelf_clamps_non_finished_100_percent_progress_to_99_and_matches_cache() {
+    use inkread_core::weread::model::ShelfBookProgress;
+
+    let sync = ShelfSync {
+        synckey: Some(18),
+        books: vec![ShelfBook {
+            book_id: "wr-conflict-100".into(),
+            title: Some("未读完百进度".into()),
+            author: Some("作者".into()),
+            book_info: None,
+            format: Some("epub".into()),
+            finished: Some(true),
+            finish_reading: Some(true),
+            marked_status: Some(4),
+            secret: None,
+            progress: Some(100),
+            reading_time: Some(600),
+            archive: None,
+        }],
+        book_progress: vec![ShelfBookProgress {
+            book_id: "wr-conflict-100".into(),
+            progress: Some(100),
+            reading_time: Some(720),
+            update_time: Some(1_700_000_000),
+            finish_reading: Some(false),
+        }],
+    };
+
+    let dir = crate::testdir("weread-clamp-non-finished-100");
+    let mut state = WereadState::new();
+    state.ensure_loaded(&dir);
+    state.set_credentials(Credentials::new("vid", "access", "refresh", "dev"));
+    state.save();
+    state.books = shelf_books_from_sync(&sync, &state.downloads);
+    state.authors = shelf_authors_from_sync(&sync);
+
+    assert_eq!(state.books.len(), 1);
+    assert!(!state.books[0].finished);
+    assert_eq!(state.books[0].progress, Some(99));
+
+    // Online mapping and reloaded shelf cache must agree (both Reading 99%, never Finished).
+    state.save_shelf_cache();
+    let mut reloaded = WereadState::new();
+    reloaded.ensure_loaded(&dir);
+    assert_eq!(reloaded.books.len(), 1);
+    assert!(!reloaded.books[0].finished);
+    assert_eq!(reloaded.books[0].progress, Some(99));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

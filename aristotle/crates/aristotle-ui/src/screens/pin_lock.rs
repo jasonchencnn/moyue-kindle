@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! 4-digit PIN passcode screen for both unlocking the app and managing
-//! (setting, changing, or disabling) the lock passcode from Settings.
+//! Numeric keypad for app PIN management and public codes.
 
 use aristotle_i18n::{tr, Msg};
 
@@ -12,6 +11,62 @@ use crate::tree::{ActionId, Cross, Kind, Node, NodeId, Tree};
 
 /// Fixed length of the app lock PIN.
 pub const PIN_LEN: usize = 4;
+
+/// Length of a public theme work code.
+pub const WORK_CODE_LEN: usize = 6;
+
+/// Public numeric input. Keeps leading zeroes and accepts only keypad digits.
+pub struct NumericCode {
+    length: usize,
+    digits: String,
+}
+
+impl NumericCode {
+    /// Creates an empty code for a keypad with 1 to 12 positions.
+    pub fn new(length: usize) -> Option<Self> {
+        (1..=12).contains(&length).then(|| Self {
+            length,
+            digits: String::with_capacity(length),
+        })
+    }
+
+    /// The current digits, without placeholders or separators.
+    pub fn digits(&self) -> &str {
+        &self.digits
+    }
+
+    /// Handles a keypad action and returns the code when its final digit is entered.
+    /// The caller handles cancellation separately.
+    pub fn apply_action(&mut self, id: ActionId) -> Option<&str> {
+        match id {
+            action::CLEAR => self.digits.clear(),
+            action::BACKSPACE => {
+                self.digits.pop();
+            }
+            id if self.digits.len() < self.length => {
+                let digit = id
+                    .checked_sub(action::DIGIT_BASE)
+                    .filter(|&digit| digit < 10)?;
+                self.digits.push(char::from(b'0' + digit as u8));
+                return (self.digits.len() == self.length).then_some(self.digits.as_str());
+            }
+            _ => (),
+        }
+        None
+    }
+
+    /// Shows entered digits and empty positions, grouping work codes `XXX-XXX`.
+    pub fn display(&self) -> String {
+        let mut display = String::new();
+        for i in 0..self.length {
+            if self.length == WORK_CODE_LEN && i == WORK_CODE_LEN / 2 {
+                display.push('-');
+            }
+            display.push(char::from(*self.digits.as_bytes().get(i).unwrap_or(&b'X')));
+        }
+        display
+    }
+}
 
 /// Actions emitted by [`PinLockView`].
 pub mod action {
@@ -56,13 +111,34 @@ pub struct PinLockView<'a> {
     pub error: Option<&'a str>,
 }
 
+/// Text and input state for a public numeric keypad screen.
+pub struct NumericCodeView<'a> {
+    /// Device status shown above the keypad.
+    pub status: StatusLine<'a>,
+    /// Caller-provided screen title.
+    pub title: &'a str,
+    /// Caller-provided instructions for entering the code.
+    pub prompt: &'a str,
+    /// Current keypad input.
+    pub code: &'a NumericCode,
+    /// Optional inline error.
+    pub error: Option<&'a str>,
+}
+
+/// Builds a cancellable numeric keypad that displays the entered digits.
+pub fn build_numeric_code(s: &Styles, v: &NumericCodeView<'_>) -> Tree {
+    build_keypad(
+        s,
+        &v.status,
+        v.title,
+        v.prompt,
+        Some((&v.code.display(), v.error)),
+        true,
+    )
+}
+
 /// Build the PIN lock / passcode management screen tree.
 pub fn build(s: &Styles, v: &PinLockView<'_>) -> Tree {
-    let mut t = Tree::new();
-    let status = status_line(&mut t, s, &v.status).root;
-    let sep = t.rule(2, INK);
-
-    let title_text = tr(Msg::DeviceSettingsDevPinTitle);
     let prompt_text = match v.mode {
         PinMode::Unlock => tr(Msg::DeviceSettingsDevPinEnter),
         PinMode::SetNew => tr(Msg::DeviceSettingsDevPinSet),
@@ -70,54 +146,43 @@ pub fn build(s: &Styles, v: &PinLockView<'_>) -> Tree {
         PinMode::VerifyOld => tr(Msg::DeviceSettingsDevPinVerify),
         PinMode::Manage => tr(Msg::DeviceSettingsDevPinOn),
     };
+    let dots: String = (0..PIN_LEN)
+        .map(|i| if i < v.entered_len { "●" } else { "○" })
+        .collect::<Vec<_>>()
+        .join("   ");
+    build_keypad(
+        s,
+        &v.status,
+        tr(Msg::DeviceSettingsDevPinTitle),
+        prompt_text,
+        (v.mode != PinMode::Manage).then_some((dots.as_str(), v.error)),
+        v.mode != PinMode::Unlock,
+    )
+}
+
+fn build_keypad(
+    s: &Styles,
+    status: &StatusLine<'_>,
+    title_text: &str,
+    prompt_text: &str,
+    input: Option<(&str, Option<&str>)>,
+    can_cancel: bool,
+) -> Tree {
+    let mut t = Tree::new();
+    let status = status_line(&mut t, s, status).root;
+    let sep = t.rule(2, INK);
 
     let title = t.text(Paragraph::plain(title_text, s.title(), Align::Center));
     let prompt = t.text(Paragraph::plain(prompt_text, s.ui(), Align::Center));
 
     let mut body_items = vec![title, t.gap(1, 18), prompt, t.gap(1, 28)];
 
-    if v.mode == PinMode::Manage {
-        let change_btn = action_button(
-            &mut t,
-            s,
-            tr(Msg::DeviceSettingsDevPinChange),
-            action::CHANGE_PIN,
-            true,
-        );
-        let disable_btn = action_button(
-            &mut t,
-            s,
-            tr(Msg::DeviceSettingsDevPinDisable),
-            action::DISABLE_PIN,
-            false,
-        );
-        let cancel_btn = action_button(
-            &mut t,
-            s,
-            tr(Msg::DeviceSettingsDevPinCancel),
-            action::CANCEL,
-            false,
-        );
-        body_items.push(change_btn);
-        body_items.push(t.gap(1, 24));
-        body_items.push(disable_btn);
-        body_items.push(t.gap(1, 24));
-        body_items.push(cancel_btn);
-    } else {
-        // 4-dot PIN indicator row.
-        let mut dots = String::with_capacity(PIN_LEN * 4);
-        let filled = v.entered_len.min(PIN_LEN);
-        for i in 0..PIN_LEN {
-            if i > 0 {
-                dots.push_str("   ");
-            }
-            dots.push(if i < filled { '●' } else { '○' });
-        }
-        let dots_node = t.text(Paragraph::plain(&dots, s.title(), Align::Center));
-        body_items.push(dots_node);
+    if let Some((display, error)) = input {
+        let indicator = t.text(Paragraph::plain(display, s.title(), Align::Center));
+        body_items.push(indicator);
         body_items.push(t.gap(1, 18));
 
-        if let Some(err) = v.error {
+        if let Some(err) = error {
             let err_node = t.text(Paragraph::plain(err, s.ui(), Align::Center));
             body_items.push(err_node);
             body_items.push(t.gap(1, 18));
@@ -176,7 +241,7 @@ pub fn build(s: &Styles, v: &PinLockView<'_>) -> Tree {
         let keypad = t.add(Node::column(18).cross(Cross::Center), keypad_rows);
         body_items.push(keypad);
 
-        if v.mode != PinMode::Unlock {
+        if can_cancel {
             body_items.push(t.gap(1, 28));
             let cancel_btn = action_button(
                 &mut t,
@@ -187,6 +252,33 @@ pub fn build(s: &Styles, v: &PinLockView<'_>) -> Tree {
             );
             body_items.push(cancel_btn);
         }
+    } else {
+        let change_btn = action_button(
+            &mut t,
+            s,
+            tr(Msg::DeviceSettingsDevPinChange),
+            action::CHANGE_PIN,
+            true,
+        );
+        let disable_btn = action_button(
+            &mut t,
+            s,
+            tr(Msg::DeviceSettingsDevPinDisable),
+            action::DISABLE_PIN,
+            false,
+        );
+        let cancel_btn = action_button(
+            &mut t,
+            s,
+            tr(Msg::DeviceSettingsDevPinCancel),
+            action::CANCEL,
+            false,
+        );
+        body_items.push(change_btn);
+        body_items.push(t.gap(1, 24));
+        body_items.push(disable_btn);
+        body_items.push(t.gap(1, 24));
+        body_items.push(cancel_btn);
     }
 
     let col = t.add(Node::column(0).cross(Cross::Center), body_items);
@@ -238,6 +330,59 @@ mod tests {
         (0..tree.len() as u32)
             .map(NodeId)
             .find(|&id| tree.node(id).action == Some(target))
+    }
+
+    #[test]
+    fn work_code_uses_the_keypad_and_keeps_leading_zeroes() {
+        let mut code = NumericCode::new(WORK_CODE_LEN).unwrap();
+        assert_eq!(code.display(), "XXX-XXX");
+        assert_eq!(code.apply_action(action::DIGIT_BASE + 10), None);
+        for digit in [0, 8, 2, 9, 1] {
+            assert_eq!(code.apply_action(action::DIGIT_BASE + digit), None);
+        }
+        assert_eq!(code.display(), "082-91X");
+        assert_eq!(code.apply_action(action::DIGIT_BASE + 7), Some("082917"));
+        assert_eq!(code.apply_action(action::DIGIT_BASE + 9), None);
+        assert_eq!(code.digits(), "082917");
+
+        let profile = crate::geom::Screen::new(600, 800, 167).unwrap();
+        let s = Styles::new(FamilyId(0)).with_density(profile.density);
+        let tree = build_numeric_code(
+            &s,
+            &NumericCodeView {
+                status: status(),
+                title: "Theme code",
+                prompt: "Enter six digits",
+                code: &code,
+                error: None,
+            },
+        );
+        let mut ui = Ui::with_screen(tree, TextEngine::new(Fonts::embedded()), profile);
+        ui.render();
+        let labels: Vec<_> = (0..ui.tree.len() as u32)
+            .filter_map(|id| match &ui.tree.node(NodeId(id)).kind {
+                Kind::Text { para, .. } => Some(para.text()),
+                _ => None,
+            })
+            .collect();
+        for expected in ["Theme code", "Enter six digits", "082-917"] {
+            assert!(labels.iter().any(|label| label == expected));
+        }
+        for id in (action::DIGIT_BASE..action::DIGIT_BASE + 10).chain([
+            action::CLEAR,
+            action::BACKSPACE,
+            action::CANCEL,
+        ]) {
+            let node = find_action(&ui.tree, id).unwrap();
+            let rect = ui.tree.rect(node);
+            assert!(!rect.is_empty() && ui.bounds().contains_rect(&rect));
+            assert_eq!(ui.tree.hit(rect.center()), crate::tree::Hit::Target(node));
+        }
+
+        assert_eq!(code.apply_action(action::BACKSPACE), None);
+        assert_eq!(code.display(), "082-91X");
+        assert_eq!(code.apply_action(action::CLEAR), None);
+        assert_eq!(code.display(), "XXX-XXX");
     }
 
     #[test]

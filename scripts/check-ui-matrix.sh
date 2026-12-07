@@ -30,10 +30,31 @@ PROFILES=(
   "scribe:1860x2480:300"
 )
 
+# Follow the repository's cache convention: `tools/env.sh` sets
+# $ARISTOTLE_CACHE and the build output belongs in its target directory. An
+# explicit $CARGO_TARGET_DIR always wins, and a plain checkout without either
+# falls back to aristotle/target.
+if [ -z "${CARGO_TARGET_DIR:-}" ] && [ -n "${ARISTOTLE_CACHE:-}" ]; then
+  export CARGO_TARGET_DIR="$ARISTOTLE_CACHE/target"
+fi
+
 cargo build --manifest-path "$repo_root/aristotle/Cargo.toml" \
   -p aristotle-ui --bin aristotle-ui-preview --release >/dev/null
 
-BIN="$repo_root/aristotle/target/release/aristotle-ui-preview"
+BIN=""
+for candidate in \
+  "${CARGO_TARGET_DIR:+$CARGO_TARGET_DIR/release/aristotle-ui-preview}" \
+  "${ARISTOTLE_CACHE:+${ARISTOTLE_CACHE}/target/release/aristotle-ui-preview}" \
+  "$repo_root/aristotle/target/release/aristotle-ui-preview"; do
+  if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+    BIN="$candidate"
+    break
+  fi
+done
+if [ -z "$BIN" ]; then
+  echo "aristotle-ui-preview not found after the build" >&2
+  exit 1
+fi
 mkdir -p "$OUT_BASE"
 
 total_findings=0

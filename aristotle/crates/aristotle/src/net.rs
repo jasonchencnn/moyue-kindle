@@ -243,6 +243,66 @@ impl Done {
     }
 }
 
+/// Cloud BookSource worker messages, consumed by the channel controller.
+pub(crate) enum BookSourceDone {
+    Request(Result<crate::booksource::Response, inkread_core::booksource::BookSourceError>),
+    Progress(crate::booksource::Progress),
+    Download(Result<(aristotle_net::booksource::DownloadedEpub, usize), String>),
+}
+
+/// Z-Library worker messages, consumed by the Z-Library screen controller.
+pub(crate) enum ZLibraryDone {
+    Session {
+        token: u64,
+        new_device_token: Option<String>,
+        result: Result<
+            aristotle_net::zlibrary::ZLibrarySession,
+            aristotle_net::zlibrary::ZLibraryError,
+        >,
+    },
+    Login {
+        token: u64,
+        new_device_token: Option<String>,
+        result: Result<
+            aristotle_net::zlibrary::ZLibrarySession,
+            aristotle_net::zlibrary::ZLibraryError,
+        >,
+    },
+    Logout {
+        token: u64,
+        result: Result<(), aristotle_net::zlibrary::ZLibraryError>,
+    },
+    Search {
+        token: u64,
+        query: String,
+        page: u32,
+        result: Result<
+            aristotle_net::zlibrary::ZLibrarySearchResponse,
+            aristotle_net::zlibrary::ZLibraryError,
+        >,
+    },
+    Quota {
+        token: u64,
+        result:
+            Result<aristotle_net::zlibrary::ZLibraryQuota, aristotle_net::zlibrary::ZLibraryError>,
+    },
+    DownloadProgress {
+        token: u64,
+        key: String,
+        bytes: u64,
+        total: Option<u64>,
+    },
+    Downloaded {
+        token: u64,
+        key: String,
+        title: String,
+        result: Result<
+            aristotle_net::zlibrary::ZLibraryDownloaded,
+            aristotle_net::zlibrary::ZLibraryError,
+        >,
+    },
+}
+
 /// Where `accounts.json` goes: `/var/local/aristotle`, the agent's folder,
 /// or `$ARISTOTLE_ACCOUNTS_DIR` (development). It must be a folder only
 /// this user owns and writes (`aristotle_net::store::private_dir`).
@@ -273,12 +333,18 @@ pub struct Net {
     tx: Sender<Done>,
     rx: Receiver<Done>,
     running: usize,
+    booksource_tx: Sender<BookSourceDone>,
+    booksource_rx: Receiver<BookSourceDone>,
+    zlibrary_tx: Sender<ZLibraryDone>,
+    zlibrary_rx: Receiver<ZLibraryDone>,
 }
 
 impl Net {
     /// The settings, with any changed import file read in.
     pub fn new(paths: Paths) -> Net {
         let (tx, rx) = crate::wake::channel();
+        let (booksource_tx, booksource_rx) = crate::wake::channel();
+        let (zlibrary_tx, zlibrary_rx) = crate::wake::channel();
         // A folder that could leak passwords is not read either: settings
         // then last for this run only, and saving reports why.
         let accounts = match aristotle_net::store::private_dir(&paths.state) {
@@ -298,6 +364,10 @@ impl Net {
             tx,
             rx,
             running: 0,
+            booksource_tx,
+            booksource_rx,
+            zlibrary_tx,
+            zlibrary_rx,
         };
         for msg in net.import(false) {
             perf!("net: {msg}");
@@ -427,8 +497,12 @@ impl Net {
     /// the settings with the *device's* policy instead, and writes only the
     /// difference. In `off` mode, or without the agent, it does nothing.
     pub fn reconcile_allow_entries(&self) {
+        self.reconcile_entries(self.accounts.allow_entries());
+    }
+
+    /// Reconcile the actual policy before a feature sends its first request.
+    pub(crate) fn reconcile_entries(&self, wanted: BTreeSet<(String, &'static str)>) {
         let policy = Self::policy();
-        let wanted = self.accounts.allow_entries();
         for (entry, feature) in aristotle_net::policy::missing_entries(&policy, &wanted) {
             match system::net_allow(true, &entry, feature) {
                 Ok(msg) => perf!("net: allowlist: {msg}"),
@@ -459,6 +533,60 @@ impl Net {
             Ok(_) => self.running += 1,
             Err(e) => eprintln!("aristotle: can't start the {name} thread: {e}"),
         }
+    }
+
+    /// Run a Cloud BookSource job and wake the app when it reports back.
+    pub(crate) fn spawn_booksource(
+        &mut self,
+        job: impl FnOnce(&Sender<BookSourceDone>) -> BookSourceDone + Send + 'static,
+    ) -> std::io::Result<()> {
+        let tx = self.booksource_tx.clone();
+        std::thread::Builder::new()
+            .name("net-booksource".into())
+            .spawn(move || {
+                let _ = tx.send(job(&tx));
+            })?;
+        self.running += 1;
+        Ok(())
+    }
+
+    /// Take the completed Cloud BookSource work and progress reports.
+    pub(crate) fn poll_booksource(&mut self) -> Vec<BookSourceDone> {
+        self.booksource_rx
+            .try_iter()
+            .inspect(|done| {
+                if !matches!(done, BookSourceDone::Progress(_)) {
+                    self.running = self.running.saturating_sub(1);
+                }
+            })
+            .collect()
+    }
+
+    /// Run a Z-Library job and wake the app when it reports back.
+    pub(crate) fn spawn_zlibrary(
+        &mut self,
+        job: impl FnOnce(&Sender<ZLibraryDone>) -> ZLibraryDone + Send + 'static,
+    ) -> std::io::Result<()> {
+        let tx = self.zlibrary_tx.clone();
+        std::thread::Builder::new()
+            .name("net-zlibrary".into())
+            .spawn(move || {
+                let _ = tx.send(job(&tx));
+            })?;
+        self.running += 1;
+        Ok(())
+    }
+
+    /// Take the completed Z-Library work and progress reports.
+    pub(crate) fn poll_zlibrary(&mut self) -> Vec<ZLibraryDone> {
+        self.zlibrary_rx
+            .try_iter()
+            .inspect(|done| {
+                if !matches!(done, ZLibraryDone::DownloadProgress { .. }) {
+                    self.running = self.running.saturating_sub(1);
+                }
+            })
+            .collect()
     }
 
     /// Results that arrived since the last call. Progress reports do not

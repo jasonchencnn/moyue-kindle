@@ -236,6 +236,48 @@ mod tests {
             assert_eq!(s % 8, 0);
         }
     }
+
+    fn profile(w: i32, h: i32, dpi: u16) -> ScreenProfile {
+        let size = crate::geom::Size::new(w, h);
+        let density = crate::geom::Density::new(dpi).unwrap();
+        ScreenProfile::for_size(size, density)
+    }
+
+    #[test]
+    fn the_five_screen_profiles_cover_the_kindle_family() {
+        // The 6-inch low-DPI panels.
+        assert_eq!(profile(600, 800, 167), ScreenProfile::SmallLowDpi);
+        // The 6-inch mid-DPI panels.
+        assert_eq!(profile(758, 1024, 212), ScreenProfile::SmallMidDpi);
+        // The 6-inch high-DPI panels: PW3/PW4, Voyage, Oasis 1, Basic 4/5.
+        for (w, h) in [(1072, 1448), (1080, 1440)] {
+            assert_eq!(profile(w, h, 300), ScreenProfile::CompactHiDpi);
+        }
+        // The 6.8 to 7-inch flagships: PW5, KO2/KO3, PW6.
+        for (w, h) in [(1236, 1648), (1264, 1680), (1272, 1696)] {
+            assert_eq!(profile(w, h, 300), ScreenProfile::Medium7Inch);
+        }
+        // The 10-inch panel.
+        assert_eq!(profile(1860, 2480, 300), ScreenProfile::Large10Inch);
+        // Landscape keeps the same profile: only the home layout branches on
+        // the orientation.
+        assert_eq!(profile(1680, 1264, 300), ScreenProfile::Medium7Inch);
+    }
+
+    #[test]
+    fn the_profile_edges_sit_where_the_kindles_do() {
+        // 6.5 inches exactly: the first flagship size, 1950 px at 300 DPI.
+        assert_eq!(profile(1170, 1560, 300), ScreenProfile::Medium7Inch);
+        // Just under: still a six-inch panel.
+        assert_eq!(profile(1169, 1559, 300), ScreenProfile::CompactHiDpi);
+        // 9 inches exactly is the first large panel, 2700 px at 300 DPI.
+        assert_eq!(profile(1620, 2160, 300), ScreenProfile::Large10Inch);
+        // The DPI split of the six-inch panels.
+        assert_eq!(profile(600, 800, 189), ScreenProfile::SmallLowDpi);
+        assert_eq!(profile(600, 800, 190), ScreenProfile::SmallMidDpi);
+        assert_eq!(profile(600, 800, 259), ScreenProfile::SmallMidDpi);
+        assert_eq!(profile(600, 800, 260), ScreenProfile::CompactHiDpi);
+    }
 }
 
 /// Content arrangements for six-inch, seven-inch and larger panels.
@@ -255,6 +297,55 @@ impl PanelLayout {
             Self::Standard
         } else {
             Self::Large
+        }
+    }
+}
+
+/// The five screen families the panels fall into, from the 6-inch low-DPI
+/// Kindle to the 10-inch Scribe.
+///
+/// [`PanelLayout`] stays as it is for the pages that only need the three
+/// broad buckets; the home screen uses this finer scale because a 600 x 800
+/// panel and a 1072 x 1448 panel are both "compact" to [`PanelLayout`] yet
+/// need very different type and card sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScreenProfile {
+    /// A 6-inch low-DPI panel: Kindle 10, Basic 2/3 (600 x 800 at 167 DPI).
+    SmallLowDpi,
+    /// A 6-inch mid-DPI panel: Paperwhite 1/2 (758 x 1024 at 212 DPI).
+    SmallMidDpi,
+    /// A 6-inch high-DPI panel: Paperwhite 3/4, Voyage, Oasis 1,
+    /// Basic 4/5 (1072 x 1448 at 300 DPI).
+    CompactHiDpi,
+    /// A 6.8 to 7-inch flagship panel: Paperwhite 5, Oasis 2/3,
+    /// Paperwhite 6.
+    Medium7Inch,
+    /// A 10-inch panel: Scribe (1860 x 2480 at 300 DPI).
+    Large10Inch,
+}
+
+impl ScreenProfile {
+    /// The diagonal of `size` at `density`, in inches.
+    pub fn inches(size: crate::geom::Size, density: crate::geom::Density) -> f64 {
+        (size.w as f64).hypot(size.h as f64) / density.dpi() as f64
+    }
+
+    /// The profile of a panel. Panels smaller than 6.5 inches are split by
+    /// DPI: under 190 is the 167 DPI Kindle, 190 to 259 the 212 DPI
+    /// Paperwhite, and 260 and over the 300 DPI 6-inch panels.
+    pub fn for_size(size: crate::geom::Size, density: crate::geom::Density) -> Self {
+        let inches = Self::inches(size, density);
+        let dpi = density.dpi();
+        if inches >= 9.0 {
+            Self::Large10Inch
+        } else if inches >= 6.5 {
+            Self::Medium7Inch
+        } else if dpi >= 260 {
+            Self::CompactHiDpi
+        } else if dpi >= 190 {
+            Self::SmallMidDpi
+        } else {
+            Self::SmallLowDpi
         }
     }
 }

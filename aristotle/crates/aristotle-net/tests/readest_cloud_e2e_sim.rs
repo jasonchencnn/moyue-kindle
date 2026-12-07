@@ -2473,6 +2473,7 @@ fn scenario_3_cloud_book_download_streaming_cancel_and_faults() {
         author: "Tester".into(),
         format: "EPUB".into(),
         progress: None,
+        reading_status: None,
         cover_hash: None,
         uploaded_at: Some(format_iso8601(server.clock_ms())),
         deleted_at: None,

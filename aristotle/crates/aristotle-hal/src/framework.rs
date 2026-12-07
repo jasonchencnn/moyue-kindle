@@ -127,6 +127,11 @@ fn needs_shim(existing: io::Result<String>, takeover: bool) -> io::Result<bool> 
         Shim::Start => Ok(true),
         Shim::Keep => match source {
             Source::Original => Ok(false),
+            // Under a takeover, the stock framework may already be tearing down
+            // (frameworkStarted == 0) on slower Kindles such as PW3. Let the
+            // event loop's ensure() take over once com.lab126.kaf disappears
+            // instead of aborting startup.
+            Source::NotReady if takeover => Ok(false),
             Source::NotReady => Err(io::Error::other("existing KAF is not ready")),
             Source::Missing => Err(error.unwrap_or_else(|| io::Error::other("KAF is gone"))),
         },
@@ -151,14 +156,27 @@ fn takeover() -> bool {
 fn start_shim() -> io::Result<Child> {
     let mut command = Command::new("/usr/bin/lua");
     command.args(["-e", SCRIPT]);
-    let mut child = spawn(&mut command, STARTUP)?;
-    let registered = crate::powerd::get_prop(KAF, KAF_STARTED, true)?;
-    if registered != "1" || child.try_wait()?.is_some() {
+    verify_registration(spawn(&mut command, STARTUP)?, || {
+        crate::powerd::get_prop(KAF, KAF_STARTED, true)
+    })
+}
+
+fn verify_registration(
+    mut child: Child,
+    read_property: impl FnOnce() -> io::Result<String>,
+) -> io::Result<Child> {
+    let result = (|| {
+        if read_property()? != "1" || child.try_wait()?.is_some() {
+            return Err(io::Error::other(
+                "KAF helper registration did not remain ready",
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(io::Error::other(
-            "KAF helper registration did not remain ready",
-        ));
+        return Err(error);
     }
     Ok(child)
 }
@@ -269,8 +287,9 @@ mod tests {
     #[test]
     fn existing_kaf_is_never_replaced() {
         assert!(!needs_shim(Ok("1".into()), true).unwrap());
-        assert!(needs_shim(Ok("0".into()), true).is_err());
-        assert!(needs_shim(Ok("invalid".into()), true).is_err());
+        assert!(!needs_shim(Ok("0".into()), true).unwrap());
+        assert!(!needs_shim(Ok("invalid".into()), true).unwrap());
+        assert!(needs_shim(Ok("0".into()), false).is_err());
         assert!(needs_shim(Err(io::Error::other("absent")), false).is_err());
         assert!(needs_shim(Err(io::Error::other("absent")), true).unwrap());
     }
@@ -345,6 +364,21 @@ end
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
         }
+    }
+
+    #[test]
+    fn failed_property_probe_kills_and_reaps_a_ready_shim() {
+        let child = spawn(
+            &mut command("printf 'aristotle-framework-ready\n'; exec sleep 60"),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let pid = child.id();
+
+        let error = verify_registration(child, || Err(io::ErrorKind::TimedOut.into())).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        reaped(pid);
     }
 
     #[test]

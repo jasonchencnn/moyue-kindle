@@ -42,6 +42,8 @@ pub mod action {
     pub const FORGET: ActionId = 17;
     // Catalogs.
     pub const ADD: ActionId = 20;
+    /// Built-in Z-Library entry at the top of the catalogs screen.
+    pub const ZLIBRARY: ActionId = 21;
     pub const SEARCH: ActionId = 30;
     /// `DOWNLOAD + i` downloads `EntryView::formats[i]`.
     pub const DOWNLOAD: ActionId = 40;
@@ -370,6 +372,17 @@ pub struct CatalogsView<'a> {
 pub fn build_catalogs(_text: &mut TextEngine, s: &Styles, v: &CatalogsView) -> (Tree, Frame) {
     let mut t = Tree::new();
     let mut items = Vec::new();
+    let zlib_chevron = chevron(&mut t);
+    items.push(row(
+        &mut t,
+        s,
+        Some(Icon::Library),
+        tr(Msg::ZlibraryTitle),
+        tr(Msg::ZlibraryCatalogHint),
+        1,
+        Some(zlib_chevron),
+        Some(action::ZLIBRARY),
+    ));
     for (i, c) in v.catalogs.iter().enumerate() {
         let remove = icon_button(
             &mut t,
@@ -718,7 +731,13 @@ mod tests {
                 let (tree, _) = build_catalogs(&mut text, &s, &v);
                 let ui = ui(tree, text);
                 let got = targets(&ui);
-                for a in [action::ITEM, action::ITEM + 1, action::REMOVE, action::ADD] {
+                for a in [
+                    action::ZLIBRARY,
+                    action::ITEM,
+                    action::ITEM + 1,
+                    action::REMOVE,
+                    action::ADD,
+                ] {
                     assert!(got.contains(&a), "{lang}: {a} missing");
                 }
                 let mut text = TextEngine::new(Fonts::embedded());

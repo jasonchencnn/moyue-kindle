@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! MOBI, AZW3 and PalmDOC metadata from the PalmDB header, record 0 and
-//! the EXTH block.
+//! MOBI, AZW3 and PalmDOC metadata from the PalmDB header and MOBI header records.
 //!
-//! Only the PalmDB record table, record 0 (a few kilobytes) and the cover
-//! record are read; the compressed text is never touched. Layout references:
+//! Only the PalmDB record table, MOBI headers and cover candidates are read; the compressed text is never touched. Layout references:
 //! the MobileRead wiki "MOBI" page and KindleUnpack; offsets below are
 //! relative to the start of record 0.
 
@@ -98,7 +96,7 @@ fn be32(b: &[u8], at: usize) -> Option<u32> {
         .map(|s| u32::from_be_bytes(s.try_into().unwrap()))
 }
 
-/// MOBI header version: 8 for KF8-only (AZW3) files, 6 or less for MOBI 7,
+/// MOBI header version: 8 or later for KF8-only (AZW3) files, 6 or less for MOBI 7,
 /// 0 for plain PalmDOC.
 pub fn header_version(path: &Path) -> Result<u32> {
     let mut db = PalmDb::open(path)?;
@@ -133,34 +131,64 @@ fn parse_exth(r0: &[u8]) -> Vec<(u32, &[u8])> {
     exth
 }
 
-/// Uncompressed text length of the MOBI 7 part and, in joint files, of the
-/// KF8 part. Kindle positions are byte offsets into this text, so these turn
-/// a stock sidecar position into a reading fraction.
+fn joint_record(db: &mut PalmDb, first: &[u8]) -> Option<(usize, Vec<u8>)> {
+    if be32(first, FILE_VERSION)? >= 8 {
+        return None;
+    }
+    let boundary = parse_exth(first)
+        .into_iter()
+        .find(|(kind, _)| *kind == EXTH_KF8_BOUNDARY)
+        .and_then(|(_, value)| be32(value, 0))
+        .filter(|&n| n != 0 && n != u32::MAX)? as usize;
+    let mut index = boundary;
+    let mut record = db.record(index).ok()?;
+    if record.starts_with(b"BOUNDARY") {
+        index += 1;
+        record = db.record(index).ok()?;
+    }
+    (record.get(MOBI_MAGIC..MOBI_MAGIC + 4) == Some(b"MOBI") && be32(&record, FILE_VERSION)? >= 8)
+        .then_some((index, record))
+}
+
+/// Uncompressed text length of the first part and, in joint files, of the
+/// KF8 part. Kindle positions are byte offsets into this text.
 pub fn text_lengths(path: &Path) -> Result<(u64, Option<u64>)> {
     let mut db = PalmDb::open(path)?;
     let r0 = db.record(0)?;
     let len = be32(&r0, 4).unwrap_or(0) as u64;
-    let boundary = parse_exth(&r0)
-        .iter()
-        .find(|(t, _)| *t == EXTH_KF8_BOUNDARY)
-        .and_then(|(_, v)| be32(v, 0));
-    let mut kf8 = None;
-    if let Some(b) = boundary.filter(|&b| b != u32::MAX && b > 0) {
-        // EXTH 121 points at the KF8 record 0, right after a "BOUNDARY" record.
-        if let Ok(r) = db.record(b as usize) {
-            kf8 = be32(&r, 4).map(|l| l as u64);
-        }
+    let kf8 = joint_record(&mut db, &r0).and_then(|(_, record)| be32(&record, 4));
+    Ok((len, kf8.map(u64::from)))
+}
+
+fn encoding(record: &[u8]) -> Option<Encoding> {
+    match be32(record, TEXT_ENCODING) {
+        Some(65001) => Some(Encoding::Utf8),
+        Some(1252) => Some(Encoding::Windows1252),
+        _ => None,
     }
-    Ok((len, kf8))
+}
+
+fn decode_metadata(bytes: &[u8], enc: Option<Encoding>) -> String {
+    enc.map_or_else(|| decode_guess(bytes), |enc| decode(bytes, enc))
+}
+
+fn image_index(record: &[u8]) -> Option<usize> {
+    be32(record, FIRST_IMAGE)
+        .filter(|&n| n != 0 && n != u32::MAX)
+        .map(|n| n as usize)
 }
 
 pub fn extract(path: &Path, want_cover: bool) -> Result<Extracted> {
     let mut db = PalmDb::open(path)?;
     let r0 = db.record(0)?;
+    let joint = joint_record(&mut db, &r0);
+    let (selected_index, record) = joint
+        .as_ref()
+        .map_or((0, r0.as_slice()), |(i, r)| (*i, r.as_slice()));
     let mut ex = Extracted::default();
     let m = &mut ex.meta;
     // Encryption type 1 or 2 is Mobipocket DRM; we list such books but cannot open them.
-    m.drm = r0
+    m.drm = record
         .get(ENCRYPTION..ENCRYPTION + 2)
         .is_some_and(|b| b != [0, 0]);
 
@@ -169,27 +197,41 @@ pub fn extract(path: &Path, want_cover: bool) -> Result<Extracted> {
         m.title = decode(&db.name, Encoding::Windows1252).replace('_', " ");
         return Ok(ex);
     }
-    let enc = match be32(&r0, TEXT_ENCODING) {
-        Some(65001) => Some(Encoding::Utf8),
-        Some(1252) => Some(Encoding::Windows1252),
-        _ => None,
+    let enc = encoding(record);
+    let exth = parse_exth(record);
+    let legacy = if joint.is_some() {
+        parse_exth(&r0)
+    } else {
+        Vec::new()
     };
-    let dec = |b: &[u8]| text::clean(&enc.map(|e| decode(b, e)).unwrap_or_else(|| decode_guess(b)));
-
-    let exth = parse_exth(&r0);
-    let first = |t: u32| exth.iter().find(|(k, _)| *k == t).map(|(_, v)| *v);
-    let all = |t: u32| exth.iter().filter(move |(k, _)| *k == t).map(|(_, v)| *v);
-
-    m.title = match first(EXTH_UPDATED_TITLE) {
-        Some(t) => dec(t),
-        None => {
-            let off = be32(&r0, FULL_NAME_OFFSET).unwrap_or(0) as usize;
-            let len = be32(&r0, FULL_NAME_LEN).unwrap_or(0) as usize;
-            r0.get(off..off.saturating_add(len))
-                .map(dec)
-                .unwrap_or_default()
-        }
+    let legacy_encoding = encoding(&r0);
+    let all = |t: u32| {
+        let fallback = !exth.iter().any(|(kind, _)| *kind == t);
+        let (entries, enc) = if fallback {
+            (&legacy, legacy_encoding)
+        } else {
+            (&exth, enc)
+        };
+        entries
+            .iter()
+            .filter(move |(k, _)| *k == t)
+            .map(move |(_, bytes)| (*bytes, enc))
     };
+    let first = |t: u32| all(t).next();
+    let dec = |(bytes, enc)| text::clean(&decode_metadata(bytes, enc));
+    let name = |record: &[u8]| {
+        let off = be32(record, FULL_NAME_OFFSET).unwrap_or(0) as usize;
+        let len = be32(record, FULL_NAME_LEN).unwrap_or(0) as usize;
+        record
+            .get(off..off.saturating_add(len))
+            .map(|bytes| text::clean(&decode_metadata(bytes, encoding(record))))
+            .unwrap_or_default()
+    };
+
+    m.title = first(EXTH_UPDATED_TITLE).map_or_else(|| name(record), dec);
+    if m.title.is_empty() && joint.is_some() {
+        m.title = name(&r0);
+    }
     if m.title.is_empty() {
         m.title = decode(&db.name, Encoding::Windows1252).replace('_', " ");
     }
@@ -210,8 +252,8 @@ pub fn extract(path: &Path, want_cover: bool) -> Result<Extracted> {
         }
     }
     m.publisher = first(EXTH_PUBLISHER).map(dec);
-    m.description = first(EXTH_DESCRIPTION)
-        .map(|d| text::strip_html(&enc.map(|e| decode(d, e)).unwrap_or_else(|| decode_guess(d))));
+    m.description =
+        first(EXTH_DESCRIPTION).map(|(bytes, enc)| text::strip_html(&decode_metadata(bytes, enc)));
     m.published = first(EXTH_PUBLISHED).map(dec);
     m.subjects = all(EXTH_SUBJECT)
         .map(dec)
@@ -234,22 +276,34 @@ pub fn extract(path: &Path, want_cover: bool) -> Result<Extracted> {
     }
     m.identifiers.retain(|i| !i.value.is_empty());
     m.language = first(EXTH_LANGUAGE).map(dec).or_else(|| {
-        be32(&r0, LOCALE)
+        be32(record, LOCALE)
             .and_then(|l| locale_language(l & 0xFF))
+            .or_else(|| be32(&r0, LOCALE).and_then(|l| locale_language(l & 0xFF)))
             .map(str::to_owned)
     });
     ex.dictionary = first(EXTH_DICT_IN).is_some();
 
     if want_cover {
-        let first_image = be32(&r0, FIRST_IMAGE).unwrap_or(u32::MAX);
-        if let (Some(off), true) = (
-            first(EXTH_COVER_OFFSET).and_then(|v| be32(v, 0)),
-            first_image != u32::MAX,
-        ) {
-            if off != u32::MAX {
-                if let Ok(img) = db.record(first_image as usize + off as usize) {
-                    if crate::cover::sniff_image(&img).is_some() {
-                        ex.cover = Some(img);
+        let bases = [
+            image_index(record).and_then(|i| selected_index.checked_add(i)),
+            image_index(&r0),
+        ];
+        let offsets = [
+            first(EXTH_COVER_OFFSET).and_then(|(value, _)| be32(value, 0)),
+            legacy
+                .iter()
+                .find(|(kind, _)| *kind == EXTH_COVER_OFFSET)
+                .and_then(|(_, value)| be32(value, 0)),
+        ];
+        'cover: for off in offsets.into_iter().flatten().filter(|&n| n != u32::MAX) {
+            for start in bases.into_iter().flatten() {
+                if let Some(image) = start
+                    .checked_add(off as usize)
+                    .and_then(|i| db.record(i).ok())
+                {
+                    if crate::cover::sniff_image(&image).is_some() {
+                        ex.cover = Some(image);
+                        break 'cover;
                     }
                 }
             }
@@ -366,6 +420,41 @@ mod tests {
         assert_eq!(ex.meta.language.as_deref(), Some("pl"));
         assert_eq!(ex.cover.as_deref(), Some(&png[..]));
         assert!(!ex.meta.drm);
+    }
+
+    #[test]
+    fn joint_metadata_uses_kf8_and_the_shared_cover() {
+        let dir = crate::testdir("mobi-joint");
+        let path = dir.join("joint.azw3");
+        let png = b"\x89PNG\r\n\x1a\ncover";
+        let kf8 = testutil::build(
+            "KF8 full name",
+            &[(503, b"KF8 title"), (524, b"en")],
+            &[],
+            8,
+        );
+        let mut kf8 = kf8[88..].to_vec();
+        kf8[4..8].copy_from_slice(&1234u32.to_be_bytes());
+        kf8[FIRST_IMAGE..FIRST_IMAGE + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        for boundary in [2u32, 3] {
+            let data = testutil::build(
+                "Legacy title",
+                &[
+                    (121, &boundary.to_be_bytes()),
+                    (201, &0u32.to_be_bytes()),
+                    (100, b"Sample Author"),
+                ],
+                &[png, b"BOUNDARY", &kf8],
+                6,
+            );
+            std::fs::write(&path, data).unwrap();
+            assert_eq!(text_lengths(&path).unwrap(), (0, Some(1234)));
+            let book = extract(&path, true).unwrap();
+            assert_eq!(book.meta.title, "KF8 title");
+            assert_eq!(book.meta.language.as_deref(), Some("en"));
+            assert_eq!(book.meta.authors[0].name, "Sample Author");
+            assert_eq!(book.cover.as_deref(), Some(png.as_slice()));
+        }
     }
 
     #[test]

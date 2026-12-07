@@ -233,6 +233,37 @@ fn rect(b: &Bounds) -> Rect {
     Rect::new(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0)
 }
 
+/// Expand a link's visual bounding box into an ergonomic touch target.
+///
+/// Inline footnote icons and superscripts sit near the top of crengine's line
+/// box and are visually ~1.6–2.8 mm wide, while human fingertips are 8–10 mm
+/// and roll 1–3 mm on release. Expanding to at least `min_target(density)`
+/// (~9.0 mm) plus a minimum ±1.5 mm vertical pad ensures superscript taps never
+/// miss the top edge of the line box, while `min_by_key(dist2)` in `quiet_tap`
+/// still disambiguates adjacent links cleanly.
+pub(crate) fn link_hit_rect(bounds: &Bounds, density: aristotle_ui::geom::Density) -> Rect {
+    let target = min_target(density);
+    let min_vpad = density.mm(1.5);
+    let r = rect(bounds);
+    let expanded = r.expand_to(target);
+    let top = expanded.y.min(r.y - min_vpad).max(0);
+    let bottom = expanded.bottom().max(r.bottom() + min_vpad);
+    Rect::new(expanded.x, top, expanded.w, bottom - top)
+}
+
+/// Pick the link tapped at `p`, choosing the nearest visual link box when
+/// expanded touch targets of adjacent footnotes overlap.
+pub(crate) fn pick_tapped_link<'a>(
+    links: &'a [Link],
+    p: Point,
+    density: aristotle_ui::geom::Density,
+) -> Option<&'a Link> {
+    links
+        .iter()
+        .filter(|l| link_hit_rect(&l.rect, density).contains(p))
+        .min_by_key(|l| l.rect.dist2(p.x, p.y))
+}
+
 /// The word nearest to a point, however far (a drag may run into the
 /// margin).
 fn nearest(words: &[Word], p: Point) -> Option<usize> {
@@ -260,6 +291,26 @@ impl App {
             self.build_reader(refresh, Some(fit))?;
         }
         Ok(())
+    }
+
+    /// Update touch zones immediately and reflow the book around its current
+    /// reading position when rotation changes the available page geometry.
+    pub(crate) fn relayout_reader_for_orientation(&mut self) -> Result<(), Error> {
+        let bounds = self.ui.bounds();
+        let density = self.ui.profile().density;
+        let Screen::Reader(r) = &mut self.screen else {
+            return Ok(());
+        };
+        r.gestures = crate::TurnGestures::with_density(bounds, density);
+        r.gestures.set_vertical(r.session.is_rtl_turns());
+        r.gestures.set_touch_prefs(
+            aristotle_screen::TouchZoneLayout::from_index(self.prefs.touch_zone_layout),
+            self.prefs.disable_touch_turn,
+        );
+        let settings = r.settings;
+        self.page_changed();
+        self.rebuild_reader(Refresh::Full)?;
+        self.request_restyle(settings)
     }
 
     /// The height the shown popup needs, if its body fits on one page and
@@ -758,7 +809,6 @@ impl App {
     pub(crate) fn page_changed(&mut self) {
         let screen = self.ui.bounds();
         let density = self.ui.profile().density;
-        let target = min_target(density) * 2 / 3;
         let Some(r) = self.reading() else {
             return;
         };
@@ -766,7 +816,7 @@ impl App {
         let links = r.session.links(loc);
         let mut zones: Vec<Rect> = links
             .iter()
-            .map(|l| rect(&l.rect).expand_to(target))
+            .map(|l| link_hit_rect(&l.rect, density))
             .collect();
         if !r.session.footnotes(loc).is_empty() {
             zones.push(crate::turns::footnote_button_at(screen, density));
@@ -1017,16 +1067,7 @@ impl App {
         };
         let loc = r.session.current;
         let links = r.session.links(loc);
-        let Some(link) = links
-            .iter()
-            .filter(|l| {
-                rect(&l.rect)
-                    .expand_to(min_target(density) * 2 / 3)
-                    .contains(p)
-            })
-            .min_by_key(|l| l.rect.dist2(p.x, p.y))
-            .cloned()
-        else {
+        let Some(link) = pick_tapped_link(&links, p, density).cloned() else {
             return Ok(());
         };
         let words = r.session.words(loc);
@@ -1050,9 +1091,12 @@ impl App {
         );
         match note {
             Some(text) => {
+                // Only offer "Go to note" when the target has a visible page
+                // (inline/popup-only display:none footnotes have no page to jump to).
+                let jump_link = r.session.book().link_page(loc, &link.uri).map(|_| link);
                 r.overlay = Overlay::Note {
                     text,
-                    link: Some(link),
+                    link: jump_link,
                     page: 0,
                 };
                 self.ui.reset_gestures();
@@ -2192,6 +2236,7 @@ impl App {
                     self.prefs.disable_touch_turn,
                 );
             }
+            self.page_changed();
             self.rebuild_reader(Refresh::Full)?;
             return self.present_full();
         }
@@ -2698,10 +2743,13 @@ impl App {
         if source.trim().is_empty() {
             return Ok(());
         }
-        translation::allow_hosts();
+        // The settings name the service, so the firewall has to allow its
+        // host before the request and the thread has to start with it.
+        let config = self.prefs.translate_llm.to_translate_config();
+        translation::allow_hosts_for(&config);
         let service = self
             .translate
-            .get_or_insert_with(translation::Service::start);
+            .get_or_insert_with(|| translation::Service::start_with(config));
         let seq = service.ask(source.clone());
         let Some(r) = self.reading() else {
             return Ok(());
@@ -2981,4 +3029,106 @@ fn format_page_footnotes(notes: &[PageFootnote]) -> (RichText, Option<Link>) {
         blocks.extend(note_blocks);
     }
     (RichText { blocks }, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aristotle_ui::geom::Density;
+
+    #[test]
+    fn link_hit_rect_provides_ergonomic_target_and_superscript_top_pad() {
+        for dpi in [167u16, 212, 300] {
+            let density = Density::new(dpi).unwrap();
+            let target = min_target(density);
+            let min_vpad = density.mm(1.5);
+            // Small footnote icon inside a tall line box (e.g. 28x92 at 300dpi)
+            let b = Bounds {
+                x0: 420,
+                y0: 600,
+                x1: 420 + density.px(28),
+                y1: 600 + density.px(92),
+            };
+            let hit = link_hit_rect(&b, density);
+            assert!(
+                hit.w >= target,
+                "dpi={dpi}: width {} must be >= min_target {target}",
+                hit.w
+            );
+            assert!(
+                hit.h >= target,
+                "dpi={dpi}: height {} must be >= min_target {target}",
+                hit.h
+            );
+            assert!(
+                hit.y <= b.y0 - min_vpad,
+                "dpi={dpi}: superscript top edge must have >= {min_vpad}px pad above line box"
+            );
+            assert!(hit.bottom() >= b.y1 + min_vpad);
+        }
+    }
+
+    #[test]
+    fn adjacent_footnote_hit_zones_disambiguate_to_nearest_link() {
+        for dpi in [167u16, 212, 300] {
+            let density = Density::new(dpi).unwrap();
+            let w = density.px(26);
+            let h = density.px(80);
+            let gap = density.px(36);
+            let first = Link {
+                uri: "#_doc_fragment_0_ fn1".into(),
+                rect: Bounds {
+                    x0: 300,
+                    y0: 500,
+                    x1: 300 + w,
+                    y1: 500 + h,
+                },
+                offset: 0,
+            };
+            let second = Link {
+                uri: "#_doc_fragment_0_ fn2".into(),
+                rect: Bounds {
+                    x0: 300 + w + gap,
+                    y0: 500,
+                    x1: 300 + 2 * w + gap,
+                    y1: 500 + h,
+                },
+                offset: 0,
+            };
+            // Expanded touch targets overlap between the two adjacent icons.
+            let hit1 = link_hit_rect(&first.rect, density);
+            let hit2 = link_hit_rect(&second.rect, density);
+            assert!(
+                hit1.intersects(&hit2),
+                "dpi={dpi}: adjacent footnotes should have overlapping hit zones"
+            );
+
+            let links = [first.clone(), second.clone()];
+            let mid_y = 500 + h / 2;
+            // Tap directly on / slightly right of first icon -> picks first.
+            let p_near_first = Point {
+                x: first.rect.x1 + gap / 4,
+                y: mid_y,
+            };
+            assert_eq!(
+                pick_tapped_link(&links, p_near_first, density).map(|l| l.uri.as_str()),
+                Some(first.uri.as_str())
+            );
+            // Tap slightly left of second icon -> picks second.
+            let p_near_second = Point {
+                x: second.rect.x0 - gap / 4,
+                y: mid_y,
+            };
+            assert_eq!(
+                pick_tapped_link(&links, p_near_second, density).map(|l| l.uri.as_str()),
+                Some(second.uri.as_str())
+            );
+            // Tap far away from both -> None (falls through to page turn).
+            let p_far = Point {
+                x: second.rect.x1 + min_target(density) * 2,
+                y: mid_y,
+            };
+            assert!(pick_tapped_link(&links, p_far, density).is_none());
+        }
+    }
 }

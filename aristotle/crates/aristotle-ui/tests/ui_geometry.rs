@@ -7,15 +7,20 @@
 //! * two controls on one line never overlap, and
 //! * no control sticks out of the box that holds it.
 //!
-//! The panels are the narrowest ones the app has to run on: the 6-inch
-//! Kindle 10 (600 x 800 at 167 DPI) and the Paperwhite 2 (758 x 1024 at
-//! 212 DPI). The reference panel (1264 x 1680 at 300 DPI) is checked as
-//! well, so a fix for the narrow ones cannot quietly break the wide one.
+//! The panels are the five screen families the home screen is laid out for,
+//! from the 6-inch Kindle 10 (600 x 800 at 167 DPI) to the 10-inch Scribe
+//! (1860 x 2480 at 300 DPI), plus the 7-inch reference panel (1264 x 1680 at
+//! 300 DPI), so a fix for one family cannot quietly break another.
 
 use aristotle_i18n::{tr, Msg};
 use aristotle_ui::geom::{Rect, Screen, Size};
 use aristotle_ui::icons::Icon;
+use aristotle_ui::keyboard::{self as keyboard, KeyboardState};
+use aristotle_ui::layout_spec::{HomeSpec, LibrarySpec, MineSpec};
 use aristotle_ui::screens::book_actions::{self as book_actions, ActionStep, BookActionInfo};
+use aristotle_ui::screens::home::{
+    self as home_screen, ClockStyle, ClockText, Home, HomeUi, Stats,
+};
 use aristotle_ui::screens::icon_button;
 use aristotle_ui::screens::library::{
     self as library_screen, CoverMode, Filter, Item, LibraryLayout, Place, Shelf, StatusLine, View,
@@ -39,17 +44,25 @@ use aristotle_ui::ui::Ui;
 
 type Panel = (&'static str, u32, u32, u16);
 
-/// The panels the narrow-screen rules are checked on.
-const PANELS: [Panel; 4] = [
+/// The panels the narrow-screen rules are checked on: one of every
+/// `ScreenProfile`, plus the 7-inch reference panel.
+const PANELS: [Panel; 5] = [
     ("kindle10-167", 600, 800, 167),
     ("pw2-212", 758, 1024, 212),
     ("pw4-300", 1072, 1448, 300),
     ("oasis2-300", 1264, 1680, 300),
+    ("scribe-300", 1860, 2480, 300),
 ];
 
-/// The panels the task asks for: the two narrow ones, the 7-inch one and
-/// the reference one.
-const CHECKED: [&str; 4] = ["kindle10-167", "pw2-212", "pw4-300", "oasis2-300"];
+/// The panels the task asks for: the two narrow ones, the 6-inch high-DPI
+/// one, the 7-inch one and the 10-inch one.
+const CHECKED: [&str; 5] = [
+    "kindle10-167",
+    "pw2-212",
+    "pw4-300",
+    "oasis2-300",
+    "scribe-300",
+];
 
 const LANGUAGES: [&str; 3] = ["zh", "en", "pl"];
 
@@ -83,11 +96,136 @@ fn styles(screen: Screen) -> Styles {
     Styles::new(FamilyId(0)).with_density(screen.density)
 }
 
+/// The quotation the home screen shows in these tests: the first one of the
+/// reference screenshot.
+fn quote_sample() -> home_screen::quotes::QuoteItem {
+    home_screen::quotes::QuoteItem {
+        id: 1,
+        text: "春江潮水连海平，海上明月共潮生。".into(),
+        author: "张若虚".into(),
+        source: "春江花月夜".into(),
+        category: home_screen::quotes::QuoteCategory::Reading,
+        is_original: false,
+    }
+}
+
+/// What the clock card says on the reference day.
+fn clock_text() -> ClockText {
+    ClockText {
+        time: "21:38".into(),
+        date: "11月4日 星期三".into(),
+        month_day: "11月4日".into(),
+        weekday: "星期三".into(),
+        lunar: "丙午年 九月廿六".into(),
+        lunar_short: "九月廿六".into(),
+        term: Some("立冬前三日".into()),
+    }
+}
+
+/// The home screen of `screen`, with the statistics and the quotation under
+/// the switches, laid out the way the app lays it out.
+fn home_ui(screen: Screen, stats: bool, quote: bool, clock: ClockStyle) -> (Ui, HomeUi) {
+    let size = Size::new(screen.width as i32, screen.height as i32);
+    let st = styles(screen);
+    let mut text = engine();
+    let books = library_screen::sample_books();
+    let q = quote_sample();
+    let home = Home {
+        status: status(),
+        clock,
+        clock_text: clock_text(),
+        reading: books.first(),
+        stats: stats.then_some(Stats {
+            today_minutes: 23,
+            streak_days: 5,
+            week_hours: 3.2,
+        }),
+        recent: &books[1..],
+        quote: quote.then_some(&q),
+        pet: true,
+    };
+    let (tree, ids) = HomeUi::build_for_size(&mut text, &st, &home, size);
+    let mut ui = Ui::with_screen(tree, text, screen);
+    ui.layout();
+    ids.place_pet(&mut ui.tree);
+    (ui, ids)
+}
+
+/// The visible blocks of the home screen's content area, top to bottom: the
+/// reading card, the statistics, the books opened lately and the quotation.
+/// The gaps and the elastic spacers between them are left out.
+fn home_blocks(ui: &Ui, ids: &HomeUi) -> Vec<Rect> {
+    let tree = &ui.tree;
+    let mut out: Vec<Rect> = tree
+        .node(ids.content)
+        .children
+        .iter()
+        .filter_map(|&id| {
+            let node = tree.node(id);
+            let rect = tree.rect(id);
+            if node.flex > 0 || rect.is_empty() || !tree.is_visible(id) {
+                return None;
+            }
+            let drawn = !node.children.is_empty() || matches!(node.kind, Kind::Text { .. });
+            drawn.then_some(rect)
+        })
+        .collect();
+    out.sort_by_key(|r| r.y);
+    out
+}
+
+/// The finding a home screen raises with the geometry of its blocks: a block
+/// that leaves the content area, a block that collapsed, or a gap between
+/// two blocks wider than `max_gap`.
+fn home_findings(ui: &Ui, ids: &HomeUi, screen: &str, max_gap: i32) -> Vec<String> {
+    let mut out = Vec::new();
+    let content = ui.tree.rect(ids.content);
+    let blocks = home_blocks(ui, ids);
+    if blocks.len() < 2 {
+        out.push(format!(
+            "{screen}\tblocks\tonly {} block(s) in the content area",
+            blocks.len()
+        ));
+    }
+    for (i, r) in blocks.iter().enumerate() {
+        if r.is_empty() {
+            out.push(format!("{screen}\tcollapsed\tblock {i} at {r:?}"));
+        }
+        if !content.contains_rect(r) {
+            out.push(format!(
+                "{screen}\toutside\tblock {i} {r:?} leaves the content {content:?}"
+            ));
+        }
+    }
+    for pair in blocks.windows(2) {
+        let gap = pair[1].y - pair[0].bottom();
+        if gap < 0 {
+            out.push(format!(
+                "{screen}\toverlap\tblocks {pair:?} overlap by {:?}",
+                -gap
+            ));
+        }
+        if gap > max_gap {
+            out.push(format!(
+                "{screen}\tgap\t{:?} and {:?} stand {gap} px apart (max {max_gap})",
+                pair[0], pair[1]
+            ));
+        }
+    }
+    out
+}
+
 /// Every screen the rules are checked on, built for one panel.
 fn screens(screen: Screen) -> Vec<(String, Ui)> {
     let size = Size::new(screen.width as i32, screen.height as i32);
     let st = styles(screen);
     let mut out: Vec<(String, Ui)> = Vec::new();
+
+    // The home page, with its clock card, statistics and quotation.
+    {
+        let (ui, _ids) = home_ui(screen, true, true, ClockStyle::BigLunar);
+        out.push(("home".into(), ui));
+    }
 
     // The reader typeset sheet.
     {
@@ -229,7 +367,7 @@ fn screens(screen: Screen) -> Vec<(String, Ui)> {
             weread_notes: Some((2, 12, 4)),
             extra: Default::default(),
         };
-        let (tree, _ids) = settings_screen::Settings::build(&mut text, &st, &view);
+        let (tree, _ids) = settings_screen::Settings::build_for_size(&mut text, &st, &view, size);
         let mut ui = Ui::with_screen(tree, text, screen);
         ui.layout();
         out.push(("settings".into(), ui));
@@ -502,6 +640,156 @@ fn weread_book(title: &str, format: &str, progress: f64) -> weread_screen::Werea
         secret: false,
         download: weread_screen::WereadDownloadState::NotDownloaded,
     }
+}
+
+// -----------------------------------------------------------------------------
+// The core pages of UI-P1: library grid, mine, typeset and settings
+// -----------------------------------------------------------------------------
+
+/// A library shelf in the grid layout, the way the app builds it.
+fn grid_ui(screen: Screen) -> (Ui, library_screen::Library) {
+    let size = Size::new(screen.width as i32, screen.height as i32);
+    let st = styles(screen);
+    let mut text = engine();
+    let books = library_screen::sample_books();
+    let items: Vec<Item> = books.iter().cloned().map(Item::Book).collect();
+    let shelf = Shelf {
+        place: Place::Home {
+            view: View::Books,
+            filter: Filter::All,
+        },
+        hero: None,
+        items: &items,
+        sort: "Recently opened",
+        status: status(),
+        covers: CoverMode::Cards,
+        layout: LibraryLayout::Grid,
+        local_books_count: books.len(),
+    };
+    let (tree, lib) = library_screen::Library::build_shelf_for_size(&mut text, &st, &shelf, size);
+    let mut ui = Ui::with_screen(tree, text, screen);
+    ui.layout();
+    lib.sync(&mut ui.tree);
+    (ui, lib)
+}
+
+fn mine_ui(screen: Screen) -> (Ui, mine_screen::MineUi) {
+    let size = Size::new(screen.width as i32, screen.height as i32);
+    let st = styles(screen);
+    let mut text = engine();
+    let mine = mine_screen::sample(status());
+    let (tree, ids) = mine_screen::MineUi::build_for_size(&mut text, &st, &mine, size);
+    let mut ui = Ui::with_screen(tree, text, screen);
+    ui.layout();
+    (ui, ids)
+}
+
+fn typeset_ui(screen: Screen) -> Ui {
+    let size = Size::new(screen.width as i32, screen.height as i32);
+    let st = styles(screen);
+    let mut text = engine();
+    let mut tree = Tree::new();
+    let view = TypesetView::default();
+    let (root, _) =
+        typeset_screen::build_typeset_screen_for_size(&mut tree, &mut text, &st, &view, size);
+    tree.set_root(root);
+    let mut ui = Ui::with_screen(tree, text, screen);
+    ui.layout();
+    ui
+}
+
+fn settings_ui(screen: Screen) -> (Ui, settings_screen::Settings) {
+    let size = Size::new(screen.width as i32, screen.height as i32);
+    let st = styles(screen);
+    let mut text = engine();
+    let view = SystemView {
+        status: status(),
+        light: Some((8, 24)),
+        night: false,
+        covers: CoverMode::Cards,
+        sleep_minutes: Some(15),
+        sleep_screen: 4,
+        sleep_screen_cover: false,
+        clippings: true,
+        battery: Some(BatteryInfo {
+            level: 0.82,
+            charging: false,
+            state: "Discharging",
+            voltage_mv: 3950,
+            temperature_c: 31,
+        }),
+        storage: Some((2 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024)),
+        usb: Some(Usb::Storage { minutes_left: 12 }),
+        sync: Some("21:30"),
+        catalogs: 3,
+        exit_message: None,
+        clock_style: 0,
+        home_stats: true,
+        home_quote: true,
+        home_pet: true,
+        font: "Noto Sans SC",
+        refresh_interval: 15,
+        wifi_transfer: "off",
+        account: Some("reader@example.com"),
+        enable_readest: true,
+        enable_weread: true,
+        enable_jianguoyun: true,
+        jianguoyun_account: Some("anna@example.com"),
+        weread_readtime: false,
+        weread_readtime_note: None,
+        weread_notes: Some((2, 12, 4)),
+        extra: Default::default(),
+    };
+    let (tree, ids) = settings_screen::Settings::build_for_size(&mut text, &st, &view, size);
+    let mut ui = Ui::with_screen(tree, text, screen);
+    ui.layout();
+    ids.sync(&mut ui.tree);
+    (ui, ids)
+}
+
+/// Visible controls and text that were laid out at zero size: the layout
+/// collapsed somewhere above them.
+fn collapsed_findings(ui: &Ui, screen: &str) -> Vec<String> {
+    let tree = &ui.tree;
+    let mut parents = vec![None; tree.len()];
+    for i in 0..tree.len() {
+        for &child in &tree.node(NodeId(i as u32)).children {
+            parents[child.0 as usize] = Some(NodeId(i as u32));
+        }
+    }
+    fn shown(tree: &Tree, parents: &[Option<NodeId>], id: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(node) = at {
+            if !tree.is_visible(node) {
+                return false;
+            }
+            at = parents[node.0 as usize];
+        }
+        true
+    }
+    let mut out = Vec::new();
+    for i in 0..tree.len() {
+        let id = NodeId(i as u32);
+        if !shown(tree, &parents, id) {
+            continue;
+        }
+        let node = tree.node(id);
+        let drawn = node.action.is_some()
+            || match &node.kind {
+                Kind::Text { para, .. } => para.spans.iter().any(|s| !s.text.trim().is_empty()),
+                _ => false,
+            };
+        if drawn && tree.rect(id).is_empty() {
+            out.push(format!("{screen}\tcollapsed\t{}", name(tree, id)));
+        }
+    }
+    out
+}
+
+fn node_with_action(ui: &Ui, action: u32) -> Option<NodeId> {
+    (0..ui.tree.len())
+        .map(|i| NodeId(i as u32))
+        .find(|id| ui.tree.node(*id).action == Some(action) && !ui.tree.rect(*id).is_empty())
 }
 
 // -----------------------------------------------------------------------------
@@ -798,4 +1086,428 @@ fn landscape_ko2_has_no_overlapping_or_offscreen_controls() {
         all.len(),
         all.join("\n")
     );
+}
+
+/// The widest vertical gap the default home screen may show between two
+/// blocks, in native pixels.
+fn max_home_gap(name: &str) -> i32 {
+    match name {
+        // The 10-inch page may breathe more than a 6-inch one, but not the
+        // 861 px dead band it had.
+        "scribe-300" => 240,
+        _ => 80,
+    }
+}
+
+/// The five screen families, portrait, with the default home screen: no
+/// block leaves the content area, no two blocks overlap, and the gaps stay
+/// inside the budget of the family. The quotation of a Paperwhite 3 lands
+/// on the normal bottom margin instead of floating above a dead band.
+#[test]
+fn the_home_fits_every_screen_family() {
+    let mut all = Vec::new();
+    for lang in LANGUAGES {
+        aristotle_i18n::with_language(lang, || {
+            for (name, w, h, dpi) in PANELS {
+                let screen = Screen::new(w, h, dpi).unwrap();
+                let (ui, ids) = home_ui(screen, true, true, ClockStyle::BigLunar);
+                let label = format!("{name}/{lang}/home");
+                all.extend(findings(&ui, &label));
+                all.extend(home_findings(&ui, &ids, &label, max_home_gap(name)));
+
+                // The quotation sits on the normal bottom margin above the
+                // navigation bar, not somewhere in the middle of the page.
+                let spec = HomeSpec::for_size(Size::new(w as i32, h as i32), screen.density);
+                let nav = ui.tree.rect(ids.nav);
+                let last = *home_blocks(&ui, &ids)
+                    .last()
+                    .expect("the quotation is the last block");
+                let margin = nav.y - last.bottom();
+                let want = screen.density.px(spec.bottom_pad);
+                if (margin - want).abs() > 1 {
+                    all.push(format!(
+                        "{label}\tbottom\tthe quotation is {margin} px above the bar, want {want}"
+                    ));
+                }
+            }
+        });
+    }
+    assert!(
+        all.is_empty(),
+        "{} home finding(s):\n{}",
+        all.len(),
+        all.join("\n")
+    );
+}
+
+/// The default home screen plus every switch: no statistics, no quotation,
+/// neither, and no clock card. No block may leave the content area or
+/// collapse, at any of the five sizes.
+#[test]
+fn the_home_keeps_its_blocks_with_every_switch() {
+    let variants = [
+        (true, true, ClockStyle::BigLunar, "default"),
+        (false, true, ClockStyle::BigLunar, "no-stats"),
+        (true, false, ClockStyle::BigLunar, "no-quote"),
+        (false, false, ClockStyle::BigLunar, "no-stats-no-quote"),
+        (true, true, ClockStyle::Off, "clock-off"),
+        (true, true, ClockStyle::Line, "clock-line"),
+        (true, true, ClockStyle::BigWeek, "clock-week"),
+    ];
+    let mut all = Vec::new();
+    aristotle_i18n::with_language("zh", || {
+        for (name, w, h, dpi) in PANELS {
+            let screen = Screen::new(w, h, dpi).unwrap();
+            for (stats, quote, clock, variant) in variants {
+                let (ui, ids) = home_ui(screen, stats, quote, clock);
+                let label = format!("{name}/zh/home-{variant}");
+                all.extend(findings(&ui, &label));
+                // The switch variants only have to stay inside the page; the
+                // gap budget is the default screen's rule.
+                all.extend(home_findings(&ui, &ids, &label, i32::MAX));
+            }
+        }
+    });
+    assert!(
+        all.is_empty(),
+        "{} home switch finding(s):\n{}",
+        all.len(),
+        all.join("\n")
+    );
+}
+
+/// The same five families held sideways: every card and the navigation bar
+/// fit the shorter page, with no overlap and nothing off the panel.
+#[test]
+fn the_home_fits_every_screen_family_sideways() {
+    let mut all = Vec::new();
+    aristotle_i18n::with_language("zh", || {
+        for (name, w, h, dpi) in PANELS {
+            let screen = Screen::new(h, w, dpi).unwrap();
+            let (ui, ids) = home_ui(screen, true, true, ClockStyle::BigLunar);
+            let label = format!("{name}-landscape/zh/home");
+            all.extend(findings(&ui, &label));
+            all.extend(home_findings(&ui, &ids, &label, i32::MAX));
+            // The content area must end above the navigation bar.
+            let nav = ui.tree.rect(ids.nav);
+            let content = ui.tree.rect(ids.content);
+            if content.bottom() > nav.y {
+                all.push(format!(
+                    "{label}\tbottom\tthe content {content:?} runs under the bar at {}",
+                    nav.y
+                ));
+            }
+        }
+    });
+    assert!(
+        all.is_empty(),
+        "{} landscape home finding(s):\n{}",
+        all.len(),
+        all.join("\n")
+    );
+}
+
+/// The four core pages of UI-P1 on the five panels: no control overlaps its
+/// neighbour, leaves its box or the panel, no text runs over its box, and
+/// nothing collapses.
+#[test]
+fn the_core_pages_hold_every_panel() {
+    let mut all = Vec::new();
+    for lang in LANGUAGES {
+        aristotle_i18n::with_language(lang, || {
+            for (name, w, h, dpi) in PANELS {
+                let screen = Screen::new(w, h, dpi).unwrap();
+                let label = |page: &str| format!("{name}/{lang}/{page}");
+                let (ui, _lib) = grid_ui(screen);
+                all.extend(findings(&ui, &label("library-grid")));
+                all.extend(collapsed_findings(&ui, &label("library-grid")));
+                let (ui, _mine) = mine_ui(screen);
+                all.extend(findings(&ui, &label("mine")));
+                all.extend(collapsed_findings(&ui, &label("mine")));
+                let ui = typeset_ui(screen);
+                all.extend(findings(&ui, &label("typeset")));
+                all.extend(collapsed_findings(&ui, &label("typeset")));
+                let (ui, ids) = settings_ui(screen);
+                let (_, pages) = ui.tree.page(ids.list);
+                all.extend(findings(&ui, &label("settings")));
+                all.extend(collapsed_findings(&ui, &label("settings")));
+                for page in 1..pages {
+                    // Rebuild the page and audit it too.
+                    let (mut page_ui, page_ids) = settings_ui(screen);
+                    page_ui.tree.set_page(page_ids.list, page);
+                    page_ui.layout();
+                    page_ids.sync(&mut page_ui.tree);
+                    let page_label = label(&format!("settings-p{page}"));
+                    all.extend(findings(&page_ui, &page_label));
+                    all.extend(collapsed_findings(&page_ui, &page_label));
+                }
+            }
+        });
+    }
+    assert!(
+        all.is_empty(),
+        "{} core-page finding(s):\n{}",
+        all.len(),
+        all.join("\n")
+    );
+}
+
+/// The library grid holds the number of columns its family asks for, and the
+/// Paperwhite 3's gutter converges instead of the 167 px ditch a fixed card
+/// used to leave. The last row keeps air above the pager.
+#[test]
+fn the_library_grid_follows_its_spec() {
+    for (name, w, h, dpi) in PANELS {
+        let screen = Screen::new(w, h, dpi).unwrap();
+        let size = Size::new(w as i32, h as i32);
+        let spec = LibrarySpec::for_size(size, screen.density);
+        let available = w as i32 - 2 * screen.density.px(90);
+        let grid = spec.grid(available, false);
+        assert_eq!(
+            grid.columns, spec.columns,
+            "{name}: the page shows {} columns, the spec asks for {}",
+            grid.columns, spec.columns
+        );
+
+        let (ui, lib) = grid_ui(screen);
+        let visible: Vec<Rect> = lib
+            .rows
+            .iter()
+            .map(|id| ui.tree.rect(*id))
+            .filter(|r| !r.is_empty())
+            .collect();
+        let first_y = visible.iter().map(|r| r.y).min().expect("a first row");
+        let mut first: Vec<Rect> = visible.iter().copied().filter(|r| r.y == first_y).collect();
+        first.sort_by_key(|r| r.x);
+        assert_eq!(
+            first.len(),
+            grid.columns,
+            "{name}: {} covers on the first row, want {}",
+            first.len(),
+            grid.columns
+        );
+
+        for pair in first.windows(2) {
+            let gap = pair[1].x - pair[0].right();
+            let max_gap = screen.density.px(spec.max_gap);
+            assert!(
+                gap <= max_gap,
+                "{name}: columns stand {gap} px apart (max {max_gap})"
+            );
+            assert!(gap >= 1, "{name}: covers touch: {pair:?}");
+        }
+        // The page stays inside the grid area and clear of the pager.
+        let list = ui.tree.rect(lib.list);
+        assert!(
+            visible.iter().all(|r| list.contains_rect(r)),
+            "{name}: a cover leaves the grid area {list:?}"
+        );
+        let jump = node_with_action(&ui, library_screen::action::JUMP)
+            .map(|id| ui.tree.rect(id))
+            .expect("the pager");
+        let bottom = visible.iter().map(|r| r.bottom()).max().unwrap();
+        assert!(
+            jump.y - bottom >= screen.density.px(8),
+            "{name}: the grid ends {} px above the pager",
+            jump.y - bottom
+        );
+
+        // The Paperwhite 3 and 4 keep two rows on a page, six covers.
+        if name == "pw4-300" {
+            let rows = visible
+                .iter()
+                .map(|r| r.y)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            assert_eq!(rows, 2, "pw4-300: {rows} rows of covers on the page");
+        }
+    }
+}
+
+/// Every settings control keeps the smallest finger-sized button on the
+/// Kindle 10, whose 167 DPI panel used to leave the frontlight and warmth
+/// steppers at 35 x 40 native pixels.
+#[test]
+fn the_kindle10_settings_controls_are_touch_targets() {
+    aristotle_i18n::with_language("zh", || {
+        let screen = Screen::new(600, 800, 167).unwrap();
+        let (ui, ids) = settings_ui(screen);
+        let (_, pages) = ui.tree.page(ids.list);
+        let min = screen.density.px(64);
+        let mut findings = Vec::new();
+        for page in 0..pages {
+            let (mut ui, page_ids) = settings_ui(screen);
+            ui.tree.set_page(page_ids.list, page);
+            ui.layout();
+            page_ids.sync(&mut ui.tree);
+            for i in 0..ui.tree.len() {
+                let id = NodeId(i as u32);
+                let Some(action) = ui.tree.node(id).action else {
+                    continue;
+                };
+                let r = ui.tree.rect(id);
+                if r.is_empty() {
+                    continue;
+                }
+                if r.w < min || r.h < min {
+                    findings.push(format!(
+                        "page {page}: action {action} is {}x{} (min {min})",
+                        r.w, r.h
+                    ));
+                }
+            }
+        }
+        assert!(
+            findings.is_empty(),
+            "{} settings target(s) too small:\n{}",
+            findings.len(),
+            findings.join("\n")
+        );
+    });
+}
+
+/// The 10-inch "mine" page spends its height on taller rows instead of
+/// collecting it in one white band above the foot: the band falls from the
+/// 668 px it had to at most 280 px, and the rows stay full touch targets.
+#[test]
+fn the_scribe_mine_leaves_no_white_band_above_the_foot() {
+    let screen = Screen::new(1860, 2480, 300).unwrap();
+    let (ui, ids) = mine_ui(screen);
+    let foot = node_with_action(&ui, mine_screen::action::RETURN_KINDLE)
+        .map(|id| ui.tree.rect(id))
+        .expect("the foot button");
+    let last = ids
+        .rows
+        .iter()
+        .map(|id| ui.tree.rect(*id))
+        .filter(|r| !r.is_empty())
+        .max_by_key(|r| r.bottom())
+        .expect("entry rows");
+    let band = foot.y - last.bottom();
+    assert!(
+        band >= 0 && band <= screen.density.px(280),
+        "scribe: {band} px of white paper above the foot"
+    );
+    let spec = MineSpec::for_size(
+        Size::new(screen.width as i32, screen.height as i32),
+        screen.density,
+    );
+    assert_eq!(spec.stats_columns, 4, "scribe: four statistics in a row");
+    assert!(
+        spec.fill_entries,
+        "scribe: the entries take the spare height"
+    );
+    let min_row = screen.density.px(MINE_ROW_MIN);
+    for id in &ids.rows {
+        let r = ui.tree.rect(*id);
+        assert!(r.h >= min_row, "scribe: entry row {r:?} is too short");
+        assert!(
+            r.bottom() <= foot.y,
+            "scribe: entry row {r:?} runs under the foot at {}",
+            foot.y
+        );
+    }
+}
+
+/// The smallest entry row of the "mine" page, in reference pixels.
+const MINE_ROW_MIN: i32 = 106;
+
+/// The Kindle 10's 167 DPI candidate bar used to lay its keys out at their
+/// natural 28 x 36 px, under the 36 px touch target. Every candidate that
+/// opens the IME now keeps a floor of 64 reference pixels on both axes.
+#[test]
+fn the_kindle10_candidate_keys_are_touch_targets() {
+    aristotle_i18n::with_language("zh", || {
+        let screen = Screen::new(600, 800, 167).unwrap();
+        let st = styles(screen);
+        let mut state = KeyboardState::new();
+        for c in "hong".chars() {
+            state.press_key(c);
+        }
+        let mut tree = Tree::new();
+        let root = keyboard::build_keyboard(&mut tree, &st, &state, "搜索");
+        tree.set_root(root);
+        let text = engine();
+        let mut ui = Ui::with_screen(tree, text, screen);
+        ui.layout();
+        let min = screen.density.px(64);
+        let mut count = 0;
+        let mut findings = Vec::new();
+        for i in 0..ui.tree.len() {
+            let id = NodeId(i as u32);
+            let Some(action) = ui.tree.node(id).action else {
+                continue;
+            };
+            if !(keyboard::action::CAND_BASE
+                ..keyboard::action::CAND_BASE + KeyboardState::DEFAULT_CANDS_PER_PAGE as u32 * 2)
+                .contains(&action)
+            {
+                continue;
+            }
+            count += 1;
+            let r = ui.tree.rect(id);
+            if r.w < min || r.h < min {
+                findings.push(format!("action {action} is {}x{} (min {min})", r.w, r.h));
+            }
+        }
+        assert!(count > 0, "no candidate key was laid out");
+        assert!(
+            findings.is_empty(),
+            "{} candidate key(s) too small:\n{}",
+            findings.len(),
+            findings.join("\n")
+        );
+    });
+}
+
+/// The two six-inch low/mid-DPI profiles use a 3 x 2 grid (six books per
+/// page), matching the 6-inch high-DPI profile.
+#[test]
+fn the_narrow_library_shows_two_rows_of_three() {
+    for (name, w, h, dpi) in PANELS {
+        if name != "kindle10-167" && name != "pw2-212" {
+            continue;
+        }
+        let screen = Screen::new(w, h, dpi).unwrap();
+        let (ui, lib) = grid_ui(screen);
+        let visible: Vec<Rect> = lib
+            .rows
+            .iter()
+            .map(|id| ui.tree.rect(*id))
+            .filter(|r| !r.is_empty())
+            .collect();
+        assert_eq!(
+            visible.len(),
+            6,
+            "{name}: {} covers on one page, want 6",
+            visible.len()
+        );
+        let rows: std::collections::BTreeSet<i32> = visible.iter().map(|r| r.y).collect();
+        assert_eq!(
+            rows.len(),
+            2,
+            "{name}: {} rows of covers, want 2",
+            rows.len()
+        );
+        for y in rows {
+            let count = visible.iter().filter(|r| r.y == y).count();
+            assert_eq!(count, 3, "{name}: a row has {count} covers at y={y}");
+        }
+        let list = ui.tree.rect(lib.list);
+        assert!(
+            visible.iter().all(|r| list.contains_rect(r)),
+            "{name}: a cover leaves the grid area {list:?}"
+        );
+        // The two rows stop clear of the pager: the foot of the page is not
+        // one white band.
+        let pager = node_with_action(&ui, library_screen::action::JUMP)
+            .map(|id| ui.tree.rect(id))
+            .expect("the pager");
+        let bottom = visible.iter().map(|r| r.bottom()).max().unwrap();
+        assert!(
+            pager.y - bottom >= screen.density.px(8),
+            "{name}: the grid ends {} px above the pager",
+            pager.y - bottom
+        );
+    }
 }

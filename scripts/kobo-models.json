@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "platform": "kobo",
+  "storage": "/mnt/onboard",
+  "version_file": "/mnt/onboard/.kobo/version",
+  "version_file_fields": {
+    "1": "serial number, never collected, never parsed",
+    "3": "firmware version",
+    "6": "firmware model number (leading zeros stripped): 376 = Clara HD, 388 = Libra 2"
+  },
+  "model_sources": {
+    "firmware_model_number": "the sixth CSV field of the version file, the same rule as Plato contrib/plato.sh",
+    "product_codename": "the PRODUCT environment variable, otherwise hwdetect.sh",
+    "hardware_sku": "N249 / N418, a different numbering space; it never appears in the version file"
+  },
+  "sources": {
+    "kobo_device": "https://github.com/koreader/koreader/blob/master/frontend/device/kobo/device.lua",
+    "kobo_launcher": "https://github.com/koreader/koreader/blob/master/platform/kobo/koreader.sh",
+    "nickelmenu": "https://github.com/pgaskin/NickelMenu/blob/master/res/doc",
+    "plato_device": "aristotle/third_party/plato/crates/core/src/device.rs",
+    "plato_shell": "aristotle/third_party/plato/contrib/plato.sh"
+  },
+  "models": [
+    {
+      "id": "kobo-clara-hd",
+      "label": "Kobo Clara HD",
+      "device_code": "N249",
+      "firmware_model_number": "376",
+      "product": "nova",
+      "geometry": {
+        "width": 1072,
+        "height": 1448,
+        "dpi": 300
+      },
+      "touch": "MultiB",
+      "notes": "首批型号；几何与触摸协议取自 Plato device.rs 的 nova 分支。固件内部型号号（版本文件第 6 字段）376 与硬件 SKU N249 一一对应；版本文件里不会出现 SKU，序列号不读不解析。"
+    },
+    {
+      "id": "kobo-libra-2",
+      "label": "Kobo Libra 2",
+      "device_code": "N418",
+      "firmware_model_number": "388",
+      "product": "io",
+      "geometry": {
+        "width": 1264,
+        "height": 1680,
+        "dpi": 300
+      },
+      "touch": "MultiC",
+      "notes": "首批型号；几何与触摸协议取自 Plato device.rs 的 io 分支。固件内部型号号（版本文件第 6 字段）388 与硬件 SKU N418 一一对应；版本文件里不会出现 SKU，序列号不读不解析。"
+    }
+  ]
+}

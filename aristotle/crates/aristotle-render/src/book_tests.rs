@@ -1789,3 +1789,60 @@ fn a_rejected_page_size_leaves_the_book_alone() {
     assert_eq!(page.width, style.width);
     assert_eq!(page.height, style.height);
 }
+
+#[test]
+fn kf8_renders_and_reopens_a_crengine_xpointer() {
+    let _serial = serial();
+    let data = std::env::var_os("ARISTOTLE_RENDER_DATA")
+        .map(PathBuf::from)
+        .or_else(|| cache().and_then(|cache| data_dir(&cache)));
+    let Some(data) = data else {
+        eprintln!("skipped: no render data directory");
+        return;
+    };
+    crate::use_data_dir(&data).unwrap();
+    let style = Style::pw4();
+    let text = format!(
+        "<html><body><h1>Amber chapter</h1>{}</body></html>\
+         <html><body><h1>Indigo chapter</h1>{}</body></html>",
+        "<p>Amber leaves covered the trail to the quiet orchard.</p>".repeat(50),
+        "<p>Indigo shadows stretched across the river in the evening.</p>".repeat(50),
+    );
+    let (header, text) = crate::mobi::tests::kf8_records(text.as_bytes(), 2, 65001);
+    let bytes = crate::mobi::tests::palm_records(&[&header, &text]);
+    let dir = std::env::temp_dir().join(format!("aristotle-kf8-crengine-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("chapters.azw3");
+    std::fs::write(&path, bytes).unwrap();
+    let mut book = Book::open(&path, &style, Some(&dir)).unwrap();
+    if !crate::book::epub_engine_is_crengine() {
+        assert_eq!(book.engine(), Engine::Plato);
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    assert_eq!(book.engine(), Engine::Crengine);
+    assert!(book.paginate() >= 2);
+    assert_eq!(book.toc_items().len(), 2);
+    let first = book.page_start(0).unwrap();
+    let next = book.next_page(first).unwrap();
+    let mut chrome = Chrome::load(&style).unwrap();
+    let (top, height) = style.body();
+    for location in [first, next, book.toc_page(1).unwrap()] {
+        let page = book.render_location(location, &mut chrome).unwrap();
+        let ink = page
+            .data
+            .chunks_exact(page.stride)
+            .skip(top as usize)
+            .take(height as usize)
+            .flat_map(|row| &row[..style.width as usize])
+            .filter(|&&p| p < 160)
+            .count();
+        assert!(ink > 1000, "page {location} has only {ink} dark pixels");
+    }
+    let position = book.position_at(next);
+    assert!(matches!(position, Position::XPointer { .. }));
+    let mut reopened = Book::open(&path, &style, Some(&dir)).unwrap();
+    assert_eq!(reopened.settled_location_of(&position), Some(next));
+    assert!(!reopened.mobi().unwrap().converted_now);
+    std::fs::remove_dir_all(dir).unwrap();
+}

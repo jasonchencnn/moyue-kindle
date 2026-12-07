@@ -45,6 +45,8 @@ pub mod action {
     pub const JIANGUOYUN_LIBRARY: ActionId = 27;
     /// Open the font destination picker (single-destination mode for fonts).
     pub const FONT_DEST_CHOOSE: ActionId = 28;
+    /// Open the dictionaries destination picker (dictionary scans).
+    pub const DICT_DEST_CHOOSE: ActionId = 30;
     /// Open the source picker, where the folders to scan are chosen.
     pub const CHOOSE_SCOPE: ActionId = 9;
     /// Scan the chosen sources (the source picker's primary button).
@@ -69,6 +71,8 @@ pub mod action {
     pub const REVIEW_CLEAR: ActionId = 22;
     /// Import and move the checked books.
     pub const REVIEW_CONFIRM: ActionId = 23;
+    /// Import and copy the checked books, keeping the originals in place.
+    pub const REVIEW_COPY: ActionId = 29;
     /// Leave the review without importing anything.
     pub const REVIEW_CANCEL: ActionId = 24;
     /// The previous page of the review list.
@@ -127,9 +131,15 @@ pub struct ReviewBook {
     /// True when this row represents a font file (`.ttf`, `.otf`, `.ttc`)
     /// rather than a book.
     pub is_font: bool,
-    /// Whether a font file is valid and eligible to migrate into the fonts
-    /// destination folder. Ignored for books.
+    /// Whether a media file (a font or a dictionary) is valid and eligible
+    /// to migrate into its designated folder. Ignored for books.
     pub font_migratable: bool,
+    /// True when this row is one StarDict dictionary (its `.ifo`), so a
+    /// dictionary scan imports whole sets rather than single files.
+    pub is_dict: bool,
+    /// Whether a dictionary set is complete and ready to move. Ignored for
+    /// books and fonts.
+    pub dict_migratable: bool,
     /// Optional status line (e.g. `字体 · 已生效`, `字体 · 待迁移`,
     /// `字体 · 无法解析`), shown in place of the book-specific status label.
     pub status_badge: Option<String>,
@@ -139,10 +149,14 @@ impl ReviewBook {
     /// Whether the row can be checked. A book already in the destination is
     /// listed for information only; a new or indexed book elsewhere can be
     /// imported or moved. A font is selectable when it is valid and outside
-    /// the designated fonts folder.
+    /// the designated fonts folder; a dictionary when its set is complete
+    /// and outside the dictionaries folder.
     pub fn selectable(&self) -> bool {
         if self.is_font {
             return self.font_migratable && !self.in_destination;
+        }
+        if self.is_dict {
+            return self.dict_migratable && !self.in_destination;
         }
         // A new file already in the folder is still worth importing (it gets
         // an index entry); an indexed book there has nothing left to do.
@@ -160,6 +174,8 @@ pub enum PickerMode {
     Destination,
     /// The designated fonts folder; one choice only.
     FontDestination,
+    /// The dictionaries folder; one choice only.
+    DictDestination,
 }
 
 /// A newly added book previewed in the done summary.
@@ -263,6 +279,10 @@ pub enum ScanState {
         destination: String,
         /// The designated fonts folder, as a path to show.
         fonts_destination: String,
+        /// The dictionaries folder, as a path to show. Empty when the scan
+        /// does not look for dictionaries: a dictionary scan shows this
+        /// card instead of the library and fonts ones.
+        dicts_destination: String,
     },
     /// The combined list of found books. Nothing is imported until the
     /// reader checks rows and confirms.
@@ -282,12 +302,13 @@ pub enum ScanState {
         total: usize,
         status: String,
     },
-    /// The import finished: what moved, what stayed and why.
+    /// The import finished: what moved or copied, what stayed and why.
     Imported {
         destination: String,
         migrated: usize,
         failed: usize,
         cancelled: bool,
+        keep_originals: bool,
         errors: Vec<String>,
     },
     /// Scan finished report with 6 stat tiles, errors, and preview of added books.
@@ -562,6 +583,10 @@ impl ScanUi {
                     mode: PickerMode::FontDestination,
                     ..
                 } => tr(Msg::LibraryScanFontDestinationTitle),
+                ScanState::Sources {
+                    mode: PickerMode::DictDestination,
+                    ..
+                } => tr(Msg::LibraryScanDictDestinationTitle),
                 ScanState::Sources { .. } => tr(Msg::LibraryScanSourceTitle),
                 ScanState::Review { .. } => tr(Msg::LibraryScanReviewTitle),
                 ScanState::Importing { .. } => tr(Msg::LibraryScanImportingTitle),
@@ -637,6 +662,7 @@ impl ScanUi {
                 whole,
                 destination,
                 fonts_destination,
+                dicts_destination,
             } => {
                 let (node, list, pager) = Self::build_sources(
                     &mut t,
@@ -649,6 +675,7 @@ impl ScanUi {
                     *whole,
                     destination,
                     fonts_destination,
+                    dicts_destination,
                 );
                 folder_list = Some(list);
                 folder_pager = Some(pager);
@@ -677,6 +704,7 @@ impl ScanUi {
                 migrated,
                 failed,
                 cancelled,
+                keep_originals,
                 errors,
             } => Self::build_imported(
                 &mut t,
@@ -685,6 +713,7 @@ impl ScanUi {
                 *migrated,
                 *failed,
                 *cancelled,
+                *keep_originals,
                 errors,
             ),
             ScanState::Done {
@@ -888,8 +917,14 @@ impl ScanUi {
             [usb_card_pad],
         );
 
+        // The cards size to their own content. Stretching the row to the
+        // height that is left made the two cards eat the whole column, so
+        // the "supported formats" block below them was laid out at 0 px
+        // (QA-101 P1-1's remaining seven collapsed labels). The cards still
+        // share the row's top edge and their own padding keeps them equal
+        // on every panel.
         let cards_row = t.add(
-            Node::row(if tight_h || very_tight_h { 14 } else { 20 }).cross(Cross::Stretch),
+            Node::row(if tight_h || very_tight_h { 14 } else { 20 }).cross(Cross::Start),
             [wifi_card, usb_card],
         );
 
@@ -1011,9 +1046,16 @@ impl ScanUi {
         whole: bool,
         destination: &str,
         fonts_destination: &str,
+        dicts_destination: &str,
     ) -> (NodeId, NodeId, NodeId) {
-        let destination_mode =
-            matches!(mode, PickerMode::Destination | PickerMode::FontDestination);
+        let destination_mode = matches!(
+            mode,
+            PickerMode::Destination | PickerMode::FontDestination | PickerMode::DictDestination
+        );
+        // A dictionary scan cares about its own folder only: showing the
+        // library and fonts folders too would squeeze the list on a 6-inch
+        // panel and offer folders the import never uses.
+        let dict_scan = !destination_mode && !dicts_destination.is_empty();
         // The folder shown, which may be chosen as a source or destination.
         let current_value = if path.is_empty() {
             tr(Msg::LibraryScanScopeWhole).to_string()
@@ -1042,7 +1084,39 @@ impl ScanUi {
 
         // The whole-store choice sits above the folders: it is the usual
         // scan for a reader who copied books anywhere on the device.
-        if !destination_mode {
+        if dict_scan {
+            // Where a confirmed dictionary import will move the sets, and
+            // the way to choose another folder.
+            let dict_label = t.label(
+                tr(Msg::LibraryScanDictDestinationLabel),
+                s.font_xs().gray(INK_MID),
+            );
+            let mut dict_par = Paragraph::plain(
+                dicts_destination.to_string(),
+                s.font_xs().line_height(1.2),
+                Align::Left,
+            );
+            dict_par.style.max_lines = Some(1);
+            let dict_text = t.text(dict_par);
+            let dict_words = t.add(Node::column(2).flex(1), [dict_label, dict_text]);
+            let dict_change_label = t.label(tr(Msg::LibraryScanDestinationChange), s.font_xs());
+            let dict_change_pad = t.pad(Insets::vh(24, 20), dict_change_label);
+            let dict_change = t.add(
+                Node::new(Kind::MinSize(Size::new(64, 64)))
+                    .action(action::DICT_DEST_CHOOSE)
+                    .feedback(Feedback::Invert),
+                [dict_change_pad],
+            );
+            let dict_row = t.add(
+                Node::row(16).cross(Cross::Center),
+                [dict_words, dict_change],
+            );
+            let dict_pad = t.pad(Insets::new(10, 24, 10, 24), dict_row);
+            let dict_card = t.add(Node::column(0).bg(CARD).border(0, 0, 20), [dict_pad]);
+            let dict_card = t.fixed(None, Some(88), Some(dict_card));
+            parts.push(t.gap(1, 8));
+            parts.push(dict_card);
+        } else if !destination_mode {
             // Where a confirmed import will move the books, and the way to
             // choose another folder. Choosing it is not import consent.
             let dest_label = t.label(
@@ -1492,7 +1566,35 @@ impl ScanUi {
         );
         let pager_fixed = t.fixed(None, Some(88), Some(pager_row));
 
-        // Confirmation, and a way back that imports nothing.
+        // Confirmation (copy or move), and a way back that imports nothing.
+        let copy_str = if checked == 0 {
+            tr(Msg::LibraryScanReviewCopyNone).to_string()
+        } else {
+            tf!(Msg::LibraryScanReviewCopy, count = checked)
+        };
+        let copy_text = t.label(
+            &copy_str,
+            if checked == 0 {
+                s.font_sm().gray(INK_MID)
+            } else {
+                s.font_sm().bold()
+            },
+        );
+        let copy_align = t.align(0.5, 0.5, copy_text);
+        let mut copy_btn = Node::new(Kind::Fixed {
+            w: None,
+            h: Some(96),
+        })
+        .bg(PAPER)
+        .border(2, if checked == 0 { INK_MID } else { INK }, 20)
+        .flex(1);
+        if checked > 0 {
+            copy_btn = copy_btn
+                .action(action::REVIEW_COPY)
+                .feedback(Feedback::Invert);
+        }
+        let copy_btn = t.add(copy_btn, [copy_align]);
+
         let confirm_str = if checked == 0 {
             tr(Msg::LibraryScanReviewConfirmNone).to_string()
         } else {
@@ -1521,7 +1623,7 @@ impl ScanUi {
         }
         let confirm = t.add(confirm, [confirm_align]);
 
-        let cancel_text = t.label(tr(Msg::LibraryScanReviewCancel), s.font_base());
+        let cancel_text = t.label(tr(Msg::LibraryScanReviewCancel), s.font_sm());
         let cancel_align = t.align(0.5, 0.5, cancel_text);
         let cancel = t.add(
             Node::new(Kind::Fixed {
@@ -1535,7 +1637,7 @@ impl ScanUi {
             .flex(1),
             [cancel_align],
         );
-        let buttons = t.add(Node::row(20), [cancel, confirm]);
+        let buttons = t.add(Node::row(16), [cancel, copy_btn, confirm]);
 
         let body = t.add(
             Node::column(12),
@@ -1681,6 +1783,7 @@ impl ScanUi {
 
     /// Build the import report: how many books moved, and what stayed behind
     /// with the reason.
+    #[allow(clippy::too_many_arguments)]
     fn build_imported(
         t: &mut Tree,
         s: &Styles,
@@ -1688,16 +1791,21 @@ impl ScanUi {
         migrated: usize,
         failed: usize,
         cancelled: bool,
+        keep_originals: bool,
         errors: &[String],
     ) -> NodeId {
-        let moved = t.label(
-            &tf!(Msg::LibraryScanImportedMoved, count = migrated),
-            s.font_md().bold(),
-        );
-        let dest = t.label(
-            &tf!(Msg::LibraryScanImportedDest, path = destination),
-            s.font_xs().gray(INK_MID),
-        );
+        let moved_msg = if keep_originals {
+            tf!(Msg::LibraryScanImportedCopied, count = migrated)
+        } else {
+            tf!(Msg::LibraryScanImportedMoved, count = migrated)
+        };
+        let dest_msg = if keep_originals {
+            tf!(Msg::LibraryScanImportedCopiedDest, path = destination)
+        } else {
+            tf!(Msg::LibraryScanImportedDest, path = destination)
+        };
+        let moved = t.label(&moved_msg, s.font_md().bold());
+        let dest = t.label(&dest_msg, s.font_xs().gray(INK_MID));
         let mut parts = vec![moved, t.gap(1, 8), dest];
         if cancelled {
             parts.push(t.gap(1, 12));
@@ -2069,6 +2177,7 @@ mod tests {
             action::SOURCE_CURRENT,
             action::SOURCE_CLEAR,
             action::DEST_CHOOSE,
+            action::DICT_DEST_CHOOSE,
             action::DEST_USE,
             action::DEST_CANCEL,
             action::REVIEW_ALL,
@@ -2299,6 +2408,7 @@ mod tests {
             whole,
             destination: "/mnt/us/documents/墨阅书库".into(),
             fonts_destination: "/mnt/us/fonts".into(),
+            dicts_destination: String::new(),
         }
     }
 
@@ -2315,6 +2425,8 @@ mod tests {
                     in_destination: false,
                     is_font: false,
                     font_migratable: false,
+                    is_dict: false,
+                    dict_migratable: false,
                     status_badge: None,
                 },
                 ReviewBook {
@@ -2325,6 +2437,8 @@ mod tests {
                     in_destination: false,
                     is_font: false,
                     font_migratable: false,
+                    is_dict: false,
+                    dict_migratable: false,
                     status_badge: None,
                 },
                 ReviewBook {
@@ -2335,6 +2449,8 @@ mod tests {
                     in_destination: true,
                     is_font: false,
                     font_migratable: false,
+                    is_dict: false,
+                    dict_migratable: false,
                     status_badge: None,
                 },
             ],
@@ -2406,6 +2522,8 @@ mod tests {
                     in_destination: true,
                     is_font: false,
                     font_migratable: false,
+                    is_dict: false,
+                    dict_migratable: false,
                     status_badge: None,
                 },
                 ReviewBook {
@@ -2416,6 +2534,8 @@ mod tests {
                     in_destination: true,
                     is_font: false,
                     font_migratable: false,
+                    is_dict: false,
+                    dict_migratable: false,
                     status_badge: None,
                 },
             ],
@@ -2458,6 +2578,7 @@ mod tests {
             whole: false,
             destination: "/mnt/us/documents/墨阅书库".into(),
             fonts_destination: "/mnt/us/fonts".into(),
+            dicts_destination: String::new(),
         });
         let root = tree.root().unwrap();
         assert!(has_action(&tree, root, action::DEST_USE));
@@ -2501,6 +2622,8 @@ mod tests {
             in_destination: false,
             is_font: true,
             font_migratable: true,
+            is_dict: false,
+            dict_migratable: false,
             status_badge: Some("字体 · 待迁移".into()),
         };
         let active_font = ReviewBook {
@@ -2511,6 +2634,8 @@ mod tests {
             in_destination: true,
             is_font: true,
             font_migratable: false,
+            is_dict: false,
+            dict_migratable: false,
             status_badge: Some("字体 · 已生效".into()),
         };
         let broken_font = ReviewBook {
@@ -2521,6 +2646,8 @@ mod tests {
             in_destination: false,
             is_font: true,
             font_migratable: false,
+            is_dict: false,
+            dict_migratable: false,
             status_badge: Some("字体 · 无法解析".into()),
         };
         assert!(pending_font.selectable());

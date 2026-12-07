@@ -41,6 +41,56 @@ const TOKEN_LIFETIME: Duration = Duration::from_secs(8 * 60);
 /// The most bytes a service may answer with.
 const MAX_BODY: u64 = 256 * 1024;
 
+/// How many supplier presets the translation settings offer.
+pub const PRESETS: usize = 4;
+
+/// A supplier the reader can pick with one tap: an OpenAI-compatible
+/// service and the model to ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preset {
+    /// The address of the service, the full `.../chat/completions` URL.
+    pub endpoint: &'static str,
+    /// The model to ask for.
+    pub model: &'static str,
+}
+
+/// The presets, by index: `0` = 硅基流动, `1` = DeepSeek, `2` = OpenAI,
+/// and `3` = the reader's own service, whose address and model start empty.
+pub const PRESET_LIST: [Preset; PRESETS] = [
+    Preset {
+        endpoint: "https://api.siliconflow.cn/v1/chat/completions",
+        model: "Qwen/Qwen2.5-7B-Instruct",
+    },
+    Preset {
+        endpoint: "https://api.deepseek.com/v1/chat/completions",
+        model: "deepseek-chat",
+    },
+    Preset {
+        endpoint: "https://api.openai.com/v1/chat/completions",
+        model: "gpt-4o-mini",
+    },
+    Preset {
+        endpoint: "",
+        model: "",
+    },
+];
+
+/// The preset at `index`; an index past the last one is the reader's own
+/// service.
+pub fn preset(index: usize) -> Preset {
+    PRESET_LIST[index.min(PRESETS - 1)]
+}
+
+/// The endpoint a fresh configuration starts with.
+pub fn default_endpoint() -> &'static str {
+    PRESET_LIST[0].endpoint
+}
+
+/// The model a fresh configuration starts with.
+pub fn default_model() -> &'static str {
+    PRESET_LIST[0].model
+}
+
 /// Which service answers a translation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -55,7 +105,7 @@ pub enum Backend {
 }
 
 /// The reader's own translation service.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Custom {
     /// The address of the service: the base of an OpenAI-compatible API,
     /// or the full `.../chat/completions` address.
@@ -64,6 +114,16 @@ pub struct Custom {
     pub api_key: String,
     /// The model to ask for.
     pub model: String,
+}
+
+impl std::fmt::Debug for Custom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Custom")
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &"[REDACTED]")
+            .field("model", &self.model)
+            .finish()
+    }
 }
 
 /// Where the services live.
@@ -122,6 +182,18 @@ impl Default for Config {
                 body: Duration::from_secs(10),
             },
         }
+    }
+}
+
+/// How long a request to the reader's own service may take.
+///
+/// A large model reads the whole prompt before it answers, so the ten
+/// seconds of the free services would give up while it is still thinking.
+pub fn llm_timeouts() -> Timeouts {
+    Timeouts {
+        connect: Duration::from_secs(8),
+        response: Duration::from_secs(25),
+        body: Duration::from_secs(25),
     }
 }
 
@@ -609,6 +681,18 @@ fn chat_url(endpoint: &str) -> String {
     format!("{base}/chat/completions")
 }
 
+/// The `host:port` an allowlist entry needs for the reader's own service.
+///
+/// The device's scoped firewall reaches only the hosts its `net-allow`
+/// names, and a supplier's address is the reader's choice: the entry is
+/// taken from the address the request will actually go to, which is the
+/// chat endpoint built from `endpoint`. `None` when the address does not
+/// parse, so a typo never opens a port for nothing.
+pub fn custom_allowlist_host(endpoint: &str) -> Option<String> {
+    let url = Url::parse(&chat_url(endpoint)).ok()?;
+    Some(url.host_port())
+}
+
 /// When a token expires, if it says so.
 fn token_expiry(token: &str) -> Option<Instant> {
     let payload = token.split('.').nth(1)?;
@@ -1003,5 +1087,114 @@ mod tests {
     #[test]
     fn a_token_without_an_expiry_is_used_for_a_few_minutes() {
         assert!(token_expiry("not-a-token").is_none());
+    }
+
+    #[test]
+    fn the_presets_are_the_suppliers_the_settings_offer() {
+        assert_eq!(PRESETS, 4);
+        assert_eq!(
+            preset(0),
+            Preset {
+                endpoint: "https://api.siliconflow.cn/v1/chat/completions",
+                model: "Qwen/Qwen2.5-7B-Instruct",
+            }
+        );
+        assert_eq!(
+            preset(1),
+            Preset {
+                endpoint: "https://api.deepseek.com/v1/chat/completions",
+                model: "deepseek-chat",
+            }
+        );
+        assert_eq!(
+            preset(2),
+            Preset {
+                endpoint: "https://api.openai.com/v1/chat/completions",
+                model: "gpt-4o-mini",
+            }
+        );
+        // The reader's own service starts empty, and an index past it is
+        // still that one, so the settings never point at a supplier the
+        // reader did not choose.
+        assert_eq!(preset(3).endpoint, "");
+        assert_eq!(preset(3).model, "");
+        assert_eq!(preset(99), preset(3));
+        assert_eq!(default_endpoint(), preset(0).endpoint);
+        assert_eq!(default_model(), preset(0).model);
+    }
+
+    #[test]
+    fn a_large_model_gets_more_time_than_the_free_services() {
+        let timeouts = llm_timeouts();
+        assert_eq!(timeouts.connect, Duration::from_secs(8));
+        assert_eq!(timeouts.response, Duration::from_secs(25));
+        assert_eq!(timeouts.body, Duration::from_secs(25));
+        assert!(
+            timeouts.response > Config::default().timeouts.response,
+            "a model that thinks must not be cut off at the free service's timeout"
+        );
+    }
+
+    #[test]
+    fn a_custom_address_names_the_host_the_firewall_must_allow() {
+        // A base URL and a full chat URL name the same service.
+        assert_eq!(
+            custom_allowlist_host("https://api.deepseek.com/v1").as_deref(),
+            Some("api.deepseek.com:443")
+        );
+        assert_eq!(
+            custom_allowlist_host("https://api.openai.com/v1/chat/completions").as_deref(),
+            Some("api.openai.com:443")
+        );
+        // A service the reader runs at home keeps its port.
+        assert_eq!(
+            custom_allowlist_host("  http://192.168.1.7:8080  ").as_deref(),
+            Some("192.168.1.7:8080")
+        );
+        // A trailing slash does not make a second entry.
+        assert_eq!(
+            custom_allowlist_host("https://api.siliconflow.cn/v1/").as_deref(),
+            Some("api.siliconflow.cn:443")
+        );
+        // A typo opens nothing.
+        assert_eq!(custom_allowlist_host("not an address"), None);
+        assert_eq!(custom_allowlist_host(""), None);
+    }
+
+    #[test]
+    fn the_reader_service_answers_at_its_chat_endpoint() {
+        let server = Server::start(|r| {
+            if r.path == "/v1/chat/completions" {
+                return Reply::typed(
+                    200,
+                    "application/json",
+                    "{\"choices\":[{\"message\":{\"content\":\"你好\"}}]}".as_bytes(),
+                );
+            }
+            Reply::text(404, "")
+        });
+        let endpoint = server.url("/v1").to_string();
+        let mut c = Config {
+            backend: Backend::Custom,
+            target: Some("zh-Hans".into()),
+            ..Config::default()
+        };
+        c.timeouts = llm_timeouts();
+        c.custom = Some(Custom {
+            endpoint: endpoint.clone(),
+            api_key: String::new(),
+            model: preset(1).model.into(),
+        });
+        // The host the firewall would be asked to allow is the mock's own.
+        assert!(custom_allowlist_host(&endpoint)
+            .unwrap()
+            .starts_with("127.0.0.1:"));
+        let t = Translator::new(Policy::open(), c);
+        let out = t.translate("hello").unwrap();
+        assert_eq!(out.text, "你好");
+        assert_eq!(out.source, Source::Custom("deepseek-chat".into()));
+        assert_eq!(out.target, "zh-Hans");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests[0].path, "/v1/chat/completions");
     }
 }

@@ -22,6 +22,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use inkread_core::booksource::{BookSourceConfig, DEFAULT_SERVER_URL as DEFAULT_BOOKSOURCE_URL};
 use inkread_core::jianguoyun::{JianguoyunConfig, DEFAULT_WEBDAV_BASE};
 
 use crate::auth::{md5_hex, Credentials};
@@ -35,6 +36,7 @@ pub const SYNC_FEATURE: &str = "sync";
 pub const READEST_FEATURE: &str = "readest";
 pub const OPDS_FEATURE: &str = "opds";
 pub const JIANGUOYUN_FEATURE: &str = "jianguoyun";
+pub const BOOKSOURCE_FEATURE: &str = "booksource";
 
 fn yes() -> bool {
     true
@@ -329,6 +331,77 @@ impl JianguoyunSettings {
     }
 }
 
+/// Moyue Cloud BookSource pairing and endpoint settings.
+///
+/// `device_token` is the opaque bearer token issued by `POST /api/v1/device/register`.
+/// It is persisted owner-only inside `accounts.json` and redacted in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookSourceSettings {
+    /// Cloud BookSource base URL; empty falls back to [`DEFAULT_BOOKSOURCE_URL`].
+    #[serde(default)]
+    pub server_url: String,
+    /// Opaque device bearer token returned by `/api/v1/device/register`.
+    #[serde(default)]
+    pub device_token: String,
+    /// Newest successful sync or source-list refresh timestamp (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_time: Option<i64>,
+}
+
+impl Default for BookSourceSettings {
+    fn default() -> Self {
+        Self {
+            server_url: DEFAULT_BOOKSOURCE_URL.to_string(),
+            device_token: String::new(),
+            last_sync_time: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for BookSourceSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BookSourceSettings")
+            .field("server_url", &self.server_url)
+            .field("device_token", &"[REDACTED]")
+            .field("last_sync_time", &self.last_sync_time)
+            .finish()
+    }
+}
+
+impl BookSourceSettings {
+    /// Create settings for an explicit endpoint and bearer token.
+    pub fn new(server_url: impl Into<String>, device_token: impl Into<String>) -> Self {
+        Self {
+            server_url: server_url.into(),
+            device_token: device_token.into(),
+            last_sync_time: None,
+        }
+    }
+
+    /// Create settings targeting the default production endpoint.
+    pub fn official(device_token: impl Into<String>) -> Self {
+        Self::new(DEFAULT_BOOKSOURCE_URL, device_token)
+    }
+
+    /// Configured server URL, falling back to [`DEFAULT_BOOKSOURCE_URL`] when empty.
+    pub fn effective_server_url(&self) -> &str {
+        match self.server_url.trim() {
+            "" => DEFAULT_BOOKSOURCE_URL,
+            url => url,
+        }
+    }
+
+    /// Convert to a platform-independent [`BookSourceConfig`] for `device_id`.
+    pub fn to_core_config(&self, device_id: &str) -> BookSourceConfig {
+        let token = self.device_token.trim();
+        BookSourceConfig::new(
+            self.effective_server_url(),
+            device_id.trim(),
+            (!token.is_empty()).then(|| token.to_string()),
+        )
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogSettings {
     pub name: String,
@@ -405,6 +478,9 @@ pub struct Accounts {
     /// The Jianguoyun (Nutstore) account, when the reader set one up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jianguoyun: Option<JianguoyunSettings>,
+    /// The Moyue Cloud BookSource pairing, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub booksource: Option<BookSourceSettings>,
     /// The Readest endpoints, independent of the account so they survive a
     /// sign-out and can be set before the first sign-in. This is the only
     /// source; `readest_config()` falls back to the defaults for the parts
@@ -728,6 +804,9 @@ impl Accounts {
         if self.jianguoyun.is_some() {
             out.extend(self.jianguoyun_allow_entries());
         }
+        if self.booksource.is_some() {
+            out.extend(self.booksource_allow_entries());
+        }
         for c in &self.catalogs {
             if let Some(e) = Url::parse(&c.url).ok().and_then(|u| entry_for(&u)) {
                 out.insert((e, OPDS_FEATURE));
@@ -775,6 +854,30 @@ impl Accounts {
             .and_then(|url| entry_for(&url))
         {
             out.insert((e, JIANGUOYUN_FEATURE));
+        }
+        out
+    }
+
+    /// The allowlist entry the Moyue Cloud BookSource endpoint needs, with
+    /// [`BOOKSOURCE_FEATURE`].
+    ///
+    /// Without saved settings this returns the default production endpoint so
+    /// initial device registration on a `scoped` device can reach it. Plain
+    /// HTTP outside loopback and private IPv4 ranges is refused.
+    pub fn booksource_allow_entries(&self) -> BTreeSet<(String, &'static str)> {
+        let config = match &self.booksource {
+            Some(settings) => settings.to_core_config(""),
+            None => BookSourceConfig::default(),
+        };
+        let mut out = BTreeSet::new();
+        if let Some(e) = config
+            .normalized_base_url()
+            .ok()
+            .and_then(|url| Url::parse(&url).ok())
+            .filter(crate::endpoint::is_allowed)
+            .and_then(|url| entry_for(&url))
+        {
+            out.insert((e, BOOKSOURCE_FEATURE));
         }
         out
     }
@@ -1770,5 +1873,76 @@ mod tests {
             .allow_entries()
             .iter()
             .any(|(_, feature)| *feature == JIANGUOYUN_FEATURE));
+    }
+
+    #[test]
+    fn booksource_settings_redact_persist_and_populate_allowlist() {
+        // Legacy accounts.json without `booksource` loads cleanly and does not
+        // add a booksource entry to `allow_entries()`.
+        let dir = testdir("booksource-store");
+        fs::write(dir.join(FILE), r#"{"device_id": "ABCDEF"}"#).unwrap();
+        let mut a = Accounts::load(&dir);
+        assert!(a.booksource.is_none());
+        assert!(!a
+            .allow_entries()
+            .iter()
+            .any(|(_, feature)| *feature == BOOKSOURCE_FEATURE));
+        // Before pairing, `booksource_allow_entries()` still exposes the
+        // default endpoint so initial registration works on a scoped device.
+        assert_eq!(
+            a.booksource_allow_entries().into_iter().collect::<Vec<_>>(),
+            [("me.chen-cn.top:8443".to_string(), BOOKSOURCE_FEATURE)]
+        );
+
+        let mut bs = BookSourceSettings::official("secret-bearer-token");
+        bs.last_sync_time = Some(1_796_190_000_000);
+        let debug = format!("{bs:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("secret-bearer-token"));
+        assert!(debug.contains("me.chen-cn.top:8443"));
+
+        a.booksource = Some(bs);
+        a.save(&dir).unwrap();
+        let mode = fs::metadata(dir.join(FILE)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let mut loaded = Accounts::load(&dir);
+        let saved_bs = loaded.booksource.as_ref().unwrap();
+        assert_eq!(saved_bs.device_token, "secret-bearer-token");
+        assert_eq!(saved_bs.last_sync_time, Some(1_796_190_000_000));
+        assert!(!format!("{:?}", loaded.booksource).contains("secret-bearer-token"));
+        assert!(loaded
+            .allow_entries()
+            .contains(&("me.chen-cn.top:8443".to_string(), BOOKSOURCE_FEATURE)));
+
+        // Custom loopback endpoint is allowed; public plain-HTTP is refused.
+        loaded.booksource.as_mut().unwrap().server_url =
+            "http://127.0.0.1:9090/moyue/sources".into();
+        assert!(loaded
+            .allow_entries()
+            .contains(&("127.0.0.1:9090".to_string(), BOOKSOURCE_FEATURE)));
+        assert!(!loaded
+            .allow_entries()
+            .contains(&("me.chen-cn.top:8443".to_string(), BOOKSOURCE_FEATURE)));
+
+        loaded.booksource.as_mut().unwrap().server_url = "http://example.com/moyue/sources".into();
+        assert!(loaded.booksource_allow_entries().is_empty());
+        assert!(!loaded
+            .allow_entries()
+            .iter()
+            .any(|(_, feature)| *feature == BOOKSOURCE_FEATURE));
+
+        // Empty server_url falls back to default production URL.
+        loaded.booksource.as_mut().unwrap().server_url.clear();
+        assert_eq!(
+            loaded
+                .booksource
+                .as_ref()
+                .unwrap()
+                .to_core_config("DEV123")
+                .normalized_base_url()
+                .unwrap(),
+            DEFAULT_BOOKSOURCE_URL
+        );
     }
 }

@@ -134,12 +134,13 @@ impl Model {
 
     /// The density to use for the native Kindle UI and reader.
     ///
-    /// The Kindle 10 (2019) is a 6-inch 600 x 800 panel: 167 dpi, where the
-    /// Paperwhite 2 is the 212 dpi 758 x 1024 one and the rest are 300.
+    /// The Kindle 8 (Basic 2) and the Kindle 10 (2019, Basic 3) are the same
+    /// 6-inch 600 x 800 panel: 167 dpi, where the Paperwhite 2 is the 212 dpi
+    /// 758 x 1024 one and the rest are 300.
     pub const fn dpi(self) -> u16 {
         match self {
             Self::Paperwhite2 => 212,
-            Self::KindleBasic3 => 167,
+            Self::KindleBasic2 | Self::KindleBasic3 => 167,
             _ => 300,
         }
     }
@@ -906,6 +907,22 @@ mod tests {
         assert_eq!((g.width, g.height), (600, 800));
         assert_eq!((g.stride, g.rotate), (608, 3));
         assert_eq!((g.virtual_width, g.virtual_height), (608, 10752));
+    }
+
+    #[test]
+    fn the_kindle_8_shares_the_167_dpi_panel_of_the_kindle_10() {
+        // The K8 (`Model::KindleBasic2`, KT3) is a 600 x 800 panel too: a
+        // 300 dpi density misplaces every element of the UI. Each of its
+        // device codes must resolve to the model and the panel.
+        for code in ["0DU", "0K9", "0KA"] {
+            let model = Model::from_device_code(code).unwrap();
+            assert_eq!(model, Model::KindleBasic2, "{code}");
+            assert_eq!(model.dpi(), 167, "{code}");
+            let g = model.geometry();
+            assert_eq!((g.width, g.height), (600, 800), "{code}");
+            assert_eq!((g.stride, g.rotate), (608, 3), "{code}");
+        }
+        assert_eq!(Model::KindleBasic2.dpi(), Model::KindleBasic3.dpi());
     }
 
     #[test]

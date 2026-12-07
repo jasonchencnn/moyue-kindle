@@ -269,6 +269,7 @@ fn is_secret_header(name: &str) -> bool {
             | "encryptkey"
             | "apikey"
             | "x-api-key"
+            | "x-device-id"
     )
 }
 
@@ -538,7 +539,17 @@ impl Client {
     /// comes back as a response except 401 with credentials refused, which
     /// is [`Error::Unauthorized`].
     pub fn send(&self, req: &Request, limit: u64) -> Result<Response, Error> {
-        let (mut resp, url) = self.exchange(req)?;
+        self.send_with_endpoint_policy(req, limit, |_| true)
+    }
+
+    /// Apply an additional endpoint restriction before sending each request.
+    pub(crate) fn send_with_endpoint_policy(
+        &self,
+        req: &Request,
+        limit: u64,
+        allows_endpoint: fn(&Url) -> bool,
+    ) -> Result<Response, Error> {
+        let (mut resp, url) = self.exchange(req, allows_endpoint)?;
         let content_type = header(&resp, "content-type");
         let headers = resp
             .headers()
@@ -551,12 +562,7 @@ impl Client {
             })
             .collect();
         let status = resp.status().as_u16();
-        let body = resp
-            .body_mut()
-            .with_config()
-            .limit(limit)
-            .read_to_vec()
-            .map_err(from_ureq)?;
+        let body = read_body(&mut resp, limit)?;
         Ok(Response {
             status,
             url,
@@ -576,7 +582,7 @@ impl Client {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u64, Option<u64>),
     ) -> Result<Downloaded, Error> {
-        let (mut resp, url) = self.exchange(req)?;
+        let (mut resp, url) = self.exchange(req, |_| true)?;
         let status = resp.status().as_u16();
         if status != 200 {
             let mut body = Vec::new();
@@ -588,6 +594,18 @@ impl Client {
                 .read_to_end(&mut body);
             return Err(status_error(status, &body));
         }
+        Self::download_response(resp, url, out, limit, cancel, progress)
+    }
+
+    /// Stream a response whose status has already been checked by the caller.
+    pub(crate) fn download_response(
+        mut resp: ureq::http::Response<ureq::Body>,
+        url: Url,
+        out: &mut dyn Write,
+        limit: u64,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<Downloaded, Error> {
         let total = resp.body().content_length();
         if total.is_some_and(|t| t > limit) {
             return Err(Error::TooLarge(limit));
@@ -627,12 +645,16 @@ impl Client {
 
     /// Send, following redirects and answering one auth challenge. The
     /// response's body is still unread.
-    fn exchange(&self, req: &Request) -> Result<(ureq::http::Response<ureq::Body>, Url), Error> {
+    pub(crate) fn exchange(
+        &self,
+        req: &Request,
+        allows_endpoint: fn(&Url) -> bool,
+    ) -> Result<(ureq::http::Response<ureq::Body>, Url), Error> {
         let mut url = req.url.clone();
         let mut redirects = 0;
         let mut challenged = false;
         loop {
-            if !self.policy.allows(&url) {
+            if !allows_endpoint(&url) || !self.policy.allows(&url) {
                 return Err(Error::NotAllowed(url.host_port()));
             }
             #[cfg(not(feature = "tls"))]
@@ -768,11 +790,23 @@ impl Client {
     }
 }
 
-fn header(resp: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
+pub(crate) fn header(resp: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
     resp.headers()
         .get(name)
         .and_then(|v| v.to_str().ok())
         .map(String::from)
+}
+
+/// Read the complete response body within the caller's size limit.
+pub(crate) fn read_body(
+    resp: &mut ureq::http::Response<ureq::Body>,
+    limit: u64,
+) -> Result<Vec<u8>, Error> {
+    resp.body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(from_ureq)
 }
 
 fn io_from_body(e: std::io::Error, limit: u64) -> Error {

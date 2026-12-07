@@ -39,14 +39,30 @@ pub mod action {
     pub const WEREAD: ActionId = 4;
     /// The "Nutstore" cell of the segmented control.
     pub const JIANGUOYUN: ActionId = 5;
+    /// Open search for the Readest cloud library.
+    pub const SEARCH: ActionId = 6;
+    /// Open the A–Z / `#` alphabet index overlay.
+    pub const ALPHA_OPEN: ActionId = 7;
+    /// Close the A–Z / `#` alphabet index overlay.
+    pub const ALPHA_CLOSE: ActionId = 8;
+    /// Clear the active A–Z / `#` letter filter.
+    pub const ALPHA_ALL: ActionId = 9;
     /// `FILTER + i` selects `CloudFilter::ALL[i]`.
     pub const FILTER: ActionId = 10;
     pub const PREV_PAGE: ActionId = 20;
     pub const NEXT_PAGE: ActionId = 21;
-    /// `ITEM + i` downloads `books[i]`, or opens it once downloaded.
+    /// `ALPHA_BASE + i` selects `ALPHA_BUCKETS[i]` (`0..27`).
+    pub const ALPHA_BASE: ActionId = 40;
+    /// Bounded number of page-relative row action slots (`0..PAGE_ACTION_SLOTS`).
+    ///
+    /// Every rendered page fits far fewer than 64 rows, so mapping row `i` to
+    /// `i % PAGE_ACTION_SLOTS` keeps every row's action id strictly inside
+    /// `[ITEM, ITEM + PAGE_ACTION_SLOTS)` or `[CANCEL, CANCEL + PAGE_ACTION_SLOTS)`
+    /// regardless of total library size (including >10k books).
+    pub const PAGE_ACTION_SLOTS: ActionId = 64;
+    /// `ITEM + slot` downloads or opens the visible row bound to `slot`.
     pub const ITEM: ActionId = 100;
-    /// `CANCEL + i` stops the download of `books[i]`. Kept far above the
-    /// item range: a shelf may hold many more than a hundred books.
+    /// `CANCEL + slot` stops the download of the visible row bound to `slot`.
     pub const CANCEL: ActionId = 10_000;
 }
 
@@ -103,6 +119,8 @@ pub struct CloudBook {
     pub format: String,
     /// Cloud reading progress as `[current, total]` pages, when known.
     pub progress: Option<(u32, u32)>,
+    /// Explicit finished-reading flag (from local status or cloud `reading_status`).
+    pub finished: bool,
     pub state: CloudBookState,
     /// Download progress, 0.0 to 1.0, while `state` is `Downloading`.
     pub progress_fraction: f32,
@@ -121,6 +139,7 @@ impl CloudBook {
             author: author.into(),
             format: format.into(),
             progress: None,
+            finished: false,
             state: CloudBookState::NotDownloaded,
             progress_fraction: 0.0,
             progress_known: true,
@@ -163,6 +182,12 @@ pub struct CloudUi {
     pub rows: Vec<NodeId>,
     /// The books the rows were built from, in the order they were drawn.
     pub row_books: CloudRows,
+    /// `(slot, global_row_index)` pairs currently visible on the active page.
+    visible_slots: std::cell::RefCell<Vec<(usize, usize)>>,
+    /// A–Z / `#` alphabet index overlay root.
+    pub alpha_overlay: NodeId,
+    /// Whether the alphabet index overlay is open.
+    pub alpha_open: bool,
 }
 
 /// The books the current screen drew, in the order it drew them.
@@ -235,15 +260,18 @@ fn downloading_label(book: &CloudBook) -> String {
 }
 
 fn progress_label(book: &CloudBook) -> String {
+    if book.finished {
+        return tr(Msg::CloudProgressFinished).to_string();
+    }
     match book.progress {
-        Some((current, total)) if total > 0 => {
-            let percent = (current as f32 * 100.0 / total as f32).floor();
-            if percent >= 100.0 {
+        // A `[1, 1]` pair without an explicit `finished` flag is an initial/unpaginated
+        // Readest placeholder (page 1 of 1), not a completed book.
+        Some((current, total)) if total > 1 && current > 0 => {
+            if current >= total {
                 tr(Msg::CloudProgressFinished).to_string()
-            } else if current == 0 {
-                tr(Msg::CloudProgressUnread).to_string()
             } else {
-                tf!(Msg::CloudProgress, percent = format!("{percent:.0}"))
+                let percent = ((current as f32 * 100.0 / total as f32).floor() as u32).clamp(1, 99);
+                tf!(Msg::CloudProgress, percent = percent)
             }
         }
         _ => tr(Msg::CloudProgressUnread).to_string(),
@@ -252,7 +280,8 @@ fn progress_label(book: &CloudBook) -> String {
 
 /// The button at the right of a card: download, progress, retry or open.
 fn cloud_action(t: &mut Tree, s: &Styles, book: &CloudBook, index: usize) -> NodeId {
-    let id = action::ITEM + index as ActionId;
+    let slot = (index % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+    let id = action::ITEM + slot;
     match book.state {
         CloudBookState::Downloading => {
             // The prototype has no cancel control here; this text button sits
@@ -275,7 +304,7 @@ fn cloud_action(t: &mut Tree, s: &Styles, book: &CloudBook, index: usize) -> Nod
             let cancel = t.button(
                 Node::plain().border(2, INK, 18),
                 cancel_pad,
-                action::CANCEL + index as ActionId,
+                action::CANCEL + slot,
             );
             let cancel = t.fixed(Some(160), Some(64), Some(cancel));
             items.push(cancel);
@@ -313,6 +342,21 @@ fn cloud_action(t: &mut Tree, s: &Styles, book: &CloudBook, index: usize) -> Nod
 /// The books shown for `filter`, in the order the shelf draws them.
 fn shown_books(books: &[CloudBook], filter: CloudFilter) -> Vec<&CloudBook> {
     books.iter().filter(|b| filter.accepts(b)).collect()
+}
+
+/// The books shown for `filter` and optional A–Z / `#` bucket.
+fn shown_books_with_alpha(
+    books: &[CloudBook],
+    filter: CloudFilter,
+    alpha_filter: Option<char>,
+) -> Vec<&CloudBook> {
+    books
+        .iter()
+        .filter(|b| {
+            filter.accepts(b)
+                && alpha_filter.is_none_or(|ch| super::search::alpha_bucket(&b.title) == ch)
+        })
+        .collect()
 }
 
 fn book_row(t: &mut Tree, s: &Styles, book: &CloudBook, index: usize) -> NodeId {
@@ -360,7 +404,8 @@ fn book_row(t: &mut Tree, s: &Styles, book: &CloudBook, index: usize) -> NodeId 
     t.add(Node::new(Kind::MinSize(Size::new(0, MIN_TARGET))), [card])
 }
 
-fn empty_message(t: &mut Tree, s: &Styles, view: &CloudView) -> NodeId {
+fn empty_message(t: &mut Tree, s: &Styles, view: &CloudView, alpha_filter: Option<char>) -> NodeId {
+    let alpha_empty;
     let (title, hint) = if !view.signed_in {
         (tr(Msg::CloudLoginTitle), Some(tr(Msg::CloudLoginHint)))
     } else if view.loading {
@@ -369,6 +414,9 @@ fn empty_message(t: &mut Tree, s: &Styles, view: &CloudView) -> NodeId {
         // The failure is the title: "no books" next to "network down" says
         // two different things at once.
         (message, None)
+    } else if let Some(letter) = alpha_filter {
+        alpha_empty = tf!(Msg::LibraryAlphaEmpty, letter = letter);
+        (alpha_empty.as_str(), None)
     } else {
         (tr(Msg::CloudEmpty), None)
     };
@@ -441,8 +489,20 @@ impl<'a> CloudView<'a> {
         text: &mut TextEngine,
         s: &Styles,
         view: &CloudView,
+        width: i32,
+        channels: ChannelVisibility,
+    ) -> (Tree, CloudUi) {
+        Self::build_for_width_with_options(text, s, view, width, channels, None)
+    }
+
+    /// Builds the cloud shelf with optional A–Z / `#` letter filtering.
+    pub fn build_for_width_with_options(
+        text: &mut TextEngine,
+        s: &Styles,
+        view: &CloudView,
         _width: i32,
         channels: ChannelVisibility,
+        alpha_filter: Option<char>,
     ) -> (Tree, CloudUi) {
         let _ = text;
         let mut t = Tree::new();
@@ -450,11 +510,19 @@ impl<'a> CloudView<'a> {
         let status = t.pad(Insets::new(0, home_margin(), 0, home_margin()), bar.root);
         let mut column = vec![status];
 
-        // Title, in the same place as on the local library.
+        // Title + A-Z & Search buttons, in the same place as on the local library.
         let title_text = tr(Msg::LibraryTitle);
         let title_style = s.font_lg().bold().line_height(1.2).tracking(4.0);
         let title = t.text(Paragraph::plain(title_text, title_style, Align::Left));
-        let header = t.add(Node::row(0).cross(Cross::Center), [title]);
+        let fill = t.spacer(1);
+        let alpha_btn =
+            super::search::build_alpha_button(&mut t, s, alpha_filter, action::ALPHA_OPEN);
+        let search_btn = icon_button(&mut t, Icon::Search, 44, action::SEARCH);
+        let header_actions = t.add(Node::row(8).cross(Cross::Center), [alpha_btn, search_btn]);
+        let header = t.add(
+            Node::row(0).cross(Cross::Center),
+            [title, fill, header_actions],
+        );
         let header = t.fixed(None, Some(112), Some(header));
         let header = t.pad(Insets::new(0, home_margin(), 0, home_margin()), header);
         column.push(header);
@@ -527,12 +595,15 @@ impl<'a> CloudView<'a> {
 
         // The list: paginated by available height so six-inch, seven-inch and
         // larger panels each show as many complete cards as fit above the pager.
-        let filtered = shown_books(view.books, view.filter);
+        let base_filtered = shown_books(view.books, view.filter);
+        let present_alphas =
+            super::search::present_alphas(base_filtered.iter().map(|b| b.title.as_str()));
+        let filtered = shown_books_with_alpha(view.books, view.filter, alpha_filter);
         let mut rows = Vec::new();
         let mut row_books = Vec::new();
         let mut list_pages = None;
         let shelf = if filtered.is_empty() {
-            let empty = empty_message(&mut t, s, view);
+            let empty = empty_message(&mut t, s, view, alpha_filter);
             let empty = t.pad(list_insets(), empty);
             t.add(Node::column(0).flex(1), [empty])
         } else {
@@ -574,8 +645,23 @@ impl<'a> CloudView<'a> {
         let col = t.add(Node::column(0).flex(1), column);
         let nav = crate::nav::build(&mut t, s, crate::nav::Tab::Library);
         let content = t.add(Node::column(0), [col, nav.root]);
-        t.set_root(content);
+        let alpha_overlay = super::search::build_alpha_overlay(
+            &mut t,
+            s,
+            &super::search::AlphaOverlayConfig {
+                selected: alpha_filter,
+                present: present_alphas,
+                action_close: action::ALPHA_CLOSE,
+                action_all: action::ALPHA_ALL,
+                action_letter_base: action::ALPHA_BASE,
+            },
+        );
+        let root = t.add(Node::new(Kind::Stack), [content, alpha_overlay]);
+        t.set_root(root);
 
+        let initial_slots = (0..rows.len().min(action::PAGE_ACTION_SLOTS as usize))
+            .map(|i| (i, i))
+            .collect();
         let ui = CloudUi {
             list,
             pager_label,
@@ -583,22 +669,49 @@ impl<'a> CloudView<'a> {
             next: t.node(next).children[0],
             rows,
             row_books: CloudRows::new(row_books),
+            visible_slots: std::cell::RefCell::new(initial_slots),
+            alpha_overlay,
+            alpha_open: false,
         };
         (t, ui)
     }
 }
 
 impl CloudUi {
-    /// Updates the pager after layout: page label and arrow states.
+    /// Updates the pager and visible page-relative slot table after layout.
     pub fn sync(&self, t: &mut Tree) {
         let (page, count) = t.page(self.list);
         let count = count.max(1);
         t.set_text(self.pager_label, &page_of(page + 1, count));
         t.set_icon_gray(self.prev, if page == 0 { RULE } else { INK });
         t.set_icon_gray(self.next, if page + 1 >= count { RULE } else { INK });
+        let mut slots = self.visible_slots.borrow_mut();
+        slots.clear();
+        let modulo = action::PAGE_ACTION_SLOTS as usize;
+        for (global_idx, &row) in self.rows.iter().enumerate() {
+            if !t.rect(row).is_empty() {
+                slots.push((global_idx % modulo, global_idx));
+            }
+        }
     }
 
-    /// Applies the pager actions. Returns true when handled.
+    /// Resolves a bounded row action (`ITEM + slot` or `CANCEL + slot`) on the
+    /// currently visible page to its book hash.
+    pub fn book_for_action(&self, base: ActionId, id: ActionId) -> Option<&str> {
+        let slot = id.checked_sub(base)?;
+        if slot >= action::PAGE_ACTION_SLOTS {
+            return None;
+        }
+        let slot = slot as usize;
+        let global_idx = self
+            .visible_slots
+            .borrow()
+            .iter()
+            .find_map(|&(s, idx)| (s == slot).then_some(idx))?;
+        self.row_books.order().get(global_idx).map(String::as_str)
+    }
+
+    /// Applies the pager and A–Z overlay actions. Returns true when handled.
     pub fn handle(&mut self, t: &mut Tree, id: ActionId) -> bool {
         let (page, _) = t.page(self.list);
         match id {
@@ -608,6 +721,14 @@ impl CloudUi {
             action::NEXT_PAGE => {
                 t.set_page(self.list, page + 1);
             }
+            action::ALPHA_OPEN => {
+                t.set_hidden(self.alpha_overlay, false);
+                self.alpha_open = true;
+            }
+            action::ALPHA_CLOSE => {
+                t.set_hidden(self.alpha_overlay, true);
+                self.alpha_open = false;
+            }
             _ => return false,
         }
         true
@@ -615,6 +736,9 @@ impl CloudUi {
 
     /// Swipe pages the list. Returns true when handled.
     pub fn handle_swipe(&mut self, t: &mut Tree, dir: Direction) -> bool {
+        if self.alpha_open {
+            return false;
+        }
         let (page, _) = t.page(self.list);
         match dir {
             Direction::Up | Direction::Left => {
@@ -645,9 +769,28 @@ mod tests {
     fn progress_label_reads_pages() {
         let mut b = CloudBook::new("Book", "Author", "EPUB");
         assert_eq!(progress_label(&b), tr(Msg::CloudProgressUnread));
+        b.progress = Some((0, 100));
+        assert_eq!(progress_label(&b), tr(Msg::CloudProgressUnread));
+        // Readest placeholder `(1, 1)` must never render as finished.
+        b.progress = Some((1, 1));
+        assert_eq!(progress_label(&b), tr(Msg::CloudProgressUnread));
+        // Downloaded but not started stays unread.
+        b.downloaded = true;
+        b.state = CloudBookState::Downloaded;
+        b.progress = None;
+        assert_eq!(progress_label(&b), tr(Msg::CloudProgressUnread));
+        // Reading 1%..=99%.
+        b.progress = Some((1, 200));
+        assert!(progress_label(&b).contains("1"));
         b.progress = Some((43, 100));
         assert!(progress_label(&b).contains("43"));
+        b.progress = Some((199, 200));
+        assert!(progress_label(&b).contains("99"));
+        // Truly finished by pages or explicit flag.
         b.progress = Some((100, 100));
+        assert_eq!(progress_label(&b), tr(Msg::CloudProgressFinished));
+        b.progress = None;
+        b.finished = true;
         assert_eq!(progress_label(&b), tr(Msg::CloudProgressFinished));
     }
 
@@ -767,5 +910,137 @@ mod tests {
         let local_gap = local_card.y - local_ui.tree.rect(local_chip).bottom();
         assert_eq!(gap, local_gap);
         assert_eq!(gap, list_insets().top);
+    }
+
+    #[test]
+    fn cloud_shelf_exposes_search_and_alpha_index_filtering() {
+        let books = vec![
+            CloudBook::new("红楼梦", "曹雪芹", "EPUB"),
+            CloudBook::new("三体", "刘慈欣", "EPUB"),
+            CloudBook::new("Dune", "Frank Herbert", "EPUB"),
+        ];
+        let view = CloudView {
+            status: StatusLine {
+                clock: "12:00",
+                battery: Some(0.5),
+                charging: false,
+            },
+            signed_in: true,
+            book_count: books.len(),
+            local_books_count: 1,
+            last_sync: Some("1 min ago"),
+            offline: false,
+            filter: CloudFilter::All,
+            loading: false,
+            message: None,
+            books: &books,
+        };
+        let mut text = TextEngine::new(Fonts::embedded());
+        let styles = Styles::new(FamilyId(0));
+        let (tree, mut cloud) = CloudView::build_for_width_with_options(
+            &mut text,
+            &styles,
+            &view,
+            SCREEN_WIDTH,
+            ChannelVisibility::default(),
+            Some('H'),
+        );
+        let mut ui = Ui::new(tree, text, SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32);
+        ui.layout();
+        assert_eq!(cloud.rows.len(), 1);
+        let _ = find_action(&ui.tree, action::SEARCH);
+        let _ = find_action(&ui.tree, action::ALPHA_OPEN);
+        assert!(cloud.handle(&mut ui.tree, action::ALPHA_OPEN));
+        assert!(cloud.alpha_open);
+        assert!(cloud.handle(&mut ui.tree, action::ALPHA_CLOSE));
+        assert!(!cloud.alpha_open);
+    }
+
+    #[test]
+    fn paginated_action_ids_never_collide_beyond_10k_items() {
+        let mut t = Tree::new();
+        let styles = Styles::new(FamilyId(0));
+        let mut downloading = CloudBook::new("Big", "Author", "EPUB");
+        downloading.state = CloudBookState::Downloading;
+        let regular = CloudBook::new("Big", "Author", "EPUB");
+
+        // Old global index `9_900` would have produced `100 + 9_900 == 10_000 == CANCEL`.
+        for idx in [9_900usize, 10_000, 10_050] {
+            let before = t.len();
+            let _ = cloud_action(&mut t, &styles, &regular, idx);
+            let item_actions: Vec<ActionId> = (before..t.len())
+                .filter_map(|n| t.node(NodeId(n as u32)).action)
+                .collect();
+            assert_eq!(
+                item_actions,
+                vec![action::ITEM + (idx % action::PAGE_ACTION_SLOTS as usize) as ActionId]
+            );
+            assert!(item_actions[0] < action::ITEM + action::PAGE_ACTION_SLOTS);
+            assert!(item_actions[0] < action::CANCEL);
+
+            let before_c = t.len();
+            let _ = cloud_action(&mut t, &styles, &downloading, idx);
+            let cancel_actions: Vec<ActionId> = (before_c..t.len())
+                .filter_map(|n| t.node(NodeId(n as u32)).action)
+                .collect();
+            assert_eq!(
+                cancel_actions,
+                vec![action::CANCEL + (idx % action::PAGE_ACTION_SLOTS as usize) as ActionId]
+            );
+            assert!(cancel_actions[0] < action::CANCEL + action::PAGE_ACTION_SLOTS);
+        }
+
+        // End-to-end wrap-around past `2 * PAGE_ACTION_SLOTS` across pages.
+        let mut books: Vec<CloudBook> = (0..130)
+            .map(|i| {
+                let mut b = CloudBook::new(&format!("Book {i}"), "Author", "EPUB");
+                b.hash = format!("hash-{i}");
+                b
+            })
+            .collect();
+        books[129].state = CloudBookState::Downloading;
+        let view = CloudView {
+            status: StatusLine {
+                clock: "12:00",
+                battery: Some(0.5),
+                charging: false,
+            },
+            signed_in: true,
+            book_count: books.len(),
+            local_books_count: 1,
+            last_sync: Some("1 min ago"),
+            offline: false,
+            filter: CloudFilter::All,
+            loading: false,
+            message: None,
+            books: &books,
+        };
+        let mut text = TextEngine::new(Fonts::embedded());
+        let (tree, cloud) = CloudView::build(&mut text, &styles, &view);
+        let mut ui = Ui::new(tree, text, SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32);
+        ui.layout();
+        cloud.sync(&mut ui.tree);
+        assert_eq!(
+            cloud.book_for_action(action::ITEM, action::ITEM),
+            Some("hash-0")
+        );
+
+        let (_, count) = ui.tree.page(cloud.list);
+        assert!(count > 1);
+        ui.tree.set_page(cloud.list, count - 1);
+        ui.layout();
+        cloud.sync(&mut ui.tree);
+
+        // Index 128 wraps to slot 0, index 129 wraps to slot 1 — must decode to 128/129, not 0/1.
+        let slot_128 = (128 % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+        let slot_129 = (129 % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+        assert_eq!(
+            cloud.book_for_action(action::ITEM, action::ITEM + slot_128),
+            Some("hash-128")
+        );
+        assert_eq!(
+            cloud.book_for_action(action::CANCEL, action::CANCEL + slot_129),
+            Some("hash-129")
+        );
     }
 }

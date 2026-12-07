@@ -7,7 +7,7 @@
 # (ui-boot.sh, autostart.sh, aristotlectl app), the OTA block, the KUAL
 # start and stop items, and the ownership check on /var/local/aristotle.
 #
-#   sh device/tests/agent.sh
+#   sh device/tests/agent.sh [recovery]
 #
 # Each case builds a fake device root in a fresh directory under $TMPDIR: the
 # KUAL extension copied to mnt/us/extensions/ as install-extensions.sh does,
@@ -75,6 +75,9 @@ iptables:-C | iptables:-D | iptables:-F | iptables:-X) exit 1 ;;
 iptables:-L) case "$2" in INPUT | OUTPUT) exit 0 ;; *) exit 1 ;; esac ;;
 mntroot:*) [ "${FAKE_MNTROOT_FAIL:-}" != "$1" ] ;;
 sync:*) [ "${FAKE_APP_SIGNAL:-0}" != 1 ] || kill -TERM "$PPID" ;;
+lipc-set-prop:com.lab126.blanket)
+    [ ! -e "$AGENT_TEST_ROOT/hang-blanket" ] || exec sleep 30
+    ;;
 lipc-set-prop:com.lab126.appmgrd)
     [ "${FAKE_KUAL_START_FAIL:-0}" != 1 ] || exit 1
     count=$(cat "$AGENT_TEST_ROOT/kual-requests" 2> /dev/null || echo 0)
@@ -111,13 +114,39 @@ EOF
     cat > "$1/sleep" << 'EOF'
 #!/bin/sh
 echo $$ >> "$AGENT_TEST_ROOT/jobs/sleep-pids"
+if [ "${FAKE_FAST_RECOVERY:-0}" = 1 ] && [ "$*" = 1 ]; then exit 0; fi
 exec /bin/sleep "$@"
 EOF
     cat > "$1/timeout" << 'EOF'
 #!/bin/sh
-seconds=$2
-signal=$4
-shift 4
+legacy=${FAKE_LEGACY_TIMEOUT:-0}
+if [ "$1" = --help ]; then
+    if [ "$legacy" = 1 ]; then
+        echo 'Usage: timeout [-t SECS] [-s SIG] PROG ARGS' >&2
+    else
+        echo 'Usage: timeout [-s SIG] SECS PROG ARGS' >&2
+    fi
+    exit 0
+fi
+[ "$1" = -s ] || exit 2
+signal=$2
+shift 2
+if [ "$legacy" = 1 ]; then
+    [ "$1" = -t ] || exit 2
+    shift
+fi
+seconds=$1
+case "$seconds" in '' | *[!0-9]*) exit 2 ;; esac
+shift
+if [ "${FAKE_USB_PROBE_TIMEOUT:-0}" = 1 ] && grep -q '^app ' "$AGENT_TEST_ROOT/calls"; then
+    case "$*" in
+    'sh -c '*handover.conf*) echo 'OTA probe timed out' >> "$AGENT_TEST_ROOT/calls"; exit 137 ;;
+    'sh -c '*' -x '*) echo 'renderer probe timed out' >> "$AGENT_TEST_ROOT/calls"; exit 137 ;;
+    esac
+fi
+if command -v gtimeout > /dev/null; then
+    exec gtimeout -s "$signal" "$seconds" "$@"
+fi
 exec /usr/bin/timeout -s "$signal" "$seconds" "$@"
 EOF
     cat > "$1/lipc-get-prop" << 'EOF'
@@ -138,6 +167,15 @@ if [ "$1:$2" = com.lab126.volumd:driveModeState ]; then
     exit 0
 fi
 case "$1:$2" in
+com.lab126.kaf:frameworkStarted)
+    remaining=$(cat "$AGENT_TEST_ROOT/kaf-owner" 2>/dev/null || echo 0)
+    if [ "$remaining" -le 0 ]; then
+        echo lipcErrNoSuchSource >&2
+        exit 1
+    fi
+    echo $((remaining - 1)) > "$AGENT_TEST_ROOT/kaf-owner"
+    echo 1
+    ;;
 com.lab126.appmgrd:activeAppPid) echo "${FAKE_ACTIVE_APP_PID:-$FAKE_LIVE_PID}" ;;
 com.lab126.appmgrd:activeApp)
     [ "${FAKE_APP_ID_FAIL:-0}" != 1 ] || exit 1
@@ -169,6 +207,14 @@ case "$1:${FAKE_ROLLBACK_STAGE_FAIL:-0}" in */app.previous:1) exit 1 ;; esac
 case "$1:$2:${FAKE_APP_RESTORE_FAIL:-0}" in */app.previous:*/app:1) exit 1 ;; esac
 command -p mv "$@"
 EOF
+    cat > "$1/pgrep" << 'EOF'
+#!/bin/sh
+if [ "$*" = '-x aristotle' ] && [ -r "$AGENT_TEST_ROOT/aristotle-live" ]; then
+    cat "$AGENT_TEST_ROOT/aristotle-live"
+else
+    command -p pgrep "$@"
+fi
+EOF
     cat > "$1/initctl" << 'EOF'
 #!/bin/sh
 R=$AGENT_TEST_ROOT
@@ -176,7 +222,65 @@ echo "initctl $*" >> "$R/calls"
 case "$1" in
 reload-configuration) exit 0 ;;
 status)
-    if [ "$2" = framework ] && [ -e "$R/framework-ready" ]; then
+    if [ "$2" = pillow ] && [ -e "$R/pillow-status-timeout" ]; then
+        exit 137
+    fi
+    if [ "$2" = lab126_gui ] && [ -e "$R/gui-stop-requested" ]; then
+        remaining=$(cat "$R/gui-stop-requested")
+        if [ "$remaining" -gt 0 ]; then
+            echo $((remaining - 1)) > "$R/gui-stop-requested"
+            echo 'lab126_gui start/running, process 123'
+            exit 0
+        fi
+    fi
+    if [ -e "$R/native-pre-start" ]; then
+        case "$2" in x | framework) echo "$2 start/pre-start"; exit 0 ;; esac
+    fi
+    if [ "$2" = x ] && [ -r "$R/x-stopping" ]; then
+        remaining=$(cat "$R/x-stopping")
+        if [ "$remaining" -gt 0 ]; then
+            echo $((remaining - 1)) > "$R/x-stopping"
+            echo 'x stop/killed, process 123'
+            exit 0
+        fi
+    fi
+    if [ "$2" = x ] && [ -e "$R/x-always-running" ]; then
+        echo 'x start/running, process 123'
+        exit 0
+    fi
+    if [ "$2" = appmgrd ]; then
+        if [ -e "$R/appmgrd-missing" ]; then
+            echo 'initctl: Unknown job: appmgrd' >&2
+            exit 1
+        fi
+        [ ! -e "$R/appmgrd-status-timeout" ] || exit 137
+        if [ -r "$R/appmgrd-stopping" ]; then
+            remaining=$(cat "$R/appmgrd-stopping")
+            if [ "$remaining" -gt 0 ]; then
+                if [ ! -e "$R/appmgrd-stuck" ]; then
+                    echo $((remaining - 1)) > "$R/appmgrd-stopping"
+                fi
+                echo 'appmgrd stop/killed, process 123'
+                exit 0
+            fi
+            rm -f "$R/appmgrd-stopping" "$R/appmgrd-running"
+            echo 'appmgrd stopped' >> "$R/calls"
+        fi
+        if [ -e "$R/appmgrd-running" ]; then
+            echo 'appmgrd start/running, process 123'
+            exit 0
+        fi
+    fi
+    case "$2" in
+    lab126_gui | x | pillow)
+        if [ -e "$R/stock-started" ]; then
+            echo "$2 start/running, process 123"
+            exit 0
+        fi
+        ;;
+    esac
+    if [ "$2" = framework ] && { [ -e "$R/framework-ready" ] ||
+        { [ -e "$R/stock-started" ] && [ ! -e "$R/no-framework" ]; }; }; then
         echo 'framework start/running, process 123'
         exit 0
     fi
@@ -196,8 +300,18 @@ EOF
 #!/bin/sh
 R=$AGENT_TEST_ROOT
 echo "start $*" >> "$R/calls"
-if [ "$1" = lab126_gui ] && [ "${FAKE_KUAL_READY:-0}" = 1 ]; then
-    : > "$R/framework-ready"
+if [ "$1" = lab126_gui ]; then
+    # A real initctl client must not inherit the handoff lock.
+    if ( : >&9 ) 2>/dev/null; then echo 'start inherited handoff lock' >> "$R/calls"; fi
+    [ ! -e "$R/gui-start-fails" ] || exit 1
+    : > "$R/stock-started"
+    if [ -e "$R/appmgrd-drops-on-gui-start" ]; then rm -f "$R/appmgrd-running"; fi
+    if [ "${FAKE_KUAL_READY:-0}" = 1 ]; then : > "$R/framework-ready"; fi
+fi
+if [ "$1" = appmgrd ]; then
+    [ ! -e "$R/appmgrd-start-fails" ] || exit 1
+    : > "$R/appmgrd-running"
+    exit 0
 fi
 case "$1" in aristotle-agent) ;; *) exit 0 ;; esac
 [ -f "$R/etc/upstart/$1.conf" ] || { echo "start: Unknown job: $1" >&2; exit 1; }
@@ -213,6 +327,23 @@ echo "stop $*" >> "$R/calls"
 while [ $# -gt 0 ]; do
     case "$1" in -n | --no-wait) shift ;; *) break ;; esac
 done
+if [ "$1" = lab126_gui ]; then
+    rm -f "$R/stock-started" "$R/framework-ready"
+    if [ -e "$R/repair-on-parent-restart" ]; then rm -f "$R/no-framework"; fi
+    if [ -e "$R/native-pre-start" ]; then
+        rm -f "$R/native-pre-start"
+        echo 2 > "$R/gui-stop-requested"
+    fi
+fi
+if [ "$1" = appmgrd ]; then
+    [ ! -e "$R/appmgrd-stop-fails" ] || exit 1
+    if [ -e "$R/appmgrd-slow-stop" ]; then
+        echo 2 > "$R/appmgrd-stopping"
+    else
+        rm -f "$R/appmgrd-running"
+    fi
+    exit 0
+fi
 [ -f "$R/jobs/$1.pid" ] || exit 1
 kill "$(cat "$R/jobs/$1.pid")" 2> /dev/null
 rm -f "$R/jobs/$1.pid"
@@ -283,7 +414,301 @@ called() {
     grep -q "^$2" "$1/calls" 2> /dev/null
 }
 
+# wait_for FILE PATTERN: up to 10 s for PATTERN to show up in FILE.
+wait_for() {
+    i=0
+    until grep -q "$2" "$1" 2> /dev/null; do
+        [ $i -ge 50 ] && return 1
+        sleep 0.2
+        i=$((i + 1))
+    done
+}
+
 stubs "$WORK/bin"
+
+# fake_app ROOT: an app in /mnt/us/aristotle that records its runs, exits
+# with $FAKE_RC after $FAKE_SECS seconds, and saves and exits 0 on SIGTERM,
+# as the real one does.
+fake_app() {
+    mkdir -p "$1/mnt/us/aristotle/data"
+    echo 'test release 1' > "$1/mnt/us/aristotle/SOURCE.txt"
+    cat > "$1/mnt/us/aristotle/aristotle" << 'EOF'
+#!/bin/sh
+if [ "${1:-}" = --transition ]; then
+    echo "transition $2" >> "$AGENT_TEST_ROOT/calls"
+    exit "${FAKE_TRANSITION_RC:-0}"
+fi
+echo "app $*" >> "$AGENT_TEST_ROOT/calls"
+echo "launcher-capability ${ARISTOTLE_EXIT_ACTIONS:-unset}" >> "$AGENT_TEST_ROOT/calls"
+echo $$ > "$AGENT_TEST_ROOT/jobs/app-$$.pid"
+trap 'echo "app saved" >> "$AGENT_TEST_ROOT/calls"; rm -f "$AGENT_TEST_ROOT/jobs/app-$$.pid"; exit 0' TERM
+i=0
+while [ $i -lt "${FAKE_SECS:-0}" ]; do sleep 1; i=$((i + 1)); done
+exit "${FAKE_RC:-0}"
+EOF
+    chmod 755 "$1/mnt/us/aristotle/aristotle"
+    cp "$DEVICE/app/run-aristotle.sh" "$DEVICE/app/takeover.sh" "$DEVICE/app/open-kual.sh" "$DEVICE/extension/guard.sh" "$1/mnt/us/aristotle/"
+}
+
+recovery_tests() {
+    echo "KO2 recovery: settle child jobs and release KAF before stock start"
+    r=$(device ko2recovery "$OASIS2_SN" 5.16.2)
+    : > "$r/var/run/aristotle-takeover"
+    echo 2 > "$r/x-stopping"
+    echo 2 > "$r/kaf-owner"
+    run "$r" takeover.sh stop
+    check "KO2 recovery starts all stock dependencies" "[ $? = 0 ] && grep -q 'stock GUI jobs started' $r.out"
+    check "drains x stop and the old KAF owner before starting stock" "awk '/^initctl status x$/ {x++} /^lipc-get-prop com.lab126.kaf frameworkStarted$/ {kaf++} /^start lab126_gui$/ {found=1; exit !(x >= 3 && kaf == 3)} END {if (!found) exit 1}' $r/calls"
+    check "no shared lock in the stock start process" "! called $r 'start inherited handoff lock'"
+
+    echo "PW4 recovery: legacy BusyBox timeout"
+    r=$(device pw4legacytimeout "$PW4_SN" 5.13.6)
+    fake_app "$r"
+    : > "$r/var/run/aristotle-takeover"
+    : > "$r/appmgrd-missing"
+    FAKE_LEGACY_TIMEOUT=1 FAKE_KUAL_READY=1 run "$r" takeover.sh stop
+    check "old timeout syntax draws with x stopped and restores stock without an appmgrd job" \
+        "[ $? = 0 ] && ! called $r 'start appmgrd' && awk '
+            /^transition restoring$/ {frame=NR}
+            /^start lab126_gui$/ {gui=NR}
+            END {exit !(frame && gui && frame < gui)}
+        ' $r/calls"
+    mkdir -p "$r/opt/amazon/ebook/booklet"
+    : > "$r/opt/amazon/ebook/booklet/KUALBooklet.jar"
+    FAKE_LEGACY_TIMEOUT=1 KUAL_WAIT=5 run "$r" open-kual.sh
+    check "old timeout syntax can also open KUAL" "[ $? = 0 ] && grep -q 'KUAL launch confirmed' $r.out"
+
+    r=$WORK/ko2recovery
+    echo "KO2 recovery: repeated stop and a busy handoff"
+    : > "$r/calls"
+    run "$r" takeover.sh stop
+    check "healthy stock is left running" "[ $? = 0 ] && ! called $r 'start lab126_gui' && ! called $r 'lipc-set-prop com.lab126.blanket load' && ! called $r 'stop .*appmgrd' && ! called $r 'start appmgrd'"
+    : > "$r/var/run/aristotle-takeover"
+    run "$r" takeover.sh stop
+    check "stale takeover marker is cleared without resetting healthy stock" \
+        "[ $? = 0 ] && [ ! -e $r/var/run/aristotle-takeover ] &&
+         ! called $r 'stop .*appmgrd' && ! called $r 'start appmgrd' &&
+         ! called $r 'stop .*lab126_gui' && ! called $r 'start lab126_gui' &&
+         ! called $r 'lipc-set-prop com.lab126.blanket load'"
+    (
+        flock -n 9 || exit 1
+        run "$r" takeover.sh stop
+        [ "$?" = 1 ] && grep -q 'another GUI handoff' "$r.out"
+    ) 9>"$r/var/run/aristotle-handoff.lock"
+    check "concurrent recovery is refused" "[ $? = 0 ]"
+
+    echo "KO2 recovery: a hung blanket call cannot prevent stock start"
+    r=$(device ko2blanket "$OASIS2_SN" 5.16.2)
+    : > "$r/var/run/aristotle-takeover"
+    : > "$r/hang-blanket"
+    run "$r" takeover.sh stop
+    check "blanket errors logged; stock still started" "[ $? = 0 ] && grep -q 'could not reload blanket' $r.out && called $r 'start lab126_gui'"
+
+    echo "KO2 recovery: persistent KAF conflict"
+    r=$(device ko2kaf "$OASIS2_SN" 5.16.2)
+    : > "$r/var/run/aristotle-takeover"
+    echo 10 > "$r/kaf-owner"
+    run "$r" takeover.sh stop
+    check "reports KAF conflict and leaves recovery available to the watchdog" "[ $? = 1 ] && grep -q 'KAF still registered' $r.out && ! called $r 'start lab126_gui' && [ ! -e $r/var/run/aristotle-takeover ]"
+
+    echo "KO2 recovery: no framebuffer observer after native start"
+    r=$(device ko2observer "$OASIS2_SN" 5.16.2)
+    fake_app "$r"
+    : > "$r/var/run/aristotle-takeover"
+    sleep 60 &
+    observer=$!
+    mkdir -p "$r/proc/$observer"
+    # Remove the fake cmdline when the child has been reaped, like Linux.
+    printf '%s\000--transition\000watch\000' "$r/mnt/us/aristotle/aristotle" > "$r/proc/$observer/cmdline"
+    printf '%s\n%s\n' "$observer" "$r/mnt/us/aristotle/aristotle" > "$r/var/run/aristotle-transition.pid"
+    (
+        while kill -0 "$observer" 2>/dev/null; do /bin/sleep 0.05; done
+        rm -f "$r/proc/$observer/cmdline"
+    ) &
+    run "$r" takeover.sh stop
+    check "legacy writer retired before displaying the final transition" "[ $? = 0 ] && [ ! -e $r/var/run/aristotle-transition.pid ] && ! kill -0 $observer 2>/dev/null && called $r 'transition restoring' && ! called $r 'transition watch'"
+    check "one frame precedes native startup" "awk '/^transition restoring$/ {frame=1} /^start lab126_gui$/ {found=1; exit !frame} END {if (!found) exit 1}' $r/calls"
+
+    echo "KO2 recovery: stale parent job is cycled once"
+    r=$(device ko2stale "$OASIS2_SN" 5.16.2)
+    : > "$r/var/run/aristotle-takeover"
+    : > "$r/stock-started"
+    : > "$r/no-framework"
+    : > "$r/repair-on-parent-restart"
+    FAKE_FAST_RECOVERY=1 run "$r" takeover.sh stop
+    check "restarts through the parent so firmware orders native jobs" "[ $? = 0 ] && called $r 'stop -n lab126_gui' && called $r 'start lab126_gui' && ! called $r 'start framework' && ! called $r 'start pillow'"
+
+    echo "KO2 recovery: pre-start jobs require an asynchronous parent cycle"
+    r=$(device ko2prestart "$OASIS2_SN" 5.16.2)
+    : > "$r/stock-started"
+    : > "$r/native-pre-start"
+    FAKE_FAST_RECOVERY=1 run "$r" takeover.sh stop
+    check "waits for the stop request before restarting native jobs" "[ $? = 0 ] && called $r 'stop -n lab126_gui' && called $r 'start lab126_gui' && [ \"\$(cat $r/gui-stop-requested)\" = 0 ]"
+
+    echo "KO2 recovery: an unknown job state suppresses the restoring frame"
+    r=$(device ko2unknown "$OASIS2_SN" 5.16.2)
+    fake_app "$r"
+    : > "$r/var/run/aristotle-takeover"
+    : > "$r/pillow-status-timeout"
+    run "$r" takeover.sh stop
+    check "skips the frame and still starts stock" "[ $? = 0 ] && ! called $r 'transition restoring' && called $r 'start lab126_gui'"
+
+    echo "KO2 recovery: USB probes time out after a normal app exit"
+    r=$(device ko2usbtimeout "$OASIS2_SN" 5.16.2)
+    fake_app "$r"
+    AGENT_TEST_ROOT=$r PATH="$WORK/bin:$PATH" ARISTOTLE_LOG=$r/app.log FAKE_USB_PROBE_TIMEOUT=1 \
+        sh "$r/mnt/us/aristotle/run-aristotle.sh" > "$r.out" 2>&1
+    check "both USB probe timeouts allow native startup" "[ $? = 0 ] && called $r 'OTA probe timed out' && called $r 'renderer probe timed out' && ! called $r 'transition restoring' && called $r 'start lab126_gui'"
+
+    echo "KO2 recovery: launcher reports a failed stock start"
+    r=$(device ko2failure "$OASIS2_SN" 5.16.2)
+    fake_app "$r"
+    mkdir -p "$r/mnt/us/.aristotle"
+    : > "$r/gui-start-fails"
+    AGENT_TEST_ROOT=$r PATH="$WORK/bin:$PATH" FAKE_FAST_RECOVERY=1 FAKE_RC=20 ARISTOTLE_LOG=$r/app.log \
+        sh "$r/mnt/us/aristotle/run-aristotle.sh" > "$r.out" 2>&1
+    check "fails after one retry, archives the exit code, and skips KUAL" "[ $? = 1 ] && [ \"\$(grep -c '^start lab126_gui$' $r/calls)\" = 2 ] && ! called $r 'lipc-set-prop com.lab126.appmgrd start' && grep -q 'recovery_status=1' $r/mnt/us/.aristotle/exit.log"
+
+    echo "KO2 recovery: KUAL opens after native startup"
+    r=$(device ko2kual "$OASIS2_SN" 5.16.2)
+    fake_app "$r"
+    mkdir -p "$r/opt/amazon/ebook/booklet"
+    : > "$r/opt/amazon/ebook/booklet/KUALBooklet.jar"
+    AGENT_TEST_ROOT=$r PATH="$WORK/bin:$PATH" FAKE_RC=20 FAKE_KUAL_READY=1 KUAL_WAIT=5 ARISTOTLE_LOG=$r/app.log \
+        sh "$r/mnt/us/aristotle/run-aristotle.sh" > "$r.out" 2>&1
+    check "KUAL opens after stock jobs start" "[ $? = 0 ] && grep -q 'KUAL launch confirmed' $r/app.log && awk '/^start lab126_gui$/ {stock=1} /app:\/\/com.mobileread.ixtab.kindlelauncher/ {found=1; exit !stock} END {if (!found) exit 1}' $r/calls"
+
+    echo "KO2 recovery: boot app exits through the same handoff"
+    r=$(device ko2boot "$OASIS2_SN" 5.16.2)
+    fake_app "$r"
+    boot_dir=$r/var/local/aristotle
+    mkdir -p "$boot_dir/app"
+    cp "$r/mnt/us/aristotle/aristotle" "$boot_dir/app/"
+    cp "$r/mnt/us/aristotle/SOURCE.txt" "$boot_dir/app/USB-SOURCE.txt"
+    cp "$r/mnt/us/aristotle/takeover.sh" "$r/mnt/us/aristotle/guard.sh" "$boot_dir/"
+    printf 'fsp %s/mnt/us fuse.fsp rw 0 0\n' "$r" > "$r/proc/mounts"
+    AGENT_TEST_ROOT=$r PATH="$WORK/bin:$PATH" ARISTOTLE_DIR=$boot_dir \
+        sh "$DEVICE/extension/agent/ui-boot.sh" > "$r.out" 2>&1
+    check "boot path waits for app exit before starting stock and never starts the observer" "[ $? = 0 ] && called $r 'app ' && called $r 'transition restoring' && called $r 'start lab126_gui' && ! called $r 'transition watch'"
+
+    echo "KO2 recovery: USB app path disappears before exit"
+    r=$(device ko2usb "$OASIS2_SN" 5.16.2)
+    fake_app "$r"
+    # Replace the fake app with one that simulates volumd pulling the bundle.
+    cat > "$r/mnt/us/aristotle/aristotle" << 'EOF'
+#!/bin/sh
+[ "${1:-}" != --transition ] || exit 0
+mv "$ARISTOTLE_APP_DIR" "$ARISTOTLE_APP_DIR.offline"
+EOF
+    AGENT_TEST_ROOT=$r PATH="$WORK/bin:$PATH" ARISTOTLE_LOG=$r/app.log \
+        sh "$r/mnt/us/aristotle/run-aristotle.sh" > "$r.out" 2>&1
+    check "restores native UI from tmpfs even with no bundle" "[ $? = 0 ] && [ ! -e $r/mnt/us/aristotle ] && called $r 'start lab126_gui' && grep -q 'recovery_status=0' $r/app.log"
+
+    echo "KO2 recovery: DMCC grace worker releases the handoff lock"
+    r=$(device ko2dmcc "$OASIS2_SN" 5.16.2)
+    : > "$r/var/run/aristotle-takeover"
+    : > "$r/var/run/aristotle-dmcc-stub"
+    printf 'stub %s/usr/bin/dmcc.sh none rw 0 0\n' "$r" > "$r/proc/mounts"
+    ARISTOTLE_DMCC_GRACE=2 ARISTOTLE_UMOUNT=$WORK/bin/umount run "$r" takeover.sh stop
+    check "native start returns while the grace worker is pending" "[ $? = 0 ] && [ -s $r/var/run/aristotle-dmcc-unstub.pid ] && ! called $r 'umount '"
+    run "$r" takeover.sh stop
+    check "the grace worker holds neither the caller's lock nor its output" "[ $? = 0 ] && wait_for $r/calls '^umount '"
+
+    echo "KO2 recovery: a live app or launcher takes precedence over fallback"
+    r=$(device ko2owned "$OASIS2_SN" 5.16.2)
+    owner=12345
+    mkdir -p "$r/proc/$owner"
+    awk 'BEGIN { printf "12345 (launcher process) S"; for (i=1;i<=18;i++) printf " 0"; print " 11 0" }' > "$r/proc/$owner/stat"
+    printf '%s 11\n' "$owner" > "$r/var/run/aristotle-takeover"
+    run "$r" takeover.sh stop
+    check "cannot recover over a launcher before its app starts" "[ $? = 1 ] && ! called $r 'start lab126_gui'"
+    printf '%s 10\n' "$owner" > "$r/var/run/aristotle-takeover"
+    printf '%s\n' "$owner" > "$r/aristotle-live"
+    ln -s /not-used "$r/proc/$owner/exe"
+    run "$r" takeover.sh restart-stock
+    check "cannot recover over a surviving app after its launcher dies" "[ $? = 1 ] && ! called $r 'start lab126_gui'"
+    rm "$r/aristotle-live" "$r/proc/$owner/exe"
+    run "$r" takeover.sh restart-stock
+    check "watchdog recovers an abandoned marker even when its PID was reused" "[ $? = 0 ] && called $r 'start lab126_gui' && [ ! -e $r/var/run/aristotle-takeover ]"
+
+    echo "KO2 takeover: both appmgrd stop commands fail"
+    r=$(device ko2startappmgrdfails "$OASIS2_SN" 5.16.2)
+    fake_app "$r"
+    : > "$r/stock-started"
+    : > "$r/appmgrd-running"
+    : > "$r/appmgrd-stop-fails"
+    FAKE_FAST_RECOVERY=1 run "$r" takeover.sh start
+    check "warns for both failed stop commands and continues takeover" \
+        "[ $? = 0 ] && called $r 'stop -n appmgrd$' && called $r 'stop appmgrd$' &&
+         grep -q 'warning: stop -n appmgrd returned 1' $r.out &&
+         grep -q 'warning: stop appmgrd returned 1' $r.out &&
+         [ -e $r/var/run/aristotle-takeover ] && called $r 'transition prepare$'"
+
+    echo "KO2 recovery: draws restoring after appmgrd has fully stopped while x stays up"
+    r=$(device ko2appmgrd "$OASIS2_SN" 5.16.2)
+    fake_app "$r"
+    : > "$r/var/run/aristotle-takeover"
+    : > "$r/x-always-running"
+    : > "$r/appmgrd-running"
+    : > "$r/appmgrd-slow-stop"
+    FAKE_FAST_RECOVERY=1 run "$r" takeover.sh stop
+    check "appmgrd finishes stopping before the frame and restarts before lab126_gui" \
+        "[ $? = 0 ] && [ -e $r/appmgrd-running ] && awk '
+            /^appmgrd stopped$/ {st=NR}
+            /^transition restoring$/ {tr=NR}
+            /^start appmgrd$/ {sa=NR}
+            /^start lab126_gui$/ {sg=NR}
+            END {exit !(st && tr && sa && sg && st < tr && tr < sa && sa < sg)}
+        ' $r/calls"
+    check "exit status log reports appmgrd running" "grep -q 'appmgrd=\[start/running, process 123\]' $r.out"
+
+    echo "KO2 recovery: appmgrd never finishes stopping"
+    r=$(device ko2appmgrdstopstuck "$OASIS2_SN" 5.16.2)
+    fake_app "$r"
+    : > "$r/var/run/aristotle-takeover"
+    : > "$r/x-always-running"
+    : > "$r/appmgrd-running"
+    : > "$r/appmgrd-slow-stop"
+    : > "$r/appmgrd-stuck"
+    FAKE_FAST_RECOVERY=1 run "$r" takeover.sh stop
+    check "reports stop timeout without drawing or starting stock" \
+        "[ $? = 1 ] && grep -q 'timed out waiting for appmgrd to stop' $r.out &&
+         ! called $r 'transition restoring' && ! called $r 'start appmgrd' && ! called $r 'start lab126_gui'"
+
+    echo "KO2 recovery: appmgrd status query times out"
+    r=$(device ko2appmgrdstatusunknown "$OASIS2_SN" 5.16.2)
+    fake_app "$r"
+    : > "$r/var/run/aristotle-takeover"
+    : > "$r/x-always-running"
+    : > "$r/appmgrd-status-timeout"
+    FAKE_FAST_RECOVERY=1 run "$r" takeover.sh stop
+    check "reports unknown appmgrd status without drawing or starting stock" \
+        "[ $? = 1 ] && grep -q 'could not determine appmgrd state' $r.out &&
+         ! called $r 'transition restoring' && ! called $r 'start appmgrd' && ! called $r 'start lab126_gui'"
+
+    echo "KO2 recovery: start appmgrd fails"
+    r=$(device ko2appmgrdstartfails "$OASIS2_SN" 5.16.2)
+    : > "$r/var/run/aristotle-takeover"
+    : > "$r/appmgrd-start-fails"
+    FAKE_FAST_RECOVERY=1 run "$r" takeover.sh stop
+    check "reports appmgrd start failure and leaves lab126_gui stopped" \
+        "[ $? = 1 ] && called $r 'start appmgrd$' && grep -q 'start appmgrd returned 1' $r.out &&
+         ! called $r 'start lab126_gui'"
+
+    echo "KO2 recovery: appmgrd exits during stock startup"
+    r=$(device ko2appmgrddrops "$OASIS2_SN" 5.16.2)
+    : > "$r/appmgrd-drops-on-gui-start"
+    FAKE_FAST_RECOVERY=1 run "$r" takeover.sh stop
+    check "retries once and reports failure when appmgrd is not running" \
+        "[ $? = 1 ] && [ \"\$(grep -c '^start lab126_gui$' $r/calls)\" = 2 ] &&
+         grep -q 'stock GUI recovery failed' $r.out"
+}
+
+if [ "${1:-}" = recovery ]; then
+    recovery_tests
+    [ "$failures" = 0 ]
+    exit $?
+fi
 
 echo "guard: install on a PW4 with 5.13.6"
 r=$(device pw4 "$PW4_SN" 5.13.6)
@@ -435,16 +860,6 @@ check "state still removed, so the job cannot run" "[ ! -e $r/var/local/aristotl
 boot() {
     MOUNT_WAIT=${2:-60} AGENT_TEST_ROOT=$1 PATH="$WORK/bin:$PATH" sh "$1/var/local/aristotle/boot.sh" > "$1.boot.out" 2>&1 &
     echo $! > "$1/jobs/boot.pid"
-}
-
-# wait_for FILE PATTERN: up to 10 s for PATTERN to show up in FILE.
-wait_for() {
-    i=0
-    until grep -q "$2" "$1" 2> /dev/null; do
-        [ $i -ge 50 ] && return 1
-        sleep 0.2
-        i=$((i + 1))
-    done
 }
 
 # A booted device: the agent installed, the userstore mounted.
@@ -618,6 +1033,8 @@ ARISTOTLE_DMCC_GRACE=1 ARISTOTLE_MOUNT=$WORK/bin/mount ARISTOTLE_UMOUNT=$WORK/bi
 check "the stub goes once the framework's start window has passed" "wait_for $r/calls '^umount ' && [ ! -e $r/var/run/aristotle-dmcc-stub ]"
 check "nothing persistent written, so a reboot is stock" "persistent $r | cmp -s - $r.before"
 
+recovery_tests
+
 # --- The upstart jobs' own scripts --------------------------------------
 
 # section CONF NAME: the body of a .conf's "pre-start script" or "script"
@@ -739,30 +1156,6 @@ AGENT_TEST_ROOT=$r PATH="$WORK/bin:$PATH" sh "$r/var/local/aristotle/aristotlect
 check "works on root's own" "[ $? = 0 ] && grep -q '^storage ' $r/var/local/aristotle/usb-mode"
 
 # --- Aristotle at boot ------------------------------------------------------
-
-# fake_app ROOT: an app in /mnt/us/aristotle that records its runs, exits
-# with $FAKE_RC after $FAKE_SECS seconds, and saves and exits 0 on SIGTERM,
-# as the real one does.
-fake_app() {
-    mkdir -p "$1/mnt/us/aristotle/data"
-    echo 'test release 1' > "$1/mnt/us/aristotle/SOURCE.txt"
-    cat > "$1/mnt/us/aristotle/aristotle" << 'EOF'
-#!/bin/sh
-if [ "${1:-}" = --transition ]; then
-    echo "transition $2" >> "$AGENT_TEST_ROOT/calls"
-    exit "${FAKE_TRANSITION_RC:-0}"
-fi
-echo "app $*" >> "$AGENT_TEST_ROOT/calls"
-echo "launcher-capability ${ARISTOTLE_EXIT_ACTIONS:-unset}" >> "$AGENT_TEST_ROOT/calls"
-echo $$ > "$AGENT_TEST_ROOT/jobs/app-$$.pid"
-trap 'echo "app saved" >> "$AGENT_TEST_ROOT/calls"; rm -f "$AGENT_TEST_ROOT/jobs/app-$$.pid"; exit 0' TERM
-i=0
-while [ $i -lt "${FAKE_SECS:-0}" ]; do sleep 1; i=$((i + 1)); done
-exit "${FAKE_RC:-0}"
-EOF
-    chmod 755 "$1/mnt/us/aristotle/aristotle"
-    cp "$DEVICE/app/run-aristotle.sh" "$DEVICE/app/takeover.sh" "$DEVICE/app/open-kual.sh" "$DEVICE/extension/guard.sh" "$1/mnt/us/aristotle/"
-}
 
 # autostarted NAME: a booted device with autostart on.
 autostarted() {

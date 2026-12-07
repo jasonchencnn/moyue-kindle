@@ -700,8 +700,8 @@ mod tests {
         let layout = layout_for(&style, "Literata", &["Noto Sans SC".to_string()], &[]);
         // 10 pt at 300 dpi is 42 px.
         assert_eq!(layout.font_size_px, 42);
-        // 1.3 em is 130 %, which the engine does not go below 140 % on.
-        assert_eq!(layout.line_spacing_percent, MIN_LINE_SPACING_PERCENT);
+        // 1.3 em is 130 %, passed through directly now that MIN_LINE_SPACING_PERCENT is 0.
+        assert_eq!(layout.line_spacing_percent, 130);
         // 5 mm at 300 dpi is 59 px, on all four sides, as in Plato.
         let margin = style.margin_px() as u32;
         assert_eq!(margin, 59);

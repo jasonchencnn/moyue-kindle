@@ -1,0 +1,36 @@
+[Unit]
+Description=Moyue dedicated device adaptation queue (three slots)
+After=network-online.target moyue-device.service
+Wants=network-online.target
+[Service]
+EnvironmentFile=-/etc/moyue-adapt/baseline.env
+User=moyue-adapt
+Group=moyue-adapt
+StateDirectory=moyue-adapt
+StateDirectoryMode=0700
+Environment=PATH=/var/lib/moyue-adapt/cargo/bin:/opt/moyue-node/bin:/usr/bin:/bin
+Environment=MOYUE_DEVICE_DIR=/var/lib/moyue-adapt/jobs
+Environment=MOYUE_DEVICE_CATALOG=/var/www/moyue-downloads/catalog.json
+Environment=MOYUE_DEVICE_DOWNLOADS=/var/www/moyue-download-files
+Environment=MOYUE_DEVICE_RUNS=/var/lib/moyue-adapt/runs
+Environment=MOYUE_DEVICE_WORKER_CONCURRENCY=3
+Environment=MOYUE_ADAPT_TIMEOUT=3600
+Environment=MOYUE_ADAPT_LEASE=60
+ExecStart=/usr/bin/flock --no-fork --exclusive --nonblock /var/lib/moyue-adapt/worker.lock /usr/bin/python3 /opt/moyue-device/device-worker.py run
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=20
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/www/moyue-download-files /var/www/moyue-downloads
+UMask=0077
+MemoryMax=12G
+TasksMax=256
+CPUQuota=300%
+[Install]
+WantedBy=multi-user.target

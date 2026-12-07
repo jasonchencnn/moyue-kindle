@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use aristotle_i18n::{tf, tr, Msg};
 use aristotle_render::style::{
     FitMode, FixedLayout, PageDirection, Style, Underline, UnderlineScope,
 };
@@ -188,6 +189,161 @@ fn default_cjk_font() -> String {
     fonts::DEFAULT_CJK.into()
 }
 
+/// The reader's own large-model translation service, as the settings
+/// screen or the phone's form left it.
+///
+/// A `reader.json` from before it existed has none of these fields, and
+/// the default is disabled: the free Edge and MyMemory services keep
+/// answering, the way they always did.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateLlmPrefs {
+    /// Whether the reader's own service answers instead of the free ones.
+    pub enabled: bool,
+    /// The supplier preset: `0` = 硅基流动, `1` = DeepSeek, `2` = OpenAI,
+    /// `3` = the reader's own.
+    pub provider_index: usize,
+    /// The address of the service.
+    pub endpoint: String,
+    /// The key, when the service wants one.
+    pub api_key: String,
+    /// The model to ask for.
+    pub model: String,
+    /// The language to translate into: `auto`, `zh-Hans` or `en`.
+    pub target: String,
+}
+
+impl std::fmt::Debug for TranslateLlmPrefs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranslateLlmPrefs")
+            .field("enabled", &self.enabled)
+            .field("provider_index", &self.provider_index)
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &"[REDACTED]")
+            .field("model", &self.model)
+            .field("target", &self.target)
+            .finish()
+    }
+}
+
+impl Default for TranslateLlmPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider_index: 0,
+            endpoint: aristotle_net::translate::default_endpoint().to_string(),
+            api_key: String::new(),
+            model: aristotle_net::translate::default_model().to_string(),
+            target: "auto".into(),
+        }
+    }
+}
+
+impl TranslateLlmPrefs {
+    /// Change the service address without sending the old key to it.
+    pub fn set_endpoint(&mut self, endpoint: String) {
+        if self.endpoint.trim() != endpoint.trim() {
+            self.api_key.clear();
+        }
+        self.endpoint = endpoint;
+    }
+
+    /// Whether the reader's own service has everything it needs to answer.
+    pub fn is_ready(&self) -> bool {
+        self.enabled && !self.endpoint.trim().is_empty() && !self.model.trim().is_empty()
+    }
+
+    /// The request the translation service makes.
+    ///
+    /// The reader's own service when it is ready, with the longer timeouts
+    /// a large model needs; the free services otherwise. The target
+    /// language is the reader's choice either way: it is what the settings
+    /// screen offers, and `None` lets the text decide.
+    pub fn to_translate_config(&self) -> aristotle_net::translate::Config {
+        use aristotle_net::translate::{llm_timeouts, Backend, Config, Custom};
+
+        let target = match self.target.trim() {
+            "" | "auto" => None,
+            other => Some(other.to_string()),
+        };
+        if !self.is_ready() {
+            return Config {
+                backend: Backend::Auto,
+                target,
+                custom: None,
+                ..Config::default()
+            };
+        }
+        Config {
+            backend: Backend::Custom,
+            target,
+            custom: Some(Custom {
+                endpoint: self.endpoint.trim().to_string(),
+                api_key: self.api_key.trim().to_string(),
+                model: self.model.trim().to_string(),
+            }),
+            timeouts: llm_timeouts(),
+            ..Config::default()
+        }
+    }
+
+    /// The name of the preset the reader picked.
+    pub fn provider_name(&self) -> &'static str {
+        match self
+            .provider_index
+            .min(aristotle_net::translate::PRESETS - 1)
+        {
+            0 => tr(Msg::TranslateLlmPresetSiliconflow),
+            1 => tr(Msg::TranslateLlmPresetDeepseek),
+            2 => tr(Msg::TranslateLlmPresetOpenai),
+            _ => tr(Msg::TranslateLlmPresetCustom),
+        }
+    }
+
+    /// The line the dictionary manager shows: off, unfinished, or the
+    /// supplier and the model that answer.
+    pub fn summary(&self) -> String {
+        if !self.enabled {
+            return tr(Msg::TranslateLlmSummaryOff).to_string();
+        }
+        if self.endpoint.trim().is_empty() || self.model.trim().is_empty() {
+            return tr(Msg::TranslateLlmSummaryIncomplete).to_string();
+        }
+        let model = short_text(self.model.trim(), 24);
+        tf!(
+            Msg::TranslateLlmSummaryOn,
+            provider = self.provider_name(),
+            model = model
+        )
+    }
+
+    /// The mask of the key for its value card: the first characters, never
+    /// the whole key.
+    pub fn api_key_summary(&self) -> String {
+        let key = self.api_key.trim();
+        if key.is_empty() {
+            return tr(Msg::TranslateLlmApiKeyEmpty).to_string();
+        }
+        let prefix: String = key.chars().take(4).collect();
+        tf!(Msg::TranslateLlmApiKeySet, prefix = prefix)
+    }
+}
+
+/// Cuts a text to `max` characters in the middle, so both the head and the
+/// tail of a model name stay readable in a value card.
+fn short_text(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max || max < 6 {
+        return s.to_string();
+    }
+    let head = max / 2;
+    let tail = max - head - 1;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -267,8 +423,17 @@ pub struct Prefs {
     #[serde(default = "default_true")]
     pub enable_readest: bool,
     /// Whether the WeRead library and reader sync buttons are enabled.
-    #[serde(default = "default_true")]
+    ///
+    /// Off by default: WeRead's risk control makes the channel unreliable,
+    /// so it stays hidden until the reader turns it on in Settings. A
+    /// `reader.json` from before the switch existed has no field and reads
+    /// as off as well; the switch only hides the channel, it never signs the
+    /// reader out.
+    #[serde(default)]
     pub enable_weread: bool,
+    /// Whether the upgrade to the opt-in WeRead channel default has run.
+    #[serde(default = "weread_not_migrated")]
+    pub weread_default_off_migrated: bool,
     /// Whether the Nutstore (Jianguoyun) library and reader sync buttons are
     /// enabled.
     ///
@@ -277,6 +442,12 @@ pub struct Prefs {
     /// signs the reader out.
     #[serde(default = "default_true")]
     pub enable_jianguoyun: bool,
+    /// Whether the Cloud BookSource channel is shown.
+    #[serde(default = "default_true")]
+    pub enable_booksource: bool,
+    /// Whether the Z-Library channel is shown.
+    #[serde(default = "default_true")]
+    pub enable_zlibrary: bool,
     /// Whether reading time is uploaded to WeRead (§14.5/§14.6). Off by
     /// default: the switch is the privacy red line, and turning it on never
     /// backfills the statistics already on the card.
@@ -369,6 +540,12 @@ pub struct Prefs {
     /// `/mnt/onboard/fonts` on Kobo, or `--fonts` from the CLI).
     #[serde(default)]
     pub fonts_destination: Option<PathBuf>,
+    /// The designated folder for StarDict dictionaries, where a local scan
+    /// imports complete sets. `None` means the platform default
+    /// (`/mnt/us/dictionaries` on Kindle, `<scan root>/dictionaries`
+    /// elsewhere).
+    #[serde(default)]
+    pub dictionaries_destination: Option<PathBuf>,
     /// The guide under every line of body text: 0: 无, 1: 实线, 2: 虚线.
     ///
     /// A render option, not a typographic one: it never changes the layout
@@ -434,6 +611,9 @@ pub struct Prefs {
     /// Index into [`aristotle_screen::Orientation::ALL`].
     #[serde(default)]
     pub orientation: usize,
+    /// Wi-Fi state to restore when leaving the app's airplane mode.
+    #[serde(default)]
+    pub airplane_wifi_before: Option<bool>,
     /// Turn Wi-Fi off automatically when entering sleep to save battery.
     #[serde(default)]
     pub sleep_wifi_off: bool,
@@ -449,6 +629,9 @@ pub struct Prefs {
     /// Bluetooth AI audiobook (TTS) configuration.
     #[serde(default)]
     pub tts: crate::tts::TtsPrefs,
+    /// The reader's own large-model translation service (DICT-002).
+    #[serde(default)]
+    pub translate_llm: TranslateLlmPrefs,
     /// Per-book fixed-layout / comic settings and screen orientation, keyed by book id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub book_fixed: BTreeMap<String, BookFixedPrefs>,
@@ -566,6 +749,10 @@ fn covers_not_migrated() -> bool {
     false
 }
 
+fn weread_not_migrated() -> bool {
+    false
+}
+
 /// The default of a setting that is on unless the user turns it off.
 fn yes() -> bool {
     true
@@ -617,8 +804,11 @@ impl Default for Prefs {
             daily_goal_minutes: default_daily_goal(),
             clippings: true,
             enable_readest: true,
-            enable_weread: true,
+            enable_weread: false,
+            weread_default_off_migrated: true,
             enable_jianguoyun: true,
+            enable_booksource: true,
+            enable_zlibrary: true,
             weread_readtime: false,
             font_latin: fonts::DEFAULT_LATIN.into(),
             font_dir: None,
@@ -644,6 +834,7 @@ impl Default for Prefs {
             cjk_trim: true,
             library_destination: None,
             fonts_destination: None,
+            dictionaries_destination: None,
             underline: 0,
             underline_scope: 0,
             fine_typesetting: true,
@@ -661,11 +852,13 @@ impl Default for Prefs {
             warmth: 0,
             auto_brightness: false,
             orientation: 0,
+            airplane_wifi_before: None,
             sleep_wifi_off: false,
             default_dictionary: None,
             app_pin_hash: None,
             show_battery_pct: true,
             tts: crate::tts::TtsPrefs::default(),
+            translate_llm: TranslateLlmPrefs::default(),
             book_fixed: BTreeMap::new(),
         }
     }
@@ -676,9 +869,7 @@ impl Prefs {
 
     /// Load from `dir`, or the defaults if there is no readable file.
     ///
-    /// A file from before the library defaulted to the books' own covers is
-    /// moved over once and written back, so that the marker stops a later
-    /// choice of "none" from being moved again.
+    /// Apply pending default migrations and persist their markers together.
     pub fn load(dir: &Path) -> Prefs {
         let Ok(data) = std::fs::read(dir.join(Self::FILE)) else {
             return Prefs::default();
@@ -687,7 +878,9 @@ impl Prefs {
             return Prefs::default();
         };
         let mut prefs = prefs.clamped();
-        if prefs.migrate_covers() {
+        let covers_migrated = prefs.migrate_covers();
+        let weread_migrated = prefs.migrate_weread_default_off();
+        if covers_migrated || weread_migrated {
             // Best effort: a failed write only means the move is tried again
             // next start, with the same result.
             let _ = prefs.save(dir);
@@ -712,6 +905,16 @@ impl Prefs {
             self.covers = Covers::Photos;
         }
         self.covers_migrated = true;
+        true
+    }
+
+    /// Make WeRead opt-in once for preferences written before the marker.
+    fn migrate_weread_default_off(&mut self) -> bool {
+        if self.weread_default_off_migrated {
+            return false;
+        }
+        self.enable_weread = false;
+        self.weread_default_off_migrated = true;
         true
     }
 
@@ -1085,7 +1288,10 @@ mod tests {
             clippings: false,
             enable_readest: true,
             enable_weread: true,
+            weread_default_off_migrated: true,
             enable_jianguoyun: true,
+            enable_booksource: true,
+            enable_zlibrary: false,
             weread_readtime: true,
             font_latin: "Gentium Book".into(),
             font_dir: None,
@@ -1111,6 +1317,7 @@ mod tests {
             cjk_trim: true,
             library_destination: None,
             fonts_destination: None,
+            dictionaries_destination: Some(PathBuf::from("/mnt/us/dictionaries")),
             underline: 0,
             underline_scope: 0,
             fine_typesetting: true,
@@ -1121,9 +1328,18 @@ mod tests {
         };
         p.save(&dir).unwrap();
         assert_eq!(Prefs::load(&dir), p);
+        assert_eq!(
+            Prefs::load(&dir).dictionaries_destination,
+            Some(PathBuf::from("/mnt/us/dictionaries")),
+            "the dictionaries folder is kept across restarts"
+        );
         std::fs::write(dir.join(Prefs::FILE), br#"{"size": 99, "future": 1}"#).unwrap();
         let q = Prefs::load(&dir);
         assert_eq!(q.size, FONT_PT.len() - 1);
+        assert_eq!(
+            q.dictionaries_destination, None,
+            "a reader.json from before the dictionaries manager falls back to the default folder"
+        );
         assert_eq!(q.turn_mode, STOCK_TURN);
         assert!(!q.night);
         // A file from before Chinese has no language field, so it stays
@@ -1152,6 +1368,80 @@ mod tests {
             .unwrap();
             assert_eq!(Prefs::load(&dir).language, code);
         }
+    }
+
+    #[test]
+    fn legacy_weread_opt_in_is_reset_once_and_saved() {
+        let dir = crate::testdir("prefs-weread-migration");
+        let file = dir.join(Prefs::FILE);
+        std::fs::write(&file, r#"{"enable_weread":true}"#).unwrap();
+
+        let mut migrated = Prefs::load(&dir);
+        assert!(!migrated.enable_weread);
+        assert!(migrated.weread_default_off_migrated);
+        assert!(migrated.enable_zlibrary);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["enable_weread"], false);
+        assert_eq!(saved["weread_default_off_migrated"], true);
+
+        migrated.enable_weread = true;
+        migrated.save(&dir).unwrap();
+        let saved = std::fs::read(&file).unwrap();
+        let reloaded = Prefs::load(&dir);
+        assert!(reloaded.enable_weread);
+        assert!(reloaded.weread_default_off_migrated);
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_weread_channel_is_off_until_the_reader_turns_it_on() {
+        // WeRead's risk control blocks the client, so the channel is opt-in:
+        // a fresh install has it off, and so does a `reader.json` written
+        // before the switch existed.
+        assert!(
+            !Prefs::default().enable_weread,
+            "the WeRead channel is off by default"
+        );
+        assert!(Prefs::default().weread_default_off_migrated);
+        assert!(Prefs::default().enable_zlibrary);
+        let old: Prefs = serde_json::from_str(r#"{"size":3,"enable_readest":false}"#).unwrap();
+        assert!(
+            !old.enable_weread,
+            "a file without the field reads as off, not as the old default"
+        );
+        assert!(!old.enable_readest, "the older field keeps its value");
+
+        // Turning it on in Settings is kept: the field is stored and read
+        // back, and the other channels are untouched.
+        for enabled in [true, false] {
+            let prefs = Prefs {
+                enable_weread: enabled,
+                ..Prefs::default()
+            };
+            let encoded = serde_json::to_string(&prefs).unwrap();
+            assert!(
+                encoded.contains(&format!(r#""enable_weread":{enabled}"#)),
+                "{encoded}"
+            );
+            let decoded: Prefs = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded.enable_weread, enabled);
+            assert!(decoded.enable_readest);
+        }
+
+        // The choice is written to `reader.json` and read back at the next
+        // start.
+        let dir = crate::testdir("prefs-weread");
+        let on = Prefs {
+            enable_weread: true,
+            ..Prefs::default()
+        };
+        on.save(&dir).unwrap();
+        assert!(Prefs::load(&dir).enable_weread);
+        Prefs::default().save(&dir).unwrap();
+        assert!(!Prefs::load(&dir).enable_weread);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1603,5 +1893,152 @@ mod tests {
         assert!(!fl.keep_images_in_night);
         assert_eq!(decoded.orientation_for_book("b1"), 2);
         assert_eq!(decoded.orientation_for_book("other"), 0);
+    }
+
+    #[test]
+    fn translate_llm_starts_off_and_falls_back_to_the_free_services() {
+        aristotle_i18n::with_language("en", || {
+            let prefs = TranslateLlmPrefs::default();
+            assert!(!prefs.enabled);
+            assert_eq!(prefs.provider_index, 0);
+            assert_eq!(prefs.endpoint, aristotle_net::translate::default_endpoint());
+            assert_eq!(prefs.model, aristotle_net::translate::default_model());
+            assert_eq!(prefs.target, "auto");
+            assert_eq!(prefs.summary(), "Off");
+
+            let config = prefs.to_translate_config();
+            assert_eq!(config.backend, aristotle_net::translate::Backend::Auto);
+            assert!(config.custom.is_none());
+            assert!(config.target.is_none(), "auto lets the text decide");
+            assert_eq!(
+                config.timeouts,
+                aristotle_net::translate::Config::default().timeouts
+            );
+        });
+    }
+
+    #[test]
+    fn a_ready_translate_llm_becomes_the_readers_own_service() {
+        let prefs = TranslateLlmPrefs {
+            enabled: true,
+            provider_index: 1,
+            endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+            api_key: "  sk-test  ".into(),
+            model: " deepseek-chat ".into(),
+            target: "en".into(),
+        };
+        let config = prefs.to_translate_config();
+        assert_eq!(config.backend, aristotle_net::translate::Backend::Custom);
+        let custom = config.custom.expect("the custom service is set");
+        assert_eq!(
+            custom.endpoint, "https://api.deepseek.com/v1/chat/completions",
+            "the stored value is trimmed"
+        );
+        assert_eq!(custom.api_key, "sk-test");
+        assert_eq!(custom.model, "deepseek-chat");
+        assert_eq!(config.target.as_deref(), Some("en"));
+        assert_eq!(config.timeouts, aristotle_net::translate::llm_timeouts());
+    }
+
+    #[test]
+    fn an_unfinished_translate_llm_stays_on_the_free_services() {
+        for prefs in [
+            TranslateLlmPrefs {
+                enabled: true,
+                endpoint: "  ".into(),
+                ..TranslateLlmPrefs::default()
+            },
+            TranslateLlmPrefs {
+                enabled: true,
+                model: String::new(),
+                ..TranslateLlmPrefs::default()
+            },
+            TranslateLlmPrefs {
+                enabled: false,
+                ..TranslateLlmPrefs::default()
+            },
+        ] {
+            let config = prefs.to_translate_config();
+            assert_eq!(config.backend, aristotle_net::translate::Backend::Auto);
+            assert!(config.custom.is_none());
+        }
+        // Disabled but complete: still the free services.
+        let disabled = TranslateLlmPrefs {
+            enabled: false,
+            endpoint: "https://api.deepseek.com/v1".into(),
+            model: "deepseek-chat".into(),
+            ..TranslateLlmPrefs::default()
+        };
+        assert_eq!(
+            disabled.to_translate_config().backend,
+            aristotle_net::translate::Backend::Auto
+        );
+    }
+
+    #[test]
+    fn the_translate_llm_summary_names_the_state() {
+        aristotle_i18n::with_language("en", || {
+            let mut prefs = TranslateLlmPrefs::default();
+            assert_eq!(prefs.summary(), "Off");
+
+            prefs.enabled = true;
+            prefs.endpoint.clear();
+            assert_eq!(prefs.summary(), "Not configured yet");
+
+            prefs.endpoint = "https://api.deepseek.com/v1/chat/completions".into();
+            prefs.provider_index = 1;
+            prefs.model = "deepseek-chat".into();
+            assert_eq!(prefs.summary(), "DeepSeek · deepseek-chat");
+            assert_eq!(prefs.provider_name(), "DeepSeek");
+
+            // A long model name keeps its head and tail in the line.
+            prefs.model = "Qwen/Qwen2.5-72B-Instruct-AWQ-very-long".into();
+            let summary = prefs.summary();
+            assert!(summary.starts_with("DeepSeek · Qwen/"), "{summary}");
+            assert!(summary.ends_with("very-long"), "{summary}");
+            assert!(summary.chars().count() < 60, "{summary}");
+        });
+    }
+
+    #[test]
+    fn the_translate_llm_key_is_masked() {
+        aristotle_i18n::with_language("en", || {
+            let mut prefs = TranslateLlmPrefs::default();
+            assert_eq!(prefs.api_key_summary(), "Not set (tap to enter)");
+            prefs.api_key = "sk-1234567890".into();
+            let summary = prefs.api_key_summary();
+            assert!(summary.contains("sk-1"), "{summary}");
+            assert!(!summary.contains("67890"), "the whole key is never shown");
+            assert!(!format!("{prefs:?}").contains("sk-1234567890"));
+            prefs.set_endpoint(prefs.endpoint.clone());
+            assert_eq!(prefs.api_key, "sk-1234567890");
+            prefs.set_endpoint("https://other.example.com/v1".into());
+            assert!(prefs.api_key.is_empty());
+        });
+    }
+
+    #[test]
+    fn translate_llm_round_trips_and_an_old_file_gets_the_defaults() {
+        let prefs = Prefs {
+            translate_llm: TranslateLlmPrefs {
+                enabled: true,
+                provider_index: 2,
+                endpoint: "https://api.openai.com/v1/chat/completions".into(),
+                api_key: "sk-openai".into(),
+                model: "gpt-4o-mini".into(),
+                target: "zh-Hans".into(),
+            },
+            ..Prefs::default()
+        };
+        let encoded = serde_json::to_string(&prefs).unwrap();
+        let decoded: Prefs = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.translate_llm, prefs.translate_llm);
+
+        // A reader.json written before DICT-002 has no translate_llm: the
+        // free translation keeps working.
+        let old: Prefs = serde_json::from_str(r#"{"size":3,"sleep_minutes":30}"#).unwrap();
+        assert_eq!(old.sleep_minutes, 30);
+        assert_eq!(old.translate_llm, TranslateLlmPrefs::default());
+        assert!(!old.translate_llm.enabled);
     }
 }

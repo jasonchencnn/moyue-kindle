@@ -637,7 +637,7 @@ impl Device {
     /// 10-13 s shutdown, and the GUI or system screensaver can draw a blank
     /// frame over our framebuffer (`STARTUP-001`, sleep-screen watch).
     fn still_shows_ui(&self, ui: &Ui) -> bool {
-        if self.soft_rotate != 0 {
+        if self.soft_rotate != 0 || self.fb.geometry().bits_per_pixel != 8 {
             return true;
         }
         const ROWS: u32 = 32;

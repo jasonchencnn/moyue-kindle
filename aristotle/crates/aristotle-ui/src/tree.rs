@@ -139,6 +139,8 @@ pub enum Kind {
     /// Children on top of each other, each filling the stack. Used for
     /// overlays.
     Stack,
+    /// Fills its parent and places its child in a parent-relative pixel rectangle.
+    Positioned(Rect),
     Padding(Insets),
     /// Positions its child by fractions of the free space (0.5, 0.5 is
     /// centred) and fills the available space itself.
@@ -194,6 +196,10 @@ pub struct Node {
     pub bg: Option<u8>,
     pub border: Option<Border>,
     pub action: Option<ActionId>,
+    /// Stable theme slot binding, independent of the node's hit behavior.
+    pub slot: Option<ActionId>,
+    /// Ignore this decorative subtree during hit testing.
+    pub hit_passthrough: bool,
     pub feedback: Feedback,
     pub hidden: bool,
     /// Drawn inverted (white on black) as a persistent selection state.
@@ -221,6 +227,8 @@ impl Node {
             bg: None,
             border: None,
             action: None,
+            slot: None,
+            hit_passthrough: false,
             feedback: Feedback::Invert,
             hidden: false,
             inverted: false,
@@ -435,6 +443,7 @@ pub(crate) struct Change {
 }
 
 pub struct Tree {
+    pub(crate) quick_theme: Option<crate::theme_render::PageTheme>,
     density: Density,
     nodes: Vec<Node>,
     root: Option<NodeId>,
@@ -453,6 +462,7 @@ impl Default for Tree {
 impl Tree {
     pub fn new() -> Self {
         Self {
+            quick_theme: None,
             density: Density::default(),
             nodes: Vec::new(),
             root: None,
@@ -528,6 +538,11 @@ impl Tree {
     /// Whether the node is drawn: not hidden and on the page its parent shows.
     pub fn is_visible(&self, id: NodeId) -> bool {
         self.node(id).visible()
+    }
+
+    /// Positions a child in native pixels, clipping it to the available rectangle.
+    pub fn positioned(&mut self, rect: Rect, child: NodeId) -> NodeId {
+        self.add(Node::new(Kind::Positioned(rect)), [child])
     }
 
     // --- Convenience constructors -------------------------------------
@@ -830,6 +845,20 @@ impl Tree {
                 }
                 s
             }
+            Kind::Positioned(rect) => {
+                let s = c.constrain(c.max);
+                let rect = rect
+                    .intersect(&Rect::new(0, 0, s.w, s.h))
+                    .unwrap_or_default();
+                if let Some(&child) = children.first() {
+                    self.layout_node(child, Constraints::tight(rect.size()), text);
+                    self.node_mut(child).pos = Point {
+                        x: rect.x,
+                        y: rect.y,
+                    };
+                }
+                s
+            }
             Kind::Padding(i) => {
                 let i = *i;
                 let mut s = Size::new(i.horizontal(), i.vertical());
@@ -1111,6 +1140,17 @@ impl Tree {
             return;
         }
         let r = n.rect;
+        let prior_clip = p.clip;
+        if matches!(n.kind, Kind::Positioned(_)) {
+            let Some(clip) = n
+                .children
+                .first()
+                .and_then(|&child| p.clip.intersect(&r)?.intersect(&self.rect(child)))
+            else {
+                return;
+            };
+            p.clip = clip;
+        }
         let radius = n.border.map_or(0.0, |b| b.radius as f32);
         let top_only = n.border.is_some_and(|b| b.top_only);
         let bottom_only = n.border.is_some_and(|b| b.bottom_only);
@@ -1175,6 +1215,7 @@ impl Tree {
                 0,
             );
         }
+        p.clip = prior_clip;
     }
 
     // --- Hit testing ------------------------------------------------------
@@ -1190,7 +1231,16 @@ impl Tree {
 
     fn hit_node(&self, id: NodeId, pt: Point) -> Hit {
         let n = self.node(id);
-        if !n.visible() || n.rect.is_empty() {
+        if n.hit_passthrough || !n.visible() || n.rect.is_empty() {
+            return Hit::Nothing;
+        }
+        if matches!(n.kind, Kind::Positioned(_))
+            && (!n.rect.contains(pt)
+                || !n
+                    .children
+                    .first()
+                    .is_some_and(|&child| self.rect(child).contains(pt)))
+        {
             return Hit::Nothing;
         }
         let area = if n.action.is_some() {
@@ -1322,6 +1372,35 @@ mod tests {
             .bg(0),
             [],
         )
+    }
+
+    #[test]
+    fn positioned_content_is_clipped_and_decorations_do_not_block_hits() {
+        use crate::canvas::Canvas;
+
+        let mut tree = Tree::new();
+        let action = tree.add(Node::plain().action(7), []);
+        let artwork = tree.add(
+            Node {
+                hit_passthrough: true,
+                ..Node::plain().bg(0)
+            },
+            [],
+        );
+        let artwork = tree.positioned(Rect::new(-10, -8, 60, 60), artwork);
+        let stack = tree.add(Node::new(Kind::Stack), [action, artwork]);
+        let root = tree.pad(Insets::all(10), stack);
+        tree.set_root(root);
+        let mut engine = engine();
+        let mut canvas = Canvas::new(100, 100);
+        let bounds = canvas.bounds();
+        tree.layout(bounds, &mut engine);
+        tree.paint(&mut Painter::new(&mut canvas, bounds), &mut engine);
+        assert_eq!(canvas.get(9, 10), 255);
+        assert_eq!(canvas.get(10, 9), 255);
+        assert_eq!(canvas.get(10, 10), 0);
+        assert_eq!(canvas.get(60, 10), 255);
+        assert!(matches!(tree.hit(Point { x: 15, y: 15 }), Hit::Target(node) if node == action));
     }
 
     #[test]

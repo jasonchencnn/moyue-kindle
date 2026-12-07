@@ -286,6 +286,17 @@ fn place_book(
         }
         let target = destination.join(suffixed_name(name, attempt));
         if target.try_exists()? {
+            // Reuse an identical existing copy in the destination (e.g. when
+            // re-copying a book while keeping the original) instead of
+            // creating duplicate `Name (2).ext` files.
+            if attempt == 0
+                && !fs::symlink_metadata(&target)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(true)
+                && files_match(source, &target).unwrap_or(false)
+            {
+                return Ok(target);
+            }
             continue;
         }
         let temp = temp_path(destination);

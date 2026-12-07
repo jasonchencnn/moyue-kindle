@@ -82,6 +82,10 @@ pub enum Icon {
     Calendar,
     /// The wireless connection: three arcs over a dot.
     Wifi,
+    /// Wireless radio off or disconnected: Wi-Fi arcs with a diagonal slash.
+    WifiOff,
+    /// Airplane mode: a silhouette airplane.
+    Airplane,
     /// A download: an arrow into a tray.
     Download,
     /// A 2x2 grid of tiles for grid view.
@@ -112,11 +116,17 @@ pub enum Icon {
     Goto,
     /// Typeset / typography in the reader menu.
     Typeset,
+    /// The Bluetooth rune.
+    Bluetooth,
+    /// A clockwise turn arrow.
+    RotateCw,
+    /// A downward chevron beneath a horizontal bar.
+    PullDown,
 }
 
 impl Icon {
     /// Every icon, in the order of the preview sheet.
-    pub const ALL: [Icon; 60] = [
+    pub const ALL: [Icon; 65] = [
         Icon::Home,
         Icon::User,
         Icon::App,
@@ -162,6 +172,8 @@ impl Icon {
         Icon::Sync,
         Icon::Calendar,
         Icon::Wifi,
+        Icon::WifiOff,
+        Icon::Airplane,
         Icon::Download,
         Icon::Grid,
         Icon::List,
@@ -177,6 +189,9 @@ impl Icon {
         Icon::Marks,
         Icon::Goto,
         Icon::Typeset,
+        Icon::Bluetooth,
+        Icon::RotateCw,
+        Icon::PullDown,
     ];
 
     /// The English name, for the preview sheet and debugging.
@@ -191,6 +206,9 @@ impl Icon {
             Icon::ChevronRight => "chevron-right",
             Icon::ChevronUp => "chevron-up",
             Icon::ChevronDown => "chevron-down",
+            Icon::PullDown => "pull-down",
+            Icon::Bluetooth => "bluetooth",
+            Icon::RotateCw => "rotate-cw",
             Icon::Menu => "menu",
             Icon::More => "more",
             Icon::Settings => "settings",
@@ -227,6 +245,8 @@ impl Icon {
             Icon::Sync => "sync",
             Icon::Calendar => "calendar",
             Icon::Wifi => "wifi",
+            Icon::WifiOff => "wifi-off",
+            Icon::Airplane => "airplane",
             Icon::Download => "download",
             Icon::Grid => "grid",
             Icon::List => "list",
@@ -281,6 +301,9 @@ fn def(icon: Icon) -> Def {
         Icon::ChevronRight => ("M9 5L16 12L9 19", NONE),
         Icon::ChevronUp => ("M5 15L12 8L19 15", NONE),
         Icon::ChevronDown => ("M5 9L12 16L19 9", NONE),
+        Icon::PullDown => ("M4 6H20M6 12L12 18L18 12", NONE),
+        Icon::Bluetooth => ("M6 6L18 17L12 22V2L18 7L6 18", NONE),
+        Icon::RotateCw => ("M20 4V10H14M20 10A8 8 0 1 0 19 17", NONE),
         Icon::Menu => ("M4 6H20M4 12H20M4 18H20", NONE),
         Icon::More => (
             NONE,
@@ -369,6 +392,14 @@ fn def(icon: Icon) -> Def {
         Icon::Wifi => (
             "M2 9A15 15 0 0 1 22 9M5 12.5A10 10 0 0 1 19 12.5M8.5 16A5 5 0 0 1 15.5 16",
             "M12 18.5A1 1 0 1 1 12 20.5A1 1 0 1 1 12 18.5Z",
+        ),
+        Icon::WifiOff => (
+            "M3 3L21 21M10.5 6.1A15 15 0 0 1 22 9M2 9A15 15 0 0 1 6.8 6.9M14.3 10.6A10 10 0 0 1 19 12.5M5 12.5A10 10 0 0 1 9.6 10.6M8.5 16A5 5 0 0 1 13.5 14.9",
+            "M12 18.5A1 1 0 1 1 12 20.5A1 1 0 1 1 12 18.5Z",
+        ),
+        Icon::Airplane => (
+            "M12 3V21M3 14L12 9L21 14M8 20L12 18L16 20",
+            NONE,
         ),
         Icon::Download => ("M12 3.5V15M7 10L12 15L17 10M4 16V20H20V16", NONE),
         Icon::Grid => (

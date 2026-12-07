@@ -24,4 +24,4 @@ pub use model::{
     DEFAULT_WEBDAV_BASE, EBOOK_EXTENSIONS, MAX_BOOK_HASH_LEN, SYNC_DIR_NAME, SYNC_SCHEMA_VERSION,
     SYNC_SUBDIR,
 };
-pub use xml::{parse_propfind_response, PROPFIND_BODY};
+pub use xml::{parse_propfind_response, parse_sync_hashes_response, PROPFIND_BODY};

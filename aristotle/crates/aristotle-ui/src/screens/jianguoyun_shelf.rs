@@ -42,22 +42,37 @@ pub mod action {
     pub const LOGOUT: ActionId = 6;
     /// Open the account settings (change the server, the account, the folder).
     pub const CONFIGURE: ActionId = 7;
+    /// Open search for the Nutstore (Jianguoyun) shelf.
+    pub const SEARCH: ActionId = 8;
+    /// Open the A–Z / `#` alphabet index overlay.
+    pub const ALPHA_OPEN: ActionId = 9;
     /// `FILTER + i` selects `JianguoyunFilter::ALL[i]`.
     pub const FILTER: ActionId = 10;
     pub const PREV_PAGE: ActionId = 20;
     pub const NEXT_PAGE: ActionId = 21;
+    /// Close the A–Z / `#` alphabet index overlay.
+    pub const ALPHA_CLOSE: ActionId = 22;
+    /// Clear the active A–Z / `#` letter filter.
+    pub const ALPHA_ALL: ActionId = 23;
+    /// `ALPHA_BASE + i` selects `ALPHA_BUCKETS[i]` (`0..27`).
+    pub const ALPHA_BASE: ActionId = 30;
     /// Step up to the parent folder.
     pub const PARENT: ActionId = 70;
-    /// Stride between per-row action ranges so shelves with hundreds of items
-    /// never collide across actions.
+    /// Bounded number of page-relative row action slots (`0..PAGE_ACTION_SLOTS`).
+    ///
+    /// Every rendered page fits far fewer than 64 rows, so mapping row `i` to
+    /// `i % PAGE_ACTION_SLOTS` guarantees that `DOWNLOAD`/`CANCEL`/`OPEN`/`ENTER`
+    /// never collide even when a folder holds >10k entries.
+    pub const PAGE_ACTION_SLOTS: ActionId = 64;
+    /// Stride between per-row action ranges.
     pub const ROW_STRIDE: ActionId = 10_000;
-    /// `DOWNLOAD + i` downloads (or retries) the book at row `i`.
+    /// `DOWNLOAD + slot` downloads (or retries) the visible book bound to `slot`.
     pub const DOWNLOAD: ActionId = 100;
-    /// `CANCEL + i` stops the download of the book at row `i`.
+    /// `CANCEL + slot` stops the download of the visible book bound to `slot`.
     pub const CANCEL: ActionId = 10_100;
-    /// `OPEN + i` opens the downloaded book at row `i`.
+    /// `OPEN + slot` opens the downloaded book bound to `slot`.
     pub const OPEN: ActionId = 20_100;
-    /// `ENTER + i` opens the folder at row `i`.
+    /// `ENTER + slot` opens the folder bound to `slot`.
     pub const ENTER: ActionId = 30_100;
 }
 
@@ -118,6 +133,19 @@ pub enum JianguoyunDownloadState {
     Failed,
 }
 
+/// Reading status shown on a Nutstore book row when synced with the local
+/// library or a cloud sync record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JianguoyunReadingStatus {
+    /// Book is not started yet (0% or no progress).
+    #[default]
+    Unread,
+    /// Book is currently being read (1..=99%).
+    Reading { percent: u8 },
+    /// Book has been finished (100% or marked finished).
+    Finished,
+}
+
 /// One entry of the current remote folder.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JianguoyunEntry {
@@ -133,6 +161,8 @@ pub struct JianguoyunEntry {
     pub format: String,
     /// Download state shown on the row and its right-hand control.
     pub download: JianguoyunDownloadState,
+    /// Reading status synchronized from the local library or cloud sync record.
+    pub reading: Option<JianguoyunReadingStatus>,
 }
 
 impl JianguoyunEntry {
@@ -145,6 +175,7 @@ impl JianguoyunEntry {
             size: 0,
             format: String::new(),
             download: JianguoyunDownloadState::NotDownloaded,
+            reading: None,
         }
     }
 
@@ -157,6 +188,7 @@ impl JianguoyunEntry {
             size,
             format: format.to_string(),
             download: JianguoyunDownloadState::NotDownloaded,
+            reading: None,
         }
     }
 }
@@ -200,8 +232,14 @@ pub struct JianguoyunShelfUi {
     row_data: Vec<JianguoyunEntry>,
     /// The status text node of each row.
     row_status: Vec<NodeId>,
+    /// `(slot, global_row_index)` pairs currently visible on the active page.
+    visible_slots: std::cell::RefCell<Vec<(usize, usize)>>,
     /// The "parent folder" button, when the folder is not the root.
     pub parent: Option<NodeId>,
+    /// A–Z / `#` alphabet index overlay root.
+    pub alpha_overlay: NodeId,
+    /// Whether the alphabet index overlay is open.
+    pub alpha_open: bool,
 }
 
 /// The height of a folder row: an icon and one line of air.
@@ -355,10 +393,22 @@ fn folder_row(t: &mut Tree, s: &Styles, entry: &JianguoyunEntry, row: usize) -> 
     let pad = t.pad(Insets::new(12, 24, 12, 24), row_node);
     let card = t.add(Node::column(0).bg(CARD).border(0, 0, 24), [pad]);
     let card = t.fixed(None, Some(FOLDER_H), Some(card));
-    t.button(Node::plain(), card, action::ENTER + row as u32)
+    let slot = (row % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+    t.button(Node::plain(), card, action::ENTER + slot)
 }
 
-/// The status line of a book row: its format, its size and its state.
+fn reading_label(status: JianguoyunReadingStatus) -> String {
+    match status {
+        JianguoyunReadingStatus::Unread => tr(Msg::LibraryDetailsNotStarted).to_string(),
+        JianguoyunReadingStatus::Reading { percent } => {
+            tf!(Msg::LibraryReadPercent, percent = percent.clamp(1, 99))
+        }
+        JianguoyunReadingStatus::Finished => tr(Msg::LibraryBookFinished).to_string(),
+    }
+}
+
+/// The status line of a book row: its format, its size, reading status (when known
+/// or downloaded) and its download state.
 fn book_meta(entry: &JianguoyunEntry) -> String {
     let format = if entry.format.trim().is_empty() {
         "—".to_string()
@@ -370,48 +420,46 @@ fn book_meta(entry: &JianguoyunEntry) -> String {
         format = format,
         size = fmt_bytes(entry.size)
     );
-    match entry.download {
-        JianguoyunDownloadState::NotDownloaded => {
-            format!("{meta} · {}", tr(Msg::JianguoyunNotDownloaded))
-        }
+    let download = match entry.download {
+        JianguoyunDownloadState::NotDownloaded => tr(Msg::JianguoyunNotDownloaded).to_string(),
         JianguoyunDownloadState::Downloading { percent } => {
-            format!(
-                "{meta} · {}",
-                tf!(Msg::JianguoyunDownloading, percent = percent)
-            )
+            tf!(Msg::JianguoyunDownloading, percent = percent)
         }
-        JianguoyunDownloadState::Downloaded => {
-            format!("{meta} · {}", tr(Msg::JianguoyunDownloaded))
-        }
-        JianguoyunDownloadState::Failed => {
-            format!("{meta} · {}", tr(Msg::JianguoyunDownloadFailed))
-        }
+        JianguoyunDownloadState::Downloaded => tr(Msg::JianguoyunDownloaded).to_string(),
+        JianguoyunDownloadState::Failed => tr(Msg::JianguoyunDownloadFailed).to_string(),
+    };
+    let reading = entry.reading.or_else(|| {
+        matches!(entry.download, JianguoyunDownloadState::Downloaded)
+            .then_some(JianguoyunReadingStatus::Unread)
+    });
+    match reading {
+        Some(status) => format!("{meta} · {} · {download}", reading_label(status)),
+        None => format!("{meta} · {download}"),
     }
 }
 
 /// The book's right-hand control: download, cancel, retry or open.
 fn download_control(t: &mut Tree, s: &Styles, entry: &JianguoyunEntry, row: usize) -> NodeId {
+    let slot = (row % action::PAGE_ACTION_SLOTS as usize) as ActionId;
     if matches!(entry.download, JianguoyunDownloadState::NotDownloaded) {
         let icon = t.icon(Icon::Download, 32, INK_2);
         let centered = t.align(0.5, 0.5, icon);
         let button = t.button(
             Node::new(Kind::MinSize(Size::new(72, 72))).border(2, INK_3, 20),
             centered,
-            action::DOWNLOAD + row as u32,
+            action::DOWNLOAD + slot,
         );
         return t.fixed(Some(72), Some(72), Some(button));
     }
     let (label, action) = match entry.download {
         JianguoyunDownloadState::NotDownloaded => unreachable!("handled above"),
-        JianguoyunDownloadState::Downloading { .. } => (
-            tr(Msg::JianguoyunDownloadCancel),
-            action::CANCEL + row as u32,
-        ),
-        JianguoyunDownloadState::Downloaded => (tr(Msg::JianguoyunOpen), action::OPEN + row as u32),
-        JianguoyunDownloadState::Failed => (
-            tr(Msg::JianguoyunDownloadRetry),
-            action::DOWNLOAD + row as u32,
-        ),
+        JianguoyunDownloadState::Downloading { .. } => {
+            (tr(Msg::JianguoyunDownloadCancel), action::CANCEL + slot)
+        }
+        JianguoyunDownloadState::Downloaded => (tr(Msg::JianguoyunOpen), action::OPEN + slot),
+        JianguoyunDownloadState::Failed => {
+            (tr(Msg::JianguoyunDownloadRetry), action::DOWNLOAD + slot)
+        }
     };
     let label = t.label(label, s.font_xs().bold().gray(INK_2));
     let pad = t.pad(Insets::vh(0, 18), label);
@@ -460,7 +508,13 @@ fn book_row(t: &mut Tree, s: &Styles, entry: &JianguoyunEntry, row: usize) -> (N
 
 /// The guide shown when the account is not configured, and the empty-folder
 /// notice.
-fn guide(t: &mut Tree, s: &Styles, view: &JianguoyunShelfView) -> NodeId {
+fn guide(
+    t: &mut Tree,
+    s: &Styles,
+    view: &JianguoyunShelfView,
+    alpha_filter: Option<char>,
+) -> NodeId {
+    let alpha_empty;
     let (title, hint) = if !view.configured {
         (
             tr(Msg::JianguoyunNotConfiguredTitle),
@@ -470,6 +524,9 @@ fn guide(t: &mut Tree, s: &Styles, view: &JianguoyunShelfView) -> NodeId {
         (tr(Msg::JianguoyunLoading), None)
     } else if let Some(message) = view.message {
         (message, None)
+    } else if let Some(letter) = alpha_filter {
+        alpha_empty = tf!(Msg::LibraryAlphaEmpty, letter = letter);
+        (alpha_empty.as_str(), None)
     } else {
         (tr(Msg::JianguoyunEmpty), None)
     };
@@ -508,6 +565,21 @@ fn shown_entries(entries: &[JianguoyunEntry], filter: JianguoyunFilter) -> Vec<&
     entries.iter().filter(|e| filter.accepts(e)).collect()
 }
 
+/// The entries shown for `filter` and optional A–Z / `#` bucket.
+fn shown_entries_with_alpha(
+    entries: &[JianguoyunEntry],
+    filter: JianguoyunFilter,
+    alpha_filter: Option<char>,
+) -> Vec<&JianguoyunEntry> {
+    entries
+        .iter()
+        .filter(|e| {
+            filter.accepts(e)
+                && alpha_filter.is_none_or(|ch| super::search::alpha_bucket(&e.name) == ch)
+        })
+        .collect()
+}
+
 impl<'a> JianguoyunShelfView<'a> {
     pub fn build(
         text: &mut crate::text::TextEngine,
@@ -539,8 +611,20 @@ impl<'a> JianguoyunShelfView<'a> {
         text: &mut crate::text::TextEngine,
         s: &Styles,
         view: &Self,
+        width: i32,
+        channels: ChannelVisibility,
+    ) -> (Tree, JianguoyunShelfUi) {
+        Self::build_for_width_with_options(text, s, view, width, channels, None)
+    }
+
+    /// Builds the Nutstore shelf with optional A–Z / `#` letter filtering.
+    pub fn build_for_width_with_options(
+        text: &mut crate::text::TextEngine,
+        s: &Styles,
+        view: &Self,
         _width: i32,
         channels: ChannelVisibility,
+        alpha_filter: Option<char>,
     ) -> (Tree, JianguoyunShelfUi) {
         let _ = text;
         let mut t = Tree::new();
@@ -551,7 +635,15 @@ impl<'a> JianguoyunShelfView<'a> {
         let title_text = tr(Msg::JianguoyunTitle);
         let title_style = s.font_lg().bold().line_height(1.2).tracking(4.0);
         let title = t.text(Paragraph::plain(title_text, title_style, Align::Left));
-        let header = t.add(Node::row(0).cross(Cross::Center), [title]);
+        let fill = t.spacer(1);
+        let alpha_btn =
+            super::search::build_alpha_button(&mut t, s, alpha_filter, action::ALPHA_OPEN);
+        let search_btn = super::icon_button(&mut t, Icon::Search, 44, action::SEARCH);
+        let header_actions = t.add(Node::row(8).cross(Cross::Center), [alpha_btn, search_btn]);
+        let header = t.add(
+            Node::row(0).cross(Cross::Center),
+            [title, fill, header_actions],
+        );
         let header = t.fixed(None, Some(112), Some(header));
         let header = t.pad(Insets::new(0, home_margin(), 0, home_margin()), header);
         column.push(header);
@@ -585,6 +677,7 @@ impl<'a> JianguoyunShelfView<'a> {
         let mut list = NodeId(0);
         let mut parent = None;
 
+        let mut present_alphas = [false; 27];
         if view.configured {
             let (card, parent_button) = account_card(&mut t, s, view);
             let card = t.pad(Insets::new(24, home_margin(), 0, home_margin()), card);
@@ -598,9 +691,12 @@ impl<'a> JianguoyunShelfView<'a> {
             // Only the rows of the current folder are built: a Nutstore
             // account can hold thousands of files, and the screen is a view
             // over the folder the app fetched.
-            let shown = shown_entries(view.entries, view.filter);
+            let base_shown = shown_entries(view.entries, view.filter);
+            present_alphas =
+                super::search::present_alphas(base_shown.iter().map(|e| e.name.as_str()));
+            let shown = shown_entries_with_alpha(view.entries, view.filter, alpha_filter);
             let shelf = if shown.is_empty() {
-                let empty = guide(&mut t, s, view);
+                let empty = guide(&mut t, s, view, alpha_filter);
                 let empty = t.pad(list_insets(), empty);
                 t.add(Node::column(0).flex(1), [empty])
             } else {
@@ -626,7 +722,7 @@ impl<'a> JianguoyunShelfView<'a> {
             column.push(shelf);
         } else {
             // Without an account the screen is the guide and its button.
-            let empty = guide(&mut t, s, view);
+            let empty = guide(&mut t, s, view, None);
             let empty = t.pad(list_insets(), empty);
             let empty = t.add(Node::column(0).flex(1), [empty]);
             column.push(empty);
@@ -654,8 +750,23 @@ impl<'a> JianguoyunShelfView<'a> {
         let col = t.add(Node::column(0).flex(1), column);
         let nav = crate::nav::build(&mut t, s, crate::nav::Tab::Library);
         let content = t.add(Node::column(0), [col, nav.root]);
-        t.set_root(content);
+        let alpha_overlay = super::search::build_alpha_overlay(
+            &mut t,
+            s,
+            &super::search::AlphaOverlayConfig {
+                selected: alpha_filter,
+                present: present_alphas,
+                action_close: action::ALPHA_CLOSE,
+                action_all: action::ALPHA_ALL,
+                action_letter_base: action::ALPHA_BASE,
+            },
+        );
+        let root = t.add(Node::new(Kind::Stack), [content, alpha_overlay]);
+        t.set_root(root);
 
+        let initial_slots = (0..rows.len().min(action::PAGE_ACTION_SLOTS as usize))
+            .map(|i| (i, i))
+            .collect();
         let ui = JianguoyunShelfUi {
             list,
             pager_label,
@@ -665,14 +776,22 @@ impl<'a> JianguoyunShelfView<'a> {
             row_paths,
             row_data,
             row_status,
+            visible_slots: std::cell::RefCell::new(initial_slots),
             parent,
+            alpha_overlay,
+            alpha_open: false,
         };
         (t, ui)
     }
 }
 
 impl JianguoyunShelfUi {
-    /// Updates the pager after layout: page label and arrow states.
+    /// Opens or closes the A–Z / `#` alphabet index overlay in place.
+    pub fn set_alpha_open(&mut self, t: &mut Tree, open: bool) {
+        t.set_hidden(self.alpha_overlay, !open);
+        self.alpha_open = open;
+    }
+    /// Updates the pager and visible page-relative slot table after layout.
     pub fn sync(&self, t: &mut Tree) {
         let (page, count) = if self.list == NodeId(0) {
             (0, 1)
@@ -683,12 +802,20 @@ impl JianguoyunShelfUi {
         t.set_text(self.pager_label, &page_of(page + 1, count));
         t.set_icon_gray(self.prev, if page == 0 { RULE } else { INK });
         t.set_icon_gray(self.next, if page + 1 >= count { RULE } else { INK });
+        let mut slots = self.visible_slots.borrow_mut();
+        slots.clear();
+        let modulo = action::PAGE_ACTION_SLOTS as usize;
+        for (global_idx, &row) in self.rows.iter().enumerate() {
+            if !t.rect(row).is_empty() {
+                slots.push((global_idx % modulo, global_idx));
+            }
+        }
     }
 
-    /// The remote path a row action belongs to, if it belongs to this page.
+    /// The remote path a bounded row action belongs to on the currently visible page.
     pub fn entry_at(&self, id: ActionId) -> Option<&str> {
-        let s = action::ROW_STRIDE;
-        let row = if (action::DOWNLOAD..action::DOWNLOAD + s).contains(&id) {
+        let s = action::PAGE_ACTION_SLOTS;
+        let slot = if (action::DOWNLOAD..action::DOWNLOAD + s).contains(&id) {
             id - action::DOWNLOAD
         } else if (action::CANCEL..action::CANCEL + s).contains(&id) {
             id - action::CANCEL
@@ -698,8 +825,13 @@ impl JianguoyunShelfUi {
             id - action::ENTER
         } else {
             return None;
-        };
-        self.row_paths.get(row as usize).map(String::as_str)
+        } as usize;
+        let global_idx = self
+            .visible_slots
+            .borrow()
+            .iter()
+            .find_map(|&(sl, idx)| (sl == slot).then_some(idx))?;
+        self.row_paths.get(global_idx).map(String::as_str)
     }
 
     /// Update one row's status line in place: a download tick does not
@@ -740,7 +872,7 @@ impl JianguoyunShelfUi {
 
     /// Swipe pages the list. Returns true when handled.
     pub fn handle_swipe(&mut self, t: &mut Tree, dir: Direction) -> bool {
-        if self.list == NodeId(0) {
+        if self.list == NodeId(0) || self.alpha_open {
             return false;
         }
         let (page, _) = t.page(self.list);
@@ -975,5 +1107,139 @@ mod tests {
             assert!(shelf.handle(&mut ui.tree, action::PREV_PAGE));
             assert_eq!(ui.tree.page(shelf.list).0, 0);
         });
+    }
+
+    #[test]
+    fn reading_status_is_rendered_accurately_and_downloaded_never_defaults_to_finished() {
+        with_language("zh", || {
+            let mut downloaded_unread = book("Books/new.epub", "New");
+            downloaded_unread.download = JianguoyunDownloadState::Downloaded;
+            let meta = book_meta(&downloaded_unread);
+            assert!(meta.contains(tr(Msg::LibraryDetailsNotStarted)), "{meta}");
+            assert!(meta.contains(tr(Msg::JianguoyunDownloaded)), "{meta}");
+            assert!(!meta.contains(tr(Msg::LibraryBookFinished)), "{meta}");
+
+            let mut reading = book("Books/read.epub", "Read");
+            reading.download = JianguoyunDownloadState::Downloaded;
+            reading.reading = Some(JianguoyunReadingStatus::Reading { percent: 42 });
+            let meta = book_meta(&reading);
+            assert!(meta.contains("42%"), "{meta}");
+            assert!(!meta.contains(tr(Msg::LibraryBookFinished)), "{meta}");
+
+            let mut finished = book("Books/done.epub", "Done");
+            finished.download = JianguoyunDownloadState::Downloaded;
+            finished.reading = Some(JianguoyunReadingStatus::Finished);
+            let meta = book_meta(&finished);
+            assert!(meta.contains(tr(Msg::LibraryBookFinished)), "{meta}");
+
+            let mut cloud_only = book("Books/cloud.epub", "Cloud");
+            cloud_only.reading = Some(JianguoyunReadingStatus::Reading { percent: 15 });
+            let meta = book_meta(&cloud_only);
+            assert!(meta.contains("15%"), "{meta}");
+            assert!(meta.contains(tr(Msg::JianguoyunNotDownloaded)), "{meta}");
+        });
+    }
+
+    #[test]
+    fn jianguoyun_shelf_exposes_search_and_alpha_index_filtering() {
+        let entries = vec![
+            book("Books/hongloumeng.epub", "红楼梦"),
+            book("Books/santi.epub", "三体"),
+            JianguoyunEntry::folder("Books/History", "历史"),
+        ];
+        let mut text = TextEngine::new(Fonts::embedded());
+        let styles = Styles::new(FamilyId(0));
+        let (tree, mut shelf) = JianguoyunShelfView::build_for_width_with_options(
+            &mut text,
+            &styles,
+            &view(&entries, true),
+            SCREEN_WIDTH,
+            ChannelVisibility::default(),
+            Some('H'),
+        );
+        let mut ui = Ui::new(tree, text, SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32);
+        ui.layout();
+        assert_eq!(shelf.rows.len(), 1);
+        let actions: Vec<ActionId> = (0..ui.tree.len())
+            .map(|n| NodeId(n as u32))
+            .filter_map(|n| ui.tree.node(n).action)
+            .collect();
+        assert!(actions.contains(&action::SEARCH));
+        assert!(actions.contains(&action::ALPHA_OPEN));
+        shelf.set_alpha_open(&mut ui.tree, true);
+        assert!(shelf.alpha_open);
+        shelf.set_alpha_open(&mut ui.tree, false);
+        assert!(!shelf.alpha_open);
+    }
+
+    #[test]
+    fn paginated_action_ids_never_collide_beyond_10k_entries() {
+        let mut t = Tree::new();
+        let styles = Styles::new(FamilyId(0));
+        let folder = JianguoyunEntry::folder("Books/Dir", "Dir");
+        let not_dl = book("Books/a.epub", "A");
+        let mut downloading = book("Books/b.epub", "B");
+        downloading.download = JianguoyunDownloadState::Downloading { percent: 50 };
+        let mut downloaded = book("Books/c.epub", "C");
+        downloaded.download = JianguoyunDownloadState::Downloaded;
+
+        for row in [10_000usize, 10_050] {
+            let slot = (row % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+            let collect_new = |t: &Tree, before: usize| -> Vec<ActionId> {
+                (before..t.len())
+                    .filter_map(|n| t.node(NodeId(n as u32)).action)
+                    .collect()
+            };
+
+            let b = t.len();
+            let _ = download_control(&mut t, &styles, &not_dl, row);
+            assert_eq!(collect_new(&t, b), vec![action::DOWNLOAD + slot]);
+
+            let b = t.len();
+            let _ = download_control(&mut t, &styles, &downloading, row);
+            assert_eq!(collect_new(&t, b), vec![action::CANCEL + slot]);
+
+            let b = t.len();
+            let _ = download_control(&mut t, &styles, &downloaded, row);
+            assert_eq!(collect_new(&t, b), vec![action::OPEN + slot]);
+
+            let b = t.len();
+            let _ = folder_row(&mut t, &styles, &folder, row);
+            assert_eq!(collect_new(&t, b), vec![action::ENTER + slot]);
+        }
+
+        // End-to-end wrap-around past `2 * PAGE_ACTION_SLOTS` across pages.
+        let entries: Vec<JianguoyunEntry> = (0..130)
+            .map(|i| {
+                if i == 129 {
+                    JianguoyunEntry::folder("Books/Dir-129", "Dir-129")
+                } else {
+                    book(&format!("Books/{i}.epub"), &format!("Book {i}"))
+                }
+            })
+            .collect();
+        let mut text = TextEngine::new(Fonts::embedded());
+        let (tree, shelf) = JianguoyunShelfView::build(&mut text, &styles, &view(&entries, true));
+        let mut ui = Ui::new(tree, text, SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32);
+        ui.layout();
+        shelf.sync(&mut ui.tree);
+        assert_eq!(shelf.entry_at(action::DOWNLOAD), Some("Books/0.epub"));
+
+        let (_, count) = ui.tree.page(shelf.list);
+        assert!(count > 1);
+        ui.tree.set_page(shelf.list, count - 1);
+        ui.layout();
+        shelf.sync(&mut ui.tree);
+
+        let slot_128 = (128 % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+        let slot_129 = (129 % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+        assert_eq!(
+            shelf.entry_at(action::DOWNLOAD + slot_128),
+            Some("Books/128.epub")
+        );
+        assert_eq!(
+            shelf.entry_at(action::ENTER + slot_129),
+            Some("Books/Dir-129")
+        );
     }
 }

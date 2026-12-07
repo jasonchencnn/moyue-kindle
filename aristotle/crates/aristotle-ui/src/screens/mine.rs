@@ -13,9 +13,10 @@
 use super::library::{status_line, StatusLine};
 use crate::geom::{Insets, Size};
 use crate::icons::Icon;
+use crate::layout_spec::MineSpec;
 use crate::status::LoadingNodes;
 use crate::text::{Align, Paragraph, TextEngine};
-use crate::theme::{home_margin, PanelLayout, Styles, CARD, INK, INK_MID, PAPER};
+use crate::theme::{home_margin, Styles, CARD, INK, INK_MID, PAPER};
 use crate::tree::{ActionId, Cross, Feedback, Kind, Node, NodeId, Tree};
 use crate::widgets::GoalBar;
 use aristotle_i18n::{tr, trn, Msg, Plural};
@@ -130,16 +131,8 @@ pub struct MineUi {
     pub loading: LoadingNodes,
 }
 
-/// The height of the header, in reference pixels.
-const HEADER_H: i32 = 112;
-/// The height of a tile of the grid.
+/// The height of a tile of the grid, when the panel keeps the reference one.
 const TILE_H: i32 = 156;
-/// The radius of a tile of the grid.
-const TILE_R: i32 = 24;
-/// The height of the account button.
-const ACCOUNT_BTN_H: i32 = 80;
-/// The height of the buttons at the foot of the screen.
-const FOOT_BTN_H: i32 = crate::geom::MIN_TARGET;
 
 impl MineUi {
     /// Builds the "mine" screen.
@@ -162,15 +155,15 @@ impl MineUi {
         mine: &Mine,
         size: Size,
     ) -> (Tree, Self) {
-        let panel = PanelLayout::for_size(size, s.density);
+        let spec = MineSpec::for_size(size, s.density);
         let mut t = Tree::new();
         let bar = status_line(&mut t, s, &mine.status);
         let status = t.pad(Insets::new(0, home_margin(), 0, home_margin()), bar.root);
-        let header = header(&mut t, s);
+        let header = header(&mut t, s, spec);
         let header = t.pad(Insets::new(0, home_margin(), 0, home_margin()), header);
         let mut rows = Vec::new();
         let landscape = size.w > size.h;
-        let body = body(&mut t, s, mine, &mut rows, panel, landscape);
+        let body = body(&mut t, s, mine, &mut rows, spec, landscape);
         let nav = crate::nav::build(&mut t, s, crate::nav::Tab::Mine);
         let root = t.add(Node::column(0), [status, header, body, nav.root]);
         t.set_root(root);
@@ -185,7 +178,7 @@ impl MineUi {
 }
 
 /// The header: the name of the screen, and the calendar beside it.
-fn header(t: &mut Tree, s: &Styles) -> NodeId {
+fn header(t: &mut Tree, s: &Styles, spec: &MineSpec) -> NodeId {
     let title = t.label(
         tr(Msg::MineTitle),
         s.font_lg().bold().line_height(1.2).tracking(4.0),
@@ -203,7 +196,7 @@ fn header(t: &mut Tree, s: &Styles) -> NodeId {
     );
     let fill = t.spacer(1);
     let row = t.add(Node::row(0).cross(Cross::Center), [title, fill, link]);
-    t.fixed(None, Some(HEADER_H), Some(row))
+    t.fixed(None, Some(spec.header_h), Some(row))
 }
 
 /// Everything between the header and the navigation bar.
@@ -212,7 +205,7 @@ fn body(
     s: &Styles,
     mine: &Mine,
     rows: &mut Vec<NodeId>,
-    panel: PanelLayout,
+    spec: &MineSpec,
     landscape: bool,
 ) -> NodeId {
     if landscape {
@@ -220,16 +213,23 @@ fn body(
         // body into two columns so the entry list (including Settings) never
         // gets clipped off the bottom.
         let left_parts = vec![
-            account_card(t, s, &mine.account),
+            account_card(t, s, &mine.account, spec),
             t.gap(0, 14),
             stats_title(t, s),
             t.gap(0, 6),
-            grid(t, s, &mine.stats, PanelLayout::Compact),
+            grid(
+                t,
+                s,
+                &mine.stats,
+                spec.stats_columns,
+                spec.tile_h.min(120),
+                spec,
+            ),
             t.gap(0, 12),
-            streak_row(t, s, &mine.streak),
+            streak_row(t, s, &mine.streak, spec),
         ];
         let left_col = t.add(Node::column(0).flex(1), left_parts);
-        let right_list = entry_list_landscape(t, s, &mine.entries, rows);
+        let right_list = entry_list_landscape(t, s, &mine.entries, rows, spec);
         let right_col = t.add(Node::column(0).flex(1), [right_list]);
         let columns = t.add(
             Node::row(24).cross(Cross::Start).flex(1),
@@ -241,27 +241,32 @@ fn body(
         let col = t.pad(Insets::new(16, home_margin(), 16, home_margin()), col);
         return t.add(Node::column(0).flex(1), [col]);
     }
-    let section_gap = if panel == PanelLayout::Compact { 8 } else { 28 };
+    let section_gap = spec.section_gap;
+    let gap = |t: &mut Tree| t.gap(0, section_gap);
+    let weighted = |t: &mut Tree| t.gap(0, i32::from(spec.section_weight));
     let mut parts = vec![
-        account_card(t, s, &mine.account),
-        t.gap(0, section_gap),
+        account_card(t, s, &mine.account, spec),
+        weighted(t),
         stats_title(t, s),
         // 6 px: the stats heading is 64 px (8 more than before) so the grid
         // below stays where it was.
         t.gap(0, 6),
-        grid(t, s, &mine.stats, panel),
+        grid(t, s, &mine.stats, spec.stats_columns, spec.tile_h, spec),
         t.gap(0, 14),
-        streak_row(t, s, &mine.streak),
-        t.gap(0, section_gap),
+        streak_row(t, s, &mine.streak, spec),
+        weighted(t),
     ];
-    parts.push(entry_list(t, s, &mine.entries, rows, panel));
-    if panel == PanelLayout::Large {
-        parts.push(t.spacer(1));
+    if !spec.fill_entries {
+        parts.push(gap(t));
     }
-    parts.push(t.gap(0, 24));
+    parts.push(entry_list(t, s, &mine.entries, rows, spec));
+    parts.push(t.gap(0, spec.foot_gap));
     parts.push(foot(t, s));
-    let col = t.add(Node::column(0), parts);
-    let padding = if panel == PanelLayout::Compact { 8 } else { 28 };
+    let mut col = t.add(Node::column(0), parts);
+    if spec.fill_entries {
+        col = t.add(Node::column(0).flex(1), [col]);
+    }
+    let padding = spec.body_pad;
     let col = t.pad(
         Insets::new(padding, home_margin(), padding, home_margin()),
         col,
@@ -271,7 +276,7 @@ fn body(
 
 /// The account card: the avatar, the name, the state of the sync, and the
 /// button that starts it.
-fn account_card(t: &mut Tree, s: &Styles, account: &Account) -> NodeId {
+fn account_card(t: &mut Tree, s: &Styles, account: &Account, spec: &MineSpec) -> NodeId {
     let glyph = t.icon(Icon::User, 52, PAPER);
     let glyph = t.align(0.5, 0.5, glyph);
     let avatar = t.add(
@@ -305,7 +310,7 @@ fn account_card(t: &mut Tree, s: &Styles, account: &Account) -> NodeId {
     let content = t.add(Node::row(10).cross(Cross::Center), [glyph, label]);
     let content = t.pad(Insets::new(0, 28, 0, 28), content);
     let sync = t.add(
-        Node::new(Kind::MinSize(Size::new(0, ACCOUNT_BTN_H)))
+        Node::new(Kind::MinSize(Size::new(0, spec.account_btn_h)))
             .bg(INK)
             .border(0, INK, 20)
             .action(action::ACCOUNT),
@@ -313,8 +318,9 @@ fn account_card(t: &mut Tree, s: &Styles, account: &Account) -> NodeId {
     );
 
     let row = t.add(Node::row(24).cross(Cross::Center), [avatar, words, sync]);
+    let pad_y = ((spec.account_h - 88) / 2).max(8);
     t.add(
-        Node::new(Kind::Padding(Insets::new(24, 32, 24, 32)))
+        Node::new(Kind::Padding(Insets::new(pad_y, 32, pad_y, 32)))
             .bg(CARD)
             .border(0, CARD, 32),
         [row],
@@ -346,14 +352,17 @@ fn stats_title(t: &mut Tree, s: &Styles) -> NodeId {
     t.fixed(None, Some(64), Some(row))
 }
 
-/// The four figures of the reading, two by two.
-fn grid(t: &mut Tree, s: &Styles, stats: &Stats, panel: PanelLayout) -> NodeId {
-    let tile_h = if panel == PanelLayout::Compact {
-        120
-    } else {
-        TILE_H
-    };
-    let today = today_tile(t, s, stats, 1, tile_h);
+/// The figures of the reading: four tiles, in one row on the 10-inch panel
+/// and two by two elsewhere.
+fn grid(
+    t: &mut Tree,
+    s: &Styles,
+    stats: &Stats,
+    columns: usize,
+    tile_h: i32,
+    spec: &MineSpec,
+) -> NodeId {
+    let today = today_tile(t, s, stats, 1, tile_h, spec);
     let week = tile(
         t,
         s,
@@ -362,6 +371,7 @@ fn grid(t: &mut Tree, s: &Styles, stats: &Stats, panel: PanelLayout) -> NodeId {
         tr(Msg::MineHours),
         1,
         tile_h,
+        spec,
     );
     let total = tile(
         t,
@@ -371,6 +381,7 @@ fn grid(t: &mut Tree, s: &Styles, stats: &Stats, panel: PanelLayout) -> NodeId {
         tr(Msg::MineHours),
         1,
         tile_h,
+        spec,
     );
     let finished = tile(
         t,
@@ -380,28 +391,32 @@ fn grid(t: &mut Tree, s: &Styles, stats: &Stats, panel: PanelLayout) -> NodeId {
         tr(Msg::MineBooks),
         1,
         tile_h,
+        spec,
     );
-    if panel == PanelLayout::Large {
+    if columns >= 4 {
         return t.add(
-            Node::row(20).cross(Cross::Start),
+            Node::row(spec.tile_gap).cross(Cross::Start),
             [today, week, total, finished],
         );
     }
-    let first = t.add(Node::row(20).cross(Cross::Start), [today, week]);
-    let second = t.add(Node::row(20).cross(Cross::Start), [total, finished]);
-    t.add(
-        Node::column(if panel == PanelLayout::Compact {
-            12
-        } else {
-            20
-        }),
-        [first, second],
-    )
+    let first = t.add(Node::row(spec.tile_gap).cross(Cross::Start), [today, week]);
+    let second = t.add(
+        Node::row(spec.tile_gap).cross(Cross::Start),
+        [total, finished],
+    );
+    t.add(Node::column(spec.tile_row_gap), [first, second])
 }
 
 /// The tile of the minutes read today, with the bar of the goal under the
 /// figure.
-fn today_tile(t: &mut Tree, s: &Styles, stats: &Stats, flex: u16, tile_h: i32) -> NodeId {
+fn today_tile(
+    t: &mut Tree,
+    s: &Styles,
+    stats: &Stats,
+    flex: u16,
+    tile_h: i32,
+    spec: &MineSpec,
+) -> NodeId {
     let label = t.label(
         tr(Msg::MineToday),
         s.font_xs().gray(INK_MID).line_height(1.2),
@@ -422,28 +437,21 @@ fn today_tile(t: &mut Tree, s: &Styles, stats: &Stats, flex: u16, tile_h: i32) -
     );
     let fill = t.spacer(1);
     let col = t.add(Node::column(0), [label, fill, block]);
-    let col = t.pad(
-        Insets::new(
-            if tile_h < TILE_H { 6 } else { 20 },
-            24,
-            if tile_h < TILE_H { 6 } else { 20 },
-            24,
-        ),
-        col,
-    );
+    let col = t.pad(Insets::new(spec.tile_pad, 24, spec.tile_pad, 24), col);
     t.add(
         Node::new(Kind::Fixed {
             w: None,
             h: Some(tile_h),
         })
         .bg(CARD)
-        .border(0, CARD, TILE_R)
+        .border(0, CARD, 24)
         .flex(flex),
         [col],
     )
 }
 
 /// A tile of the grid: a label on top, a figure at the foot.
+#[allow(clippy::too_many_arguments)]
 fn tile(
     t: &mut Tree,
     s: &Styles,
@@ -452,6 +460,7 @@ fn tile(
     unit: &str,
     flex: u16,
     tile_h: i32,
+    spec: &MineSpec,
 ) -> NodeId {
     let label = t.label(label, s.font_xs().gray(INK_MID).line_height(1.2));
     let number = t.label(value, s.font_md().bold().line_height(1.1));
@@ -459,29 +468,21 @@ fn tile(
     let figures = t.add(Node::row(10).cross(Cross::End), [number, unit]);
     let fill = t.spacer(1);
     let col = t.add(Node::column(0), [label, fill, figures]);
-    let col = t.pad(
-        Insets::new(
-            if tile_h < TILE_H { 12 } else { 20 },
-            24,
-            if tile_h < TILE_H { 12 } else { 20 },
-            24,
-        ),
-        col,
-    );
+    let col = t.pad(Insets::new(spec.tile_pad, 24, spec.tile_pad, 24), col);
     t.add(
         Node::new(Kind::Fixed {
             w: None,
             h: Some(tile_h),
         })
         .bg(CARD)
-        .border(0, CARD, TILE_R)
+        .border(0, CARD, 24)
         .flex(flex),
         [col],
     )
 }
 
 /// The streak: the days read in a row, and the last seven days.
-fn streak_row(t: &mut Tree, s: &Styles, streak: &Streak) -> NodeId {
+fn streak_row(t: &mut Tree, s: &Styles, streak: &Streak, spec: &MineSpec) -> NodeId {
     let label = t.label(
         tr(Msg::MineStreak),
         s.font_xs().gray(INK_MID).line_height(1.2),
@@ -524,9 +525,14 @@ fn streak_row(t: &mut Tree, s: &Styles, streak: &Streak) -> NodeId {
 
     let row = t.add(Node::row(16).cross(Cross::Center), [label, figures, dots]);
     t.add(
-        Node::new(Kind::Padding(Insets::new(18, 24, 18, 24)))
-            .bg(CARD)
-            .border(0, CARD, 24),
+        Node::new(Kind::Padding(Insets::new(
+            spec.streak_pad,
+            24,
+            spec.streak_pad,
+            24,
+        )))
+        .bg(CARD)
+        .border(0, CARD, 24),
         [row],
     )
 }
@@ -537,6 +543,7 @@ fn entry_list_landscape(
     s: &Styles,
     entries: &Entries,
     rows: &mut Vec<NodeId>,
+    spec: &MineSpec,
 ) -> NodeId {
     let marks = format!(
         "{} · {}",
@@ -561,9 +568,14 @@ fn entry_list_landscape(
     }
     let col = t.add(Node::column(0), list);
     t.add(
-        Node::new(Kind::Padding(Insets::new(8, 24, 8, 24)))
-            .bg(CARD)
-            .border(0, CARD, 28),
+        Node::new(Kind::Padding(Insets::new(
+            spec.entry_pad,
+            24,
+            spec.entry_pad,
+            24,
+        )))
+        .bg(CARD)
+        .border(0, CARD, 28),
         [col],
     )
 }
@@ -575,7 +587,7 @@ fn entry_list(
     s: &Styles,
     entries: &Entries,
     rows: &mut Vec<NodeId>,
-    panel: PanelLayout,
+    spec: &MineSpec,
 ) -> NodeId {
     let marks = format!(
         "{} · {}",
@@ -592,40 +604,38 @@ fn entry_list(
         (tr(Msg::MineAbout), Some(version), action::ABOUT),
         (tr(Msg::OtaEntry), None, action::ENTRY_OTA),
     ];
+    let full_width = spec.fill_entries;
     let mut list = Vec::new();
     for (label, value, id) in items {
-        let row = entry_row(
-            t,
-            s,
-            label,
-            value.as_deref(),
-            id,
-            panel != PanelLayout::Large,
-        );
+        let row = entry_row(t, s, label, value.as_deref(), id, !full_width);
         rows.push(row);
-        list.push(row);
+        if full_width {
+            // The rows share whatever height the body leaves, so the space
+            // above the foot is a row rather than white paper.
+            list.push(t.add(Node::new(Kind::Fixed { w: None, h: None }).flex(1), [row]));
+        } else {
+            list.push(row);
+        }
     }
-    let col = if panel != PanelLayout::Large {
+    let col = if full_width {
+        t.add(Node::column(spec.entry_gap), list)
+    } else {
         let lines: Vec<_> = list
             .chunks(2)
             .map(|cells| {
-                let row = t.add(Node::row(12), cells.iter().copied());
-                t.fixed(None, Some(crate::geom::MIN_TARGET), Some(row))
+                let row = t.add(Node::row(spec.entry_gap), cells.iter().copied());
+                let h = crate::geom::MIN_TARGET.max(spec.entry_row_h);
+                t.fixed(None, Some(h), Some(row))
             })
             .collect();
-        t.add(Node::column(12), lines)
-    } else {
-        let list: Vec<_> = list
-            .into_iter()
-            .map(|row| t.fixed(None, Some(128), Some(row)))
-            .collect();
-        t.add(Node::column(0), list)
+        t.add(Node::column(spec.entry_gap), lines)
     };
+    let pad = spec.entry_pad;
     t.add(
-        Node::new(Kind::Padding(Insets::new(8, 28, 8, 28)))
+        Node::new(Kind::Padding(Insets::new(pad, 28, pad, 28)))
             .bg(CARD)
             .border(0, CARD, 24)
-            .flex(u16::from(panel != PanelLayout::Large)),
+            .flex(1),
         [col],
     )
 }
@@ -706,7 +716,7 @@ fn outline_button(t: &mut Tree, s: &Styles, icon: Icon, label: &str, id: ActionI
     let label = t.label(label, s.font_xs());
     let content = t.add(Node::row(12).cross(Cross::Center), [glyph, label]);
     t.add(
-        Node::new(Kind::MinSize(Size::new(0, FOOT_BTN_H)))
+        Node::new(Kind::MinSize(Size::new(0, crate::geom::MIN_TARGET)))
             .border(2, INK, 20)
             .flex(1)
             .action(id)
@@ -800,7 +810,11 @@ mod tests {
         );
         let root = tree.root().unwrap();
         let header = tree.node(root).children[1];
-        assert_eq!(tree.rect(header).h, HEADER_H);
+        let spec = MineSpec::for_size(
+            Size::new(screen.width as i32, screen.height as i32),
+            screen.density,
+        );
+        assert_eq!(tree.rect(header).h, spec.header_h);
     }
 
     #[test]

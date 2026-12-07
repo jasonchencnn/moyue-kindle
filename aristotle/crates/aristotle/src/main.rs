@@ -48,10 +48,15 @@
 //! ```
 //!
 //! Run it with the stock GUI stopped: `device/app/run-aristotle.sh`.
+//! Configure public theme downloads with `ARISTOTLE_THEME_SERVICE_URL` or an
+//! HTTPS origin in `LIBRARY/theme-service-url`. Scoped networking requires
+//! the same origin in the device's `net-allow` policy.
+//!
 //! Hold the "Biblioteka" title for a second to quit. Timings go to stderr
 //! as `[perf ...]` lines; see docs/reader.md.
 
 mod bookdelete;
+mod booksource;
 mod catalogs;
 mod cloud;
 mod covers;
@@ -86,6 +91,7 @@ mod snapshot;
 mod speed;
 mod stats;
 mod sync;
+mod theme_store;
 mod transition;
 mod translate;
 mod tts;
@@ -93,6 +99,7 @@ mod turns;
 mod usb_watch;
 mod wake;
 mod weread;
+mod zlibrary;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -104,11 +111,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use aristotle_hal::bluetooth;
 use aristotle_hal::input::{monotonic_us, Input, Key, Phase as HalPhase};
 use aristotle_hal::platform::Platform;
 use aristotle_hal::power::{Battery, Frontlight, LIGHT_STEPS};
 use aristotle_hal::system;
-use aristotle_library::library::{resolve_library_destination, scan_root, ScanAdmission};
+use aristotle_library::library::{
+    resolve_library_destination, scan_root, ScanAdmission, KINDLE_STORE,
+};
 use aristotle_library::{Library, ScanOptions, Status};
 use aristotle_net::http::Client;
 use aristotle_net::ota::OtaStage;
@@ -119,7 +129,7 @@ use aristotle_render::plato_core::anyhow::{bail, format_err, Context, Error};
 use aristotle_render::style::{Style, UnderlineScope};
 use aristotle_screen::usb::{handle_usb_transition, reconcile, UsbAction, UsbEvent, UsbMode};
 use aristotle_ui::geom::{Density, Insets, Rect, Screen as ScreenProfile, Size};
-use aristotle_ui::input::{Direction, Phase, TouchEvent};
+use aristotle_ui::input::{Direction, Gesture, Phase, TouchEvent};
 use aristotle_ui::keyboard::KeyboardState;
 use aristotle_ui::nav as ui_nav;
 use aristotle_ui::screens::about as ui_about;
@@ -131,6 +141,7 @@ use aristotle_ui::screens::book_stats as ui_book_stats;
 use aristotle_ui::screens::calendar as ui_cal;
 use aristotle_ui::screens::cloud as ui_cloud;
 use aristotle_ui::screens::coming_soon as ui_soon;
+use aristotle_ui::screens::dict_settings as ui_dict_settings;
 use aristotle_ui::screens::home as ui_home;
 use aristotle_ui::screens::key_settings as keys_ui;
 use aristotle_ui::screens::library::{self as ui_lib, CoverMode, Filter, View};
@@ -138,6 +149,7 @@ use aristotle_ui::screens::marks as ui_marks;
 use aristotle_ui::screens::mine as ui_mine;
 use aristotle_ui::screens::ota as ui_ota;
 use aristotle_ui::screens::pin_lock as pin_ui;
+use aristotle_ui::screens::quick_panel::{self as quick, PowerCommand, QuickPanelState};
 use aristotle_ui::screens::quote_add as ui_quote_add;
 use aristotle_ui::screens::quotes as ui_quotes;
 use aristotle_ui::screens::reader as ui_reader;
@@ -152,6 +164,7 @@ use aristotle_ui::screens::settings::{self as set_ui, SystemView, LIGHT_PRESETS,
 use aristotle_ui::screens::sleep;
 use aristotle_ui::screens::sleep_images as ui_sleep_images;
 use aristotle_ui::screens::time_settings as time_ui;
+use aristotle_ui::screens::translate_settings as translate_set_ui;
 use aristotle_ui::screens::tts_player as tts_player_ui;
 use aristotle_ui::screens::tts_settings as tts_set_ui;
 use aristotle_ui::screens::typeset as ui_typeset;
@@ -161,13 +174,19 @@ use aristotle_ui::screens::wifi_settings as wifi_set_ui;
 use aristotle_ui::status::{Loading, LoadingNodes};
 use aristotle_ui::text::{FamilyId, FontData, Fonts, TextEngine};
 use aristotle_ui::theme::Styles;
-use aristotle_ui::tree::{Constraints, Kind, Node, NodeId, PaintCx, Refresh, Tree, Widget};
+use aristotle_ui::theme_render::{
+    PageTheme, PreparedPage, PreparedTheme, ReaderMargins, Variables as ThemeVariables,
+};
+use aristotle_ui::theme_v2::Page as ThemePage;
+use aristotle_ui::tree::{
+    ActionId, Constraints, Kind, Node, NodeId, PaintCx, Refresh, Tree, Widget,
+};
 use aristotle_ui::ui::{Ui, UiEvent};
 use aristotle_ui::widgets::{BookmarkRibbon, Slider, Steps, Toggle};
 
 use crate::custom_quotes::QuotePool;
 use crate::device::Facts;
-use crate::dict::service::Service;
+use crate::dict::service::{DictLabel, Service};
 use crate::marks::ExportPaths;
 use crate::open::{Opening, Pending};
 use crate::panel::{Content, Panel};
@@ -253,7 +272,7 @@ fn usage() -> &'static str {
      [--night-method software|hardware] [--no-scan] [--bench-open TITLE] [--open TITLE] \
      [--dict DIR]... [--index-dicts] [--test-clippings PATH] [--lang en|pl] \
      [--preview OUT BOOK] [--preview-layout OUT BOOK WIDTH HEIGHT] [--dpi DPI] \
-     [--transition prepare|restoring|watch]"
+     [--transition prepare|restoring]"
 }
 
 fn parse_args() -> Result<Args, Error> {
@@ -507,8 +526,8 @@ fn run() -> Result<u8, Error> {
     let mut app = build_app(
         &args,
         panel,
-        prefs,
-        start_dictionaries(&args),
+        prefs.clone(),
+        start_dictionaries_with(&args, &prefs),
         sleep_ctl,
         dpi,
     )?;
@@ -553,12 +572,53 @@ fn dict_dirs(args: &Args) -> Vec<PathBuf> {
     }
 }
 
-/// Find the dictionaries and start the lookup thread (and the index
-/// builder if some dictionary has no index yet).
+/// The dictionaries folder of a device that never chose one:
+/// `/mnt/us/dictionaries` on a Kindle, `<scan root>/dictionaries` elsewhere.
+fn default_dicts_dir(root: &Path) -> PathBuf {
+    if root == Path::new(KINDLE_STORE) {
+        PathBuf::from(dict::import::DEFAULT_DIR)
+    } else {
+        root.join("dictionaries")
+    }
+}
+
+/// The dictionaries folder for `root`: the reader's choice while it is
+/// still valid under the scan root, else [`default_dicts_dir`].
+fn resolved_dicts_dir(root: &Path, prefs: &Prefs) -> PathBuf {
+    prefs
+        .dictionaries_destination
+        .as_deref()
+        .and_then(|path| dict::import::resolve_dicts_destination(root, path).ok())
+        .unwrap_or_else(|| default_dicts_dir(root))
+}
+
+/// Every folder the dictionaries are loaded from: the active folder first,
+/// the platform default and then the search folders, without duplicates.
+/// Used at start-up and when the service is reloaded, so a restart finds
+/// what an import installed.
+fn all_dict_dirs(root: &Path, prefs: &Prefs, search: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = vec![resolved_dicts_dir(root, prefs)];
+    for dir in std::iter::once(default_dicts_dir(root)).chain(search.iter().cloned()) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// The dictionaries of a preview or test run, which has no preferences of
+/// its own: the platform defaults and the folders the arguments name.
 fn start_dictionaries(args: &Args) -> Service {
+    start_dictionaries_with(args, &Prefs::default())
+}
+
+/// Find the dictionaries and start the lookup thread (and the index
+/// builder if some dictionary has no index yet). `prefs` names the reader's
+/// own dictionaries folder, so a restart loads what an import installed.
+fn start_dictionaries_with(args: &Args, prefs: &Prefs) -> Service {
     let t = Instant::now();
     let s = Service::start(
-        dict_dirs(args),
+        all_dict_dirs(&scan_root(&args.root), prefs, &dict_dirs(args)),
         args.library.join("dict-index"),
         args.library.join("dictionaries.json"),
     );
@@ -678,10 +738,18 @@ fn build_app(
         .as_deref()
         .and_then(|p| fonts::resolve_fonts_destination(&scan_root(&args.root), p).ok())
         .unwrap_or_else(|| args.fonts.clone());
+    let booksource = booksource::State::load(lib.data_dir());
     let mut app = App {
         panel,
+        themes: Themes::default(),
         light,
         light_wanted: std::cell::Cell::new(light_wanted),
+        last_nonzero_light: std::cell::Cell::new(if light_wanted == 0 {
+            LIGHT_STEPS / 2
+        } else {
+            light_wanted
+        }),
+        refresh_bluetooth_input: false,
         pending_light_restore: std::cell::Cell::new(None),
         battery: Battery::open().ok(),
         mobi_cache: args.library.join("epub-cache"),
@@ -733,10 +801,13 @@ fn build_app(
         sync: sync::SyncState::default(),
         readest: readest::ReadestState::new(),
         cloud: cloud::CloudState::default(),
+        booksource,
+        zlibrary: zlibrary::State::default(),
         jianguoyun: jianguoyun::JianguoyunState::default(),
         weread: weread::WereadState::new(),
         catalogs: catalogs::CatalogState::default(),
         fonts_dir: initial_fonts_dir,
+        dict_search_dirs: dict_dirs(args),
         font_faces: HashMap::new(),
         device_caps: device_settings::DeviceCaps::detect(),
         reboot_armed: false,
@@ -763,6 +834,9 @@ fn build_app(
         covers_fill: None,
         covers_fill_started: false,
         covers_pending: 0,
+        wifi_status: Default::default(),
+        wifi_refresh_at: Instant::now() + WIFI_STATUS_POLL,
+        reader_wifi_needs_redraw: false,
         wifi: None,
         wifi_firewall: None,
         wifi_back: SoonBack::Mine,
@@ -784,9 +858,15 @@ fn build_app(
     app.load_font();
     app.apply_night();
     aristotle_ui::status::set_show_battery_pct(app.prefs.show_battery_pct);
+    aristotle_ui::status::set_wifi_badge(app.wifi_status.badge());
+    refresh_wifi_status();
     app.apply_orientation(aristotle_screen::Orientation::from_index(
         app.prefs.orientation,
     ));
+    const THEMES_PUBLIC_ENABLED: bool = false;
+    if THEMES_PUBLIC_ENABLED {
+        app.restore_themes();
+    }
     // If an app passcode (PIN) is configured, lock at startup before showing
     // the library or home screen.
     if app.prefs.app_pin_hash.is_some() {
@@ -813,6 +893,7 @@ fn build_app(
 /// A Plato page shown as the reader screen's background.
 struct PageView {
     page: Rc<Page>,
+    chrome: Option<Rc<ReaderMargins>>,
 }
 
 impl Widget for PageView {
@@ -824,6 +905,9 @@ impl Widget for PageView {
         let p = &self.page;
         cx.painter
             .blit_gray(r.x, r.y, p.width, p.height, p.stride, &p.data);
+        if let Some(chrome) = &self.chrome {
+            chrome.paint(cx.painter);
+        }
         // As panel::night_page does for pages sent directly.
         if NIGHT.with(Cell::get) {
             for b in &p.images {
@@ -946,6 +1030,26 @@ struct TtsPlayerState {
     error: Option<String>,
 }
 
+/// Which shelf opened the unified search screen.
+enum SearchSource {
+    Local {
+        book_ids: Vec<String>,
+    },
+    Readest {
+        hashes: Vec<String>,
+    },
+    WeRead {
+        book_ids: Vec<String>,
+    },
+    Jianguoyun {
+        /// `(remote_rel_path, is_dir)` matching the order of `books`.
+        entries: Vec<(String, bool)>,
+    },
+    BookSource {
+        source_urls: Vec<String>,
+    },
+}
+
 enum Screen {
     /// The first section: the book being read and the books opened lately.
     Home {
@@ -992,6 +1096,7 @@ enum Screen {
         ids: Option<set_ui::Settings>,
         page: usize,
     },
+    Themes(ThemeScreen),
     /// Reader top & bottom bars customization screen.
     ReaderBars {
         ids: bars_ui::ReaderBarsUi,
@@ -1068,17 +1173,52 @@ enum Screen {
         /// The settings page the way back leads to.
         settings_page: usize,
     },
-    /// Library search screen.
+    /// Unified library search screen (local, Readest, WeRead, Nutstore).
     Search {
         view: ui_search::SearchUi,
         books: Vec<ui_lib::Book>,
-        book_ids: Vec<String>,
+        source: SearchSource,
+        placeholder: Option<String>,
+    },
+    /// Create or rename a local custom shelf using the on-screen keyboard.
+    ShelfNameEdit {
+        editor: ui_lib::ShelfNameEditor,
+    },
+    /// Batch-select local books to include in a custom shelf.
+    ShelfBooksManage {
+        shelf_id: String,
+        shelf_name: String,
+        choices: Vec<ui_lib::ShelfBookChoice>,
+        alpha_filter: Option<char>,
+        view: ui_lib::ShelfBooksUi,
     },
     /// Local library scan screen (empty library guide, active progress, or summary report).
     Scan {
         state: ui_scan::ScanState,
         #[allow(dead_code)]
         view: ui_scan::ScanUi,
+    },
+    /// The dictionary manager: the dictionaries folder, the local scan and
+    /// the installed dictionaries with the default choice.
+    DictSettings {
+        view: ui_dict_settings::DictSettingsUi,
+        /// The settings page the way back leads to.
+        settings_page: usize,
+    },
+    /// The large-model translation settings: the supplier, the address and
+    /// the key of the reader's own service, the model and the language.
+    TranslateSettings {
+        ids: translate_set_ui::TranslateSettingsUi,
+        /// The dictionary manager page the way back leads to.
+        settings_page: usize,
+        /// The field the inline keyboard is editing, if any.
+        editor: Option<translate_set_ui::FieldEditor>,
+        /// The address the phone's form is served at, while its QR panel is
+        /// open.
+        qr_url: Option<String>,
+        /// The line under the title: why the QR panel did not start, or
+        /// what the last change did.
+        qr_error: Option<String>,
     },
     /// "My highlights and notes": the library-wide list, newest first.
     Marks {
@@ -1128,6 +1268,10 @@ enum Screen {
     JianguoyunShelf(Box<aristotle_ui::screens::jianguoyun_shelf::JianguoyunShelfUi>),
     /// The Nutstore (Jianguoyun) WebDAV account setup screen.
     JianguoyunLogin,
+    /// Cloud BookSource shelf.
+    BookSource,
+    /// Built-in Z-Library login, search and download screen.
+    ZLibrary,
     /// The software update: what the device has, what the server has, and
     /// the way from one to the other.
     Ota {
@@ -1151,6 +1295,8 @@ enum SoonBack {
     SleepImages { page: usize },
     /// The scan screen (empty library guide).
     Scan,
+    /// The dictionary manager, on the settings page its entry sits on.
+    DictSettings { settings_page: usize },
     /// The quotation library.
     #[allow(dead_code)]
     Quotes,
@@ -1251,6 +1397,8 @@ struct BookActions {
     step: ActionStep,
     /// The sheet's nodes.
     sheet: ActionsSheet,
+    /// Zero-based page of the custom-shelf picker step.
+    shelves_page: usize,
 }
 
 /// The clock card's words, from the local time.
@@ -1313,9 +1461,20 @@ struct StartupWatch {
     repairs: u8,
 }
 
-/// Completion messages sent by the background Bluetooth scan / pairing thread.
+/// Completion messages sent by a background Bluetooth operation.
 enum BluetoothWorkerMsg {
-    ScanDone(Vec<aristotle_hal::bluetooth::BluetoothDevice>),
+    SettingsDone {
+        status: bluetooth::BluetoothStatus,
+        devices: Vec<bluetooth::BluetoothDevice>,
+        error: Option<std::io::Error>,
+        reset_page: bool,
+    },
+    QuickPoweredOn,
+    QuickDone {
+        status: bluetooth::BluetoothStatus,
+        devices: Vec<bluetooth::BluetoothDevice>,
+        error: Option<std::io::Error>,
+    },
     PairDone {
         name: String,
         outcome: aristotle_hal::bluetooth::PairOutcome,
@@ -1323,8 +1482,167 @@ enum BluetoothWorkerMsg {
     },
 }
 
+fn run_quick_bluetooth(
+    on: bool,
+    tx: wake::Sender<BluetoothWorkerMsg>,
+    set_powered: impl FnOnce(bool) -> std::io::Result<()>,
+    auto_connect: impl FnOnce() -> Option<std::io::Result<bluetooth::BluetoothDevice>>,
+    read_status: impl FnOnce() -> (bluetooth::BluetoothStatus, Vec<bluetooth::BluetoothDevice>),
+) {
+    let result = set_powered(on);
+    if on && result.is_ok() {
+        let _ = tx.send(BluetoothWorkerMsg::QuickPoweredOn);
+        if let Some(Err(error)) = auto_connect() {
+            eprintln!("aristotle: quick panel Bluetooth reconnect: {error}");
+        }
+    }
+    let (status, devices) = read_status();
+    let _ = tx.send(BluetoothWorkerMsg::QuickDone {
+        status,
+        devices,
+        error: result.err(),
+    });
+}
+
+mod theme_action {
+    use aristotle_ui::tree::ActionId;
+
+    pub const SETTINGS_ENTRY: ActionId = 71_001;
+    pub const BACK: ActionId = 71_002;
+    pub const FETCH: ActionId = 71_003;
+    pub const RESET: ActionId = 71_004;
+    pub const ALL: ActionId = 71_005;
+    pub const HOME: ActionId = 71_006;
+    pub const QUICK: ActionId = 71_007;
+    pub const PREV: ActionId = 71_008;
+    pub const NEXT: ActionId = 71_009;
+    pub const LIBRARY: ActionId = 71_010;
+    pub const READER: ActionId = 71_011;
+    pub const LOCAL: ActionId = 71_020;
+}
+
+enum ThemeMenu {
+    List(usize),
+    Apply(String),
+    Code(pin_ui::NumericCode),
+    Download {
+        code: String,
+        result: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    },
+}
+
+struct ThemeScreen {
+    settings_page: usize,
+    menu: ThemeMenu,
+    message: String,
+}
+
+#[derive(Default)]
+struct ActiveThemes {
+    selection: theme_store::Selection,
+    pages: [Option<Rc<PreparedTheme>>; ThemePage::ALL.len()],
+}
+
+#[derive(Default)]
+struct Themes {
+    store: Option<theme_store::ThemeStore>,
+    active: ActiveThemes,
+    variables: ThemeVariables,
+    library_layout: Option<ui_lib::LibraryLayout>,
+    reader_chrome: Option<ReaderChrome>,
+}
+
+impl Themes {
+    fn store(&self) -> std::io::Result<&theme_store::ThemeStore> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("local theme storage is unavailable"))
+    }
+
+    fn page(&self, page: ThemePage, screen: ScreenProfile) -> Option<Rc<PreparedPage>> {
+        self.active.pages[page as usize]
+            .as_ref()?
+            .page(page, screen)
+    }
+
+    fn has_pages(&self) -> bool {
+        self.active.pages.iter().any(Option::is_some)
+    }
+}
+
+fn prepare_theme(
+    package: &aristotle_ui::theme_v2::ThemePackageV2,
+    dir: &Path,
+    screen: ScreenProfile,
+    styles: &Styles,
+    text: &mut TextEngine,
+) -> std::io::Result<Rc<PreparedTheme>> {
+    let prepared = PreparedTheme::prepare(package, screen, styles, text, |asset| {
+        theme_store::load_asset(dir, asset)
+    })?;
+    prepared.preflight(styles, text)?;
+    Ok(Rc::new(prepared))
+}
+
+fn format_work_code(id: &str) -> String {
+    if id.len() == 6 && id.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{}-{}", &id[..3], &id[3..])
+    } else {
+        id.to_owned()
+    }
+}
+
+fn theme_button(tree: &mut Tree, styles: &Styles, title: &str, action: ActionId) -> NodeId {
+    let label = tree.label(title, styles.font_xs());
+    tree.button(
+        Node::plain().border(2, aristotle_ui::theme::INK, 12),
+        label,
+        action,
+    )
+}
+
+struct ReaderChrome {
+    theme: PageTheme,
+    margins: [i32; 2],
+    paint: Rc<ReaderMargins>,
+}
+
+/// Draws theme chrome on a copy of the rendered page for the normal bitmap
+/// turn path. The cached engine page and reading snapshots stay unmodified.
+fn show_reader_page(
+    panel: &mut Panel,
+    chrome: Option<&ReaderChrome>,
+    page: &Page,
+    flash: bool,
+    label: &str,
+) -> std::io::Result<Duration> {
+    let Some(chrome) = chrome.filter(|chrome| {
+        !chrome.paint.is_empty() && chrome.theme.page.fits(page.width, page.height)
+    }) else {
+        return panel.show_page(page, flash, label);
+    };
+
+    let mut canvas = aristotle_ui::canvas::Canvas {
+        width: page.width,
+        height: page.height,
+        stride: page.stride as u32,
+        pixels: page.data.clone(),
+    };
+    let bounds = canvas.bounds();
+    chrome
+        .paint
+        .paint(&mut aristotle_ui::canvas::Painter::new(&mut canvas, bounds));
+    let page = Page {
+        data: canvas.pixels,
+        images: page.images.clone(),
+        ..*page
+    };
+    panel.show_page(&page, flash, label)
+}
+
 struct App {
     panel: Panel,
+    themes: Themes,
     light: Option<Frontlight>,
     /// The frontlight step the reader chose. Sleep switches the light off
     /// and wake restores this, not a step read back from the hardware:
@@ -1332,6 +1650,8 @@ struct App {
     /// a read then returns a partly dimmed step, and repeated presses of
     /// the power button ratcheted the light down to off (H-008).
     light_wanted: std::cell::Cell<u32>,
+    last_nonzero_light: std::cell::Cell<u32>,
+    refresh_bluetooth_input: bool,
     /// Temporarily dimmed frontlight during a flashing night refresh: `(restore_at, saved_step)`.
     pending_light_restore: std::cell::Cell<Option<(Instant, u32)>>,
     battery: Option<Battery>,
@@ -1391,7 +1711,7 @@ struct App {
     scan_return: Option<SoonBack>,
     /// Whether Wi-Fi was enabled before sleep (for `sleep_wifi_off` restore).
     wifi_was_on_before_sleep: bool,
-    /// Active background worker for Bluetooth scan / interactive PIN pairing.
+    /// Active background worker for Bluetooth power, reconnect, scan or pairing.
     bt_worker: Option<std::sync::mpsc::Receiver<BluetoothWorkerMsg>>,
     time_sync: device_settings::TimeSyncState,
     /// The quotation the home screen shows: the one of the day, or the
@@ -1444,12 +1764,18 @@ struct App {
     /// The cloud shelf's book list and download (cloud.rs).
     cloud: cloud::CloudState,
     jianguoyun: jianguoyun::JianguoyunState,
+    booksource: booksource::State,
+    zlibrary: zlibrary::State,
     /// The WeRead account, sign-in and shelf (weread.rs).
     weread: weread::WereadState,
     /// The catalog screens' requests (catalogs.rs).
     catalogs: catalogs::CatalogState,
     /// The user's fonts folder (fonts.rs).
     fonts_dir: PathBuf,
+    /// Where dictionaries are looked for besides the active dictionaries
+    /// folder: `--dict` on the command line, or the platform defaults plus
+    /// the bundled `data/dicts` directory.
+    dict_search_dirs: Vec<PathBuf>,
     /// UI families made for showing font names, by regular face file.
     font_faces: HashMap<PathBuf, FamilyId>,
     exit_target: launcher::Target,
@@ -1485,6 +1811,10 @@ struct App {
     covers_fill_started: bool,
     /// Covers applied since the index was last written.
     covers_pending: usize,
+    /// The Wi-Fi snapshot shared by settings and both kinds of status bar.
+    wifi_status: aristotle_hal::wifi::WifiStatus,
+    wifi_refresh_at: Instant,
+    reader_wifi_needs_redraw: bool,
     /// The Wi-Fi transfer service, while its page is open.
     wifi: Option<transfer::Service>,
     /// The rule that lets a browser in, while the service runs.
@@ -1528,18 +1858,26 @@ enum ScanDone {
         aristotle_library::ScanReport,
         aristotle_library::index::Index,
     ),
+    /// A dictionary scan: the StarDict sets found, for the review list.
+    Dicts(Vec<dict::import::DiscoveredDict>),
     /// An import: what was copied, after the originals were cleaned up,
-    /// plus how many font files were migrated into the designated fonts folder.
-    Import(aristotle_library::transfer::PreparedBatch, usize),
+    /// plus how many font files and dictionaries were moved into their
+    /// designated folders.
+    Import {
+        batch: aristotle_library::transfer::PreparedBatch,
+        fonts: usize,
+        dicts: usize,
+    },
 }
 
-/// What a local scan session looks for: books only (from the library) or
-/// fonts only (from the add-font flow).
+/// What a local scan session looks for: books (from the library), fonts
+/// (from the add-font flow) or dictionaries (from the dictionary manager).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ScanKind {
     #[default]
     Books,
     Fonts,
+    Dictionaries,
 }
 
 /// What a scan worker does.
@@ -1550,8 +1888,12 @@ enum ScanPurpose {
     /// new books; everything else waits for the reader's review.
     Background { admit: Vec<String> },
     /// A manual scan: find books in the chosen sources and stage them, with
-    /// no change to the library.
-    Review { sources: Vec<PathBuf> },
+    /// no change to the library. With a dictionaries destination the scan
+    /// finds StarDict sets instead of books, and stages them for the review.
+    Review {
+        sources: Vec<PathBuf>,
+        dicts: Option<PathBuf>,
+    },
     /// An explicit import: add the checked new books, then copy every checked
     /// book into the physical library folder and remove its original only
     /// after the index was saved, and migrate any checked font files into the
@@ -1563,6 +1905,12 @@ enum ScanPurpose {
         destination: PathBuf,
         font_paths: Vec<String>,
         fonts_destination: PathBuf,
+        /// The `.ifo` files (relative to the scan root) of the checked
+        /// dictionaries, moved or copied as complete StarDict sets.
+        dict_paths: Vec<String>,
+        dicts_destination: PathBuf,
+        /// When true, copy files into the destination without deleting originals.
+        keep_originals: bool,
     },
 }
 
@@ -1615,7 +1963,13 @@ fn run_scan_worker(
             let report = lib.scan(root, &options).map_err(|e| e.to_string())?;
             Ok(ScanDone::Report(report, lib.index().clone()))
         }
-        ScanPurpose::Review { sources } => {
+        ScanPurpose::Review { sources, dicts } => {
+            // A dictionary scan walks the chosen sources here, off the UI
+            // thread, and reads no book: the review only needs the sets.
+            if let Some(destination) = dicts {
+                let found = dict::import::discover_dicts_in_sources(root, sources, destination);
+                return Ok(ScanDone::Dicts(found));
+            }
             // Discovery only: no parsing, no covers, no books added.
             let options = ScanOptions {
                 admission: ScanAdmission::Staged,
@@ -1634,6 +1988,9 @@ fn run_scan_worker(
             destination,
             font_paths,
             fonts_destination,
+            dict_paths,
+            dicts_destination,
+            keep_originals,
         } => {
             let mut records = Vec::new();
             let mut missing: Vec<(String, String)> = Vec::new();
@@ -1648,13 +2005,14 @@ fn run_scan_worker(
                     .scan_sources(root, sources, &options)
                     .map_err(|e| e.to_string())?;
                 if report.cancelled {
-                    return Ok(ScanDone::Import(
-                        aristotle_library::transfer::PreparedBatch {
+                    return Ok(ScanDone::Import {
+                        batch: aristotle_library::transfer::PreparedBatch {
                             cancelled: true,
                             ..Default::default()
                         },
-                        0,
-                    ));
+                        fonts: 0,
+                        dicts: 0,
+                    });
                 }
                 let mut seen = HashSet::new();
                 for path in new_paths {
@@ -1687,7 +2045,7 @@ fn run_scan_worker(
             }
             // Release the scan snapshot before the file-copy phase.
             drop(lib);
-            let total = records.len() + font_paths.len();
+            let total = records.len() + font_paths.len() + dict_paths.len();
             let mut result = aristotle_library::transfer::PreparedBatch {
                 errors: missing,
                 ..Default::default()
@@ -1770,12 +2128,16 @@ fn run_scan_worker(
                         ));
                         continue;
                     }
-                    match aristotle_library::transfer::finish(&book) {
-                        Ok(()) => result.books.push(book),
-                        Err(error) => result.errors.push((
-                            book.source.display().to_string(),
-                            format!("imported, but the original was kept: {error}"),
-                        )),
+                    if *keep_originals {
+                        result.books.push(book);
+                    } else {
+                        match aristotle_library::transfer::finish(&book) {
+                            Ok(()) => result.books.push(book),
+                            Err(error) => result.errors.push((
+                                book.source.display().to_string(),
+                                format!("imported, but the original was kept: {error}"),
+                            )),
+                        }
                     }
                 }
                 let _ = tx.send(ScanMsg::ImportProgress { done: end, total });
@@ -1794,15 +2156,44 @@ fn run_scan_worker(
                     done: records.len() + idx,
                     total,
                 });
-                match fonts::migrate_font(root, rel, fonts_destination) {
+                let font_res = if *keep_originals {
+                    fonts::copy_font(root, rel, fonts_destination)
+                } else {
+                    fonts::migrate_font(root, rel, fonts_destination)
+                };
+                match font_res {
                     Ok(_) => migrated_fonts += 1,
                     Err(error) => result.errors.push((rel.clone(), error.to_string())),
                 }
             }
-            if !font_paths.is_empty() && !result.cancelled {
+            let mut migrated_dicts = 0usize;
+            for (idx, rel) in dict_paths.iter().enumerate() {
+                if cancel.load(Ordering::SeqCst) {
+                    result.cancelled = true;
+                    break;
+                }
+                let _ = tx.send(ScanMsg::ImportProgress {
+                    done: records.len() + font_paths.len() + idx,
+                    total,
+                });
+                let dict_res = if *keep_originals {
+                    dict::import::copy_dict(root, rel, dicts_destination)
+                } else {
+                    dict::import::migrate_dict(root, rel, dicts_destination)
+                };
+                match dict_res {
+                    Ok(_) => migrated_dicts += 1,
+                    Err(error) => result.errors.push((rel.clone(), error.to_string())),
+                }
+            }
+            if !(font_paths.is_empty() && dict_paths.is_empty()) && !result.cancelled {
                 let _ = tx.send(ScanMsg::ImportProgress { done: total, total });
             }
-            Ok(ScanDone::Import(result, migrated_fonts))
+            Ok(ScanDone::Import {
+                batch: result,
+                fonts: migrated_fonts,
+                dicts: migrated_dicts,
+            })
         }
     }
 }
@@ -1957,6 +2348,16 @@ const COVERS_SAVE_EVERY: usize = 25;
 /// How often the loop reads how far a file on its way has come. The
 /// screen of the device is drawn from this, so it cannot be too slow.
 const WIFI_POLL: Duration = Duration::from_millis(500);
+const WIFI_STATUS_POLL: Duration = Duration::from_secs(30);
+const WIFI_SETTINGS_STATUS_POLL: Duration = Duration::from_secs(3);
+static WIFI_STATUS_READY: AtomicBool = AtomicBool::new(false);
+
+fn refresh_wifi_status() {
+    aristotle_hal::wifi::refresh_status_async(|_| {
+        WIFI_STATUS_READY.store(true, Ordering::Release);
+        wake::notify();
+    });
+}
 
 /// Whether the engine that lays a book of this format out says how far it
 /// has come. Only crengine-ng does; Plato's own engine and MuPDF lay the
@@ -2040,6 +2441,8 @@ impl App {
         // The loading area of the status bar says what is going on; the
         // screens that rebuild their tree pick it up here.
         self.write_loading();
+        self.sync_reader_theme();
+        self.sync_theme_panel();
         let damage = self.ui.render();
         self.panel.present(&self.ui, &damage, content)?;
         Ok(())
@@ -2079,6 +2482,8 @@ impl App {
             Screen::Home { view, .. } => Some(view.loading),
             Screen::Library { view, .. } => Some(view.loading),
             Screen::Scan { view, .. } => Some(view.loading),
+            Screen::DictSettings { view, .. } => Some(view.loading),
+            Screen::TranslateSettings { ids, .. } => Some(ids.loading),
             Screen::Settings { ids, .. } => ids.as_ref().map(|s| s.loading),
             Screen::ReaderBars { ids, .. } => Some(ids.loading),
             Screen::WifiSettings { ids, .. } => Some(ids.loading),
@@ -2139,6 +2544,9 @@ impl App {
     fn set_light_step(&self, step: u32) {
         let step = step.min(LIGHT_STEPS);
         self.light_wanted.set(step);
+        if step > 0 {
+            self.last_nonzero_light.set(step);
+        }
         if self.sleep_ctl.managed() {
             self.sleep_ctl.set_light(step);
         } else {
@@ -2231,6 +2639,13 @@ impl App {
             weread: self.prefs.enable_weread,
             jianguoyun: self.prefs.enable_jianguoyun,
         }
+    }
+
+    /// Apply both optional channels throughout a shelf build or event.
+    fn with_library_channels<T>(&mut self, render: impl FnOnce(&mut Self) -> T) -> T {
+        ui_lib::with_booksource_channel(self.prefs.enable_booksource, || {
+            ui_lib::with_zlibrary_channel(self.prefs.enable_zlibrary, || render(self))
+        })
     }
 
     /// Origin channels resolved from downloaded/synced channel stores so
@@ -2351,6 +2766,10 @@ impl App {
                 self.home_quote_id = q.id;
             }
         }
+        let page_theme = self.themes.page(ThemePage::Home, self.ui.profile());
+        if self.themes.has_pages() {
+            self.update_theme_variables();
+        }
         let quote = self
             .prefs
             .home_quote
@@ -2367,8 +2786,15 @@ impl App {
             pet: self.prefs.home_pet,
         };
         let screen_size = self.ui.bounds().size();
-        let (tree, view) =
-            ui_home::HomeUi::build_for_size(&mut self.ui.text, &self.styles, &home, screen_size);
+        let (tree, view) = ui_home::HomeUi::build_with_theme(
+            &mut self.ui.text,
+            &self.styles,
+            &home,
+            screen_size,
+            page_theme
+                .as_deref()
+                .map(|page| (page, &self.themes.variables)),
+        );
         self.ui.set_tree_with(tree, refresh);
         self.ui.layout();
         if page > 0 {
@@ -3432,6 +3858,14 @@ impl App {
 
     /// Rebuild the library screen for `self.nav`, on list page `page`.
     fn show_library_at(&mut self, refresh: Refresh, page: usize) -> Result<(), Error> {
+        self.with_library_channels(|app| app.show_library_at_with_channels(refresh, page))
+    }
+
+    fn show_library_at_with_channels(
+        &mut self,
+        refresh: Refresh,
+        page: usize,
+    ) -> Result<(), Error> {
         self.restore_global_orientation();
         self.rebuild_library_at(refresh, page, false)
     }
@@ -3442,7 +3876,7 @@ impl App {
         page: usize,
         deferred: bool,
     ) -> Result<(), Error> {
-        if self.lib.books().is_empty() {
+        if self.lib.books().is_empty() && self.lib.shelves().is_empty() {
             return self.show_scan_empty(refresh);
         }
         let t0 = Instant::now();
@@ -3453,12 +3887,28 @@ impl App {
         let facts = Facts::status(&self.battery);
         let bounds = self.ui.bounds();
         let channels = self.channel_visibility();
-        let (tree, view) = ui_lib::Library::build_shelf_with_channels(
+        let theme = self
+            .themes
+            .page(ThemePage::Library, self.ui.profile())
+            .map(|page| {
+                self.update_theme_variables();
+                PageTheme {
+                    page,
+                    vars: self.themes.variables.clone(),
+                }
+            });
+        let (tree, view) = ui_lib::Library::build_shelf_with_theme(
             &mut self.ui.text,
             &self.styles,
             &model.shelf(facts.status_line(), mode),
             aristotle_ui::geom::Size::new(bounds.w, bounds.h),
             channels,
+            ui_lib::LibraryOptions {
+                alpha_filter: self.nav.alpha,
+            },
+            theme
+                .as_ref()
+                .map(|theme| (theme, self.themes.library_layout)),
         );
         self.ui.set_tree_with(tree, refresh);
         self.ui.layout();
@@ -3494,6 +3944,7 @@ impl App {
                     self.ui.tree.page(view.list).0
                 }
             }
+            Screen::ShelfBooksManage { view, .. } => self.ui.tree.page(view.list).0,
             _ => 0,
         }
     }
@@ -3577,6 +4028,39 @@ impl App {
             .unwrap_or_else(|| self.fonts_dir.clone())
     }
 
+    /// The dictionaries folder: the reader's choice while it is still valid
+    /// under the scan root, else `/mnt/us/dictionaries` on a Kindle and
+    /// `<scan root>/dictionaries` elsewhere.
+    fn active_dicts_dir(&self) -> PathBuf {
+        resolved_dicts_dir(&scan_root(&self.root), &self.prefs)
+    }
+
+    /// Every folder the dictionaries are loaded from: the active folder
+    /// first, then the ones named on the command line (or the platform
+    /// defaults and the bundled `data/dicts`), without duplicates.
+    fn active_dict_dirs(&self) -> Vec<PathBuf> {
+        all_dict_dirs(&scan_root(&self.root), &self.prefs, &self.dict_search_dirs)
+    }
+
+    /// Starts the dictionary service again on the current folders. The old
+    /// service's thread ends when its request channel is dropped; the new
+    /// one builds the indexes of the dictionaries that have none yet in the
+    /// background.
+    fn reload_dictionaries(&mut self) {
+        let dirs = self.active_dict_dirs();
+        let t = Instant::now();
+        self.dict = Some(Service::start(
+            dirs,
+            self.lib.data_dir().join("dict-index"),
+            self.lib.data_dir().join("dictionaries.json"),
+        ));
+        perf!(
+            "dict: reloaded {} dictionaries in {:.0} ms",
+            self.dict.as_ref().map_or(0, |d| d.dicts.len()),
+            ms(t.elapsed())
+        );
+    }
+
     /// The sources the next scan covers: the whole store when the reader
     /// chose it (or chose nothing yet), else the checked folders that are
     /// still there.
@@ -3614,8 +4098,12 @@ impl App {
         let root = scan_root(&self.root);
         let allow_fonts = mode == ui_scan::PickerMode::FontDestination
             || (mode == ui_scan::PickerMode::Sources && self.scan_kind == ScanKind::Fonts);
+        let allow_dicts = mode == ui_scan::PickerMode::DictDestination
+            || (mode == ui_scan::PickerMode::Sources && self.scan_kind == ScanKind::Dictionaries);
+        let dict_scan = allow_dicts;
         let scope = match path {
             Some(p) if allow_fonts => scan_scope::Scope::new_allowing_fonts(&root, p),
+            Some(p) if allow_dicts => scan_scope::Scope::new_allowing_dicts(&root, p),
             Some(p) => scan_scope::Scope::new(&root, p),
             None => scan_scope::Scope::whole(&root),
         };
@@ -3638,6 +4126,8 @@ impl App {
             .collect();
         let raw_folders = if allow_fonts {
             scope.folders_allowing_fonts(&books)
+        } else if allow_dicts {
+            scope.folders_allowing_dicts(&books)
         } else {
             scope.folders(&books)
         };
@@ -3659,6 +4149,11 @@ impl App {
             whole: self.scan_whole,
             destination: self.library_destination().display().to_string(),
             fonts_destination: self.active_fonts_dir().display().to_string(),
+            dicts_destination: if dict_scan {
+                self.active_dicts_dir().display().to_string()
+            } else {
+                String::new()
+            },
         };
         self.show_scan(refresh, state)
     }
@@ -3774,6 +4269,8 @@ impl App {
                     in_destination: in_destination(&c.path),
                     is_font: false,
                     font_migratable: false,
+                    is_dict: false,
+                    dict_migratable: false,
                     status_badge: None,
                 }));
                 destination.display().to_string()
@@ -3797,16 +4294,54 @@ impl App {
                         in_destination: f.in_destination,
                         is_font: true,
                         font_migratable: f.status.migratable(),
+                        is_dict: false,
+                        dict_migratable: false,
                         status_badge: Some(badge),
                     });
                 }
                 fonts_dest.display().to_string()
+            }
+            ScanKind::Dictionaries => {
+                // A dictionary scan is reviewed from `ScanDone::Dicts`, which
+                // the worker fills from its own walk; a book report cannot
+                // carry dictionaries, and an empty list is the honest answer.
+                destination.display().to_string()
             }
         };
         let selected = vec![false; books.len()];
         ui_scan::ScanState::Review {
             sources: self.scan_sources_display(),
             destination: display_destination,
+            books,
+            selected,
+        }
+    }
+
+    /// The review list of a dictionary scan: the sets the worker found, each
+    /// with its state as a badge, none of them checked yet.
+    fn dict_review_state(&self, found: Vec<dict::import::DiscoveredDict>) -> ui_scan::ScanState {
+        let books: Vec<ui_scan::ReviewBook> = found
+            .into_iter()
+            .map(|dict| {
+                let badge = format!("{} · {}", tr(Msg::DictTag), dict.status.label());
+                ui_scan::ReviewBook {
+                    title: dict.title,
+                    path: dict.path,
+                    format: dict.format,
+                    id: None,
+                    in_destination: dict.in_destination,
+                    is_font: false,
+                    font_migratable: false,
+                    is_dict: true,
+                    dict_migratable: dict.status.migratable(),
+                    status_badge: Some(badge),
+                }
+            })
+            .collect();
+        let selected = vec![false; books.len()];
+        ui_scan::ScanState::Review {
+            sources: self.scan_sources_display(),
+            destination: self.active_dicts_dir().display().to_string(),
             books,
             selected,
         }
@@ -3831,7 +4366,10 @@ impl App {
                 .show_scan_failed(Refresh::Full, tr(Msg::LibraryScanSourceGone).to_string());
         }
         let path = self.scan_sources_display();
-        let purpose = ScanPurpose::Review { sources };
+        let purpose = ScanPurpose::Review {
+            sources,
+            dicts: (self.scan_kind == ScanKind::Dictionaries).then(|| self.active_dicts_dir()),
+        };
         if let Err(e) = self.spawn_scan(purpose) {
             return self.show_scan_failed(Refresh::Full, e);
         }
@@ -3849,9 +4387,10 @@ impl App {
         )
     }
 
-    /// Copies the checked books into the library folder on a worker. The
-    /// originals go away only after the index was saved durably.
-    fn confirm_import(&mut self) -> Result<(), Error> {
+    /// Copies the checked books into the library folder on a worker. When
+    /// `keep_originals` is false, the originals go away only after the index
+    /// was saved durably; when true, the originals stay in place.
+    fn confirm_import(&mut self, keep_originals: bool) -> Result<(), Error> {
         let Screen::Scan {
             state: ui_scan::ScanState::Review {
                 books, selected, ..
@@ -3864,12 +4403,15 @@ impl App {
         let mut new_paths = Vec::new();
         let mut indexed = Vec::new();
         let mut font_paths = Vec::new();
+        let mut dict_paths = Vec::new();
         for (i, book) in books.iter().enumerate() {
             if !selected.get(i).copied().unwrap_or(false) || !book.selectable() {
                 continue;
             }
             if book.is_font {
                 font_paths.push(book.path.clone());
+            } else if book.is_dict {
+                dict_paths.push(book.path.clone());
             } else {
                 match &book.id {
                     Some(id) => indexed.push(id.clone()),
@@ -3877,14 +4419,19 @@ impl App {
                 }
             }
         }
-        let total = new_paths.len() + indexed.len() + font_paths.len();
+        let total = new_paths.len() + indexed.len() + font_paths.len() + dict_paths.len();
         if total == 0 {
             return Ok(());
         }
         let destination = self.library_destination();
         let fonts_destination = self.active_fonts_dir();
+        let dicts_destination = self.active_dicts_dir();
         let display_destination = if new_paths.is_empty() && indexed.is_empty() {
-            fonts_destination.display().to_string()
+            if !dict_paths.is_empty() && font_paths.is_empty() {
+                dicts_destination.display().to_string()
+            } else {
+                fonts_destination.display().to_string()
+            }
         } else {
             destination.display().to_string()
         };
@@ -3896,6 +4443,9 @@ impl App {
             destination: destination.clone(),
             font_paths,
             fonts_destination,
+            dict_paths,
+            dicts_destination,
+            keep_originals,
         };
         if let Err(e) = self.spawn_scan(purpose) {
             return self.show_scan(
@@ -3905,6 +4455,7 @@ impl App {
                     migrated: 0,
                     failed: 1,
                     cancelled: false,
+                    keep_originals,
                     errors: vec![e],
                 },
             );
@@ -4139,15 +4690,19 @@ impl App {
             Screen::Scan { state, .. } if !matches!(state, ui_scan::ScanState::Sources { .. })
         );
         match result {
-            Ok(ScanDone::Report(report, scanned)) => {
+            Ok(ScanDone::Report(report, mut scanned)) => {
                 if report.cancelled {
-                    return Ok(());
+                    self.finish_zlibrary_admission()?;
+                    return self.finish_booksource_admission();
                 }
                 match purpose {
                     Some(ScanPurpose::Background { .. }) => {
                         // The scan ran on a copy of the index; fold it into
                         // the one the reader has been using (FIX-106).
+                        self.preserve_booksource_progress(&mut scanned);
                         self.lib.absorb_scan(scanned);
+                        self.finish_booksource_admission()?;
+                        self.finish_zlibrary_admission()?;
                         self.seed_cloud_progress_into_library();
                         self.saver.save(&self.lib);
                         self.weread_open_pending()?;
@@ -4178,35 +4733,60 @@ impl App {
                     }
                 }
             }
-            Ok(ScanDone::Import(batch, migrated_fonts)) => {
+            Ok(ScanDone::Dicts(found)) => {
+                if on_scan {
+                    let state = self.dict_review_state(found);
+                    self.show_scan(Refresh::Full, state)?;
+                }
+            }
+            Ok(ScanDone::Import {
+                batch,
+                fonts: migrated_fonts,
+                dicts: migrated_dicts,
+            }) => {
                 if migrated_fonts > 0 {
                     self.fonts_dir = self.active_fonts_dir();
                     self.load_font();
                 }
-                let destination = match &purpose {
+                if migrated_dicts > 0 {
+                    // The new dictionaries are in the lists at once; their
+                    // indexes are built in the background, as at start-up.
+                    self.reload_dictionaries();
+                }
+                let (destination, keep_originals) = match &purpose {
                     Some(ScanPurpose::Import {
                         destination,
                         fonts_destination,
+                        dicts_destination,
                         new_paths,
                         indexed,
+                        dict_paths,
+                        font_paths,
+                        keep_originals,
                         ..
                     }) => {
-                        if new_paths.is_empty() && indexed.is_empty() {
-                            fonts_destination.display().to_string()
+                        let dest = if new_paths.is_empty() && indexed.is_empty() {
+                            if !dict_paths.is_empty() && font_paths.is_empty() {
+                                dicts_destination.display().to_string()
+                            } else {
+                                fonts_destination.display().to_string()
+                            }
                         } else {
                             destination.display().to_string()
-                        }
+                        };
+                        (dest, *keep_originals)
                     }
-                    _ => self.library_destination().display().to_string(),
+                    _ => (self.library_destination().display().to_string(), false),
                 };
                 if on_scan {
                     self.show_scan(
                         Refresh::Full,
                         ui_scan::ScanState::Imported {
                             destination,
-                            migrated: batch.books.len() + migrated_fonts,
+                            migrated: batch.books.len() + migrated_fonts + migrated_dicts,
                             failed: batch.errors.len(),
                             cancelled: batch.cancelled,
+                            keep_originals,
                             errors: batch
                                 .errors
                                 .iter()
@@ -4217,10 +4797,16 @@ impl App {
                 }
             }
             Err(e) => {
+                self.finish_booksource_admission()?;
+                self.finish_zlibrary_admission()?;
                 eprintln!("aristotle: background scan error: {e}");
                 if on_scan {
                     match purpose {
-                        Some(ScanPurpose::Import { destination, .. }) => {
+                        Some(ScanPurpose::Import {
+                            destination,
+                            keep_originals,
+                            ..
+                        }) => {
                             self.show_scan(
                                 Refresh::Full,
                                 ui_scan::ScanState::Imported {
@@ -4228,6 +4814,7 @@ impl App {
                                     migrated: 0,
                                     failed: 1,
                                     cancelled: false,
+                                    keep_originals,
                                     errors: vec![e],
                                 },
                             )?;
@@ -4405,15 +4992,35 @@ impl App {
         })
     }
 
+    /// Builds the custom-shelf membership list for `book_id`.
+    fn book_shelf_choices(&self, book_id: &str) -> Vec<ui_actions::BookShelfChoice> {
+        self.lib
+            .shelves()
+            .iter()
+            .map(|shelf| {
+                let (book_count, _) = self.lib.shelf_stats(&shelf.id);
+                ui_actions::BookShelfChoice {
+                    id: shelf.id.clone(),
+                    name: shelf.name.clone(),
+                    book_count,
+                    contains: self.lib.shelf_contains(&shelf.id, book_id),
+                }
+            })
+            .collect()
+    }
+
     /// Opens the actions of the book whose row was held down. The row
     /// stays inverted, the way the prototype shows it.
     fn open_book_actions(&mut self, book_id: &str, held: NodeId) -> Result<(), Error> {
         let info = self.book_action_info(book_id)?;
-        let sheet = ui_actions::build_book_actions(
+        let shelves = self.book_shelf_choices(book_id);
+        let sheet = ui_actions::build_book_actions_with_shelves(
             &mut self.ui.tree,
             &self.styles,
             &info,
             ActionStep::Menu,
+            &shelves,
+            0,
         );
         self.ui.tree.attach_overlay(sheet.root);
         self.ui.tree.set_inverted(held, true);
@@ -4422,20 +5029,34 @@ impl App {
             book_id: book_id.to_string(),
             step: ActionStep::Menu,
             sheet,
+            shelves_page: 0,
         });
         self.render_ui()
     }
 
-    /// Shows another step of the sheet.
+    /// Shows another step of the sheet (or refreshes the current step in place).
     fn set_actions_step(&mut self, step: ActionStep) -> Result<(), Error> {
+        self.refresh_actions_step(step, false)
+    }
+
+    fn refresh_actions_step(&mut self, step: ActionStep, force: bool) -> Result<(), Error> {
         let Some(actions) = self.actions.clone() else {
             return Ok(());
         };
-        if actions.step == step {
+        if !force && actions.step == step {
             return Ok(());
         }
         let info = self.book_action_info(&actions.book_id)?;
-        ui_actions::set_book_actions(&mut self.ui.tree, &self.styles, &actions.sheet, &info, step);
+        let shelves = self.book_shelf_choices(&actions.book_id);
+        ui_actions::set_book_actions_with_shelves(
+            &mut self.ui.tree,
+            &self.styles,
+            &actions.sheet,
+            &info,
+            step,
+            &shelves,
+            actions.shelves_page,
+        );
         self.ui.layout();
         if let Some(actions) = &mut self.actions {
             actions.step = step;
@@ -4475,6 +5096,50 @@ impl App {
             ui_actions::action::TOGGLE_FINISHED => {
                 self.toggle_finished(&actions.book_id)?;
             }
+            ui_actions::action::SHELVES => {
+                if let Some(a) = &mut self.actions {
+                    a.shelves_page = 0;
+                }
+                self.refresh_actions_step(ActionStep::Shelves, true)?;
+            }
+            ui_actions::action::CREATE_SHELF => {
+                let book_id = actions.book_id.clone();
+                self.actions = None;
+                self.show_shelf_name_editor(None, Some(book_id))?;
+            }
+            ui_actions::action::SHELVES_PREV => {
+                if let Some(a) = &mut self.actions {
+                    a.shelves_page = a.shelves_page.saturating_sub(1);
+                }
+                self.refresh_actions_step(ActionStep::Shelves, true)?;
+            }
+            ui_actions::action::SHELVES_NEXT => {
+                let total_pages = self
+                    .lib
+                    .shelves()
+                    .len()
+                    .div_ceil(ui_actions::SHELVES_PER_PAGE)
+                    .max(1);
+                if let Some(a) = &mut self.actions {
+                    if a.shelves_page + 1 < total_pages {
+                        a.shelves_page += 1;
+                    }
+                }
+                self.refresh_actions_step(ActionStep::Shelves, true)?;
+            }
+            id if id >= ui_actions::action::TOGGLE_SHELF_BASE => {
+                let idx = (id - ui_actions::action::TOGGLE_SHELF_BASE) as usize;
+                if let Some(shelf_id) = self.lib.shelves().get(idx).map(|s| s.id.clone()) {
+                    if self
+                        .lib
+                        .toggle_book_in_shelf(&shelf_id, &actions.book_id)
+                        .is_some()
+                    {
+                        self.saver.save(&self.lib);
+                        self.refresh_actions_step(ActionStep::Shelves, true)?;
+                    }
+                }
+            }
             ui_actions::action::DELETE_PROMPT => {
                 self.set_actions_step(ActionStep::ConfirmDelete)?;
             }
@@ -4495,8 +5160,13 @@ impl App {
             Status::Finished => Status::Unread,
             _ => Status::Finished,
         };
-        self.lib.set_status(book_id, status);
+        let now = aristotle_library::library::now();
+        self.lib.mark_status(book_id, status, now);
         self.saver.save(&self.lib);
+        self.sync_third_party_book_state(book_id);
+        if self.book_source(book_id) == ui_lib::BookSource::Jianguoyun {
+            self.jianguoyun_auto_push_on_leave(book_id);
+        }
         self.close_book_actions()
     }
 
@@ -4846,20 +5516,21 @@ impl App {
         } else {
             "Off"
         };
-        let wifi_st = aristotle_hal::wifi::status();
-        let wifi_summary = if wifi_st.airplane_mode {
+        if let Some((st, fresh)) = aristotle_hal::wifi::cached_status() {
+            self.wifi_status = st;
+            if !fresh {
+                self.wifi_refresh_at = Instant::now();
+            }
+        }
+        aristotle_ui::status::set_wifi_badge(self.wifi_status.badge());
+        let wifi_summary = if self.wifi_status.airplane_mode {
             tr(Msg::DeviceSettingsWifiAirplane).to_string()
-        } else if let Some(ssid) = wifi_st.connected_ssid {
-            ssid
+        } else if let Some(ssid) = self.wifi_status.active_ssid() {
+            ssid.to_string()
         } else {
             tr(Msg::DeviceSettingsWifiDisconnected).to_string()
         };
-        let bt_st = aristotle_hal::bluetooth::status();
-        let bt_summary = if !bt_st.available {
-            tr(Msg::DeviceSettingsBtOff).to_string()
-        } else if let Some(dev) = bt_st.connected_device {
-            dev.name
-        } else if bt_st.powered {
+        let bt_summary = if bluetooth::status_fast().powered {
             tr(Msg::DeviceSettingsBtOn).to_string()
         } else {
             tr(Msg::DeviceSettingsBtOff).to_string()
@@ -4950,6 +5621,8 @@ impl App {
                 (books as u32, highlights as u32, thoughts as u32)
             }),
             extra: set_ui::SettingsExtra {
+                enable_booksource: Some(self.prefs.enable_booksource),
+                enable_zlibrary: Some(self.prefs.enable_zlibrary),
                 reader_bars: Some(bars_ui::preset_label(
                     self.prefs.reader_bars.to_config().preset,
                 )),
@@ -4977,7 +5650,25 @@ impl App {
                 night_dim_refresh: Some(self.prefs.night_dim_refresh),
             },
         };
-        let (tree, ids) = set_ui::Settings::build(&mut self.ui.text, &self.styles, &view);
+        let (mut tree, ids) = set_ui::Settings::build(&mut self.ui.text, &self.styles, &view);
+        const THEMES_PUBLIC_ENABLED: bool = false;
+        if THEMES_PUBLIC_ENABLED {
+            let themes = theme_button(
+                &mut tree,
+                &self.styles,
+                self.theme_text("百变主题", "Themes"),
+                theme_action::SETTINGS_ENTRY,
+            );
+            let header = (0..tree.len())
+                .map(|i| NodeId(i as u32))
+                .find(|&id| tree.node(id).children.contains(&ids.title));
+            if let Some(header) = header {
+                let mut children = tree.node(header).children.clone();
+                children.push(tree.spacer(1));
+                children.push(themes);
+                tree.set_children(header, children);
+            }
+        }
         self.ui.set_tree_with(tree, refresh);
         self.ui.layout();
         if page > 0 {
@@ -4991,6 +5682,952 @@ impl App {
             page,
         };
         self.render_ui()
+    }
+
+    fn restore_themes(&mut self) {
+        let load = (|| -> std::io::Result<_> {
+            let store = theme_store::ThemeStore::open(&self.data.join("themes-v2"))?;
+            store.recover_if_dirty()?;
+            Ok(store)
+        })();
+        match load {
+            Ok(store) => self.themes.store = Some(store),
+            Err(error) => {
+                eprintln!("aristotle: themes: {error}");
+                return;
+            }
+        }
+        let result = (|| {
+            let selection = self.themes.store()?.selection()?;
+            self.prepare_theme_selection(selection)
+        })();
+        match result {
+            Ok(active) => self.themes.active = active,
+            Err(error) => eprintln!("aristotle: active theme: {error}"),
+        }
+    }
+
+    fn prepare_theme_selection(
+        &mut self,
+        selection: theme_store::Selection,
+    ) -> std::io::Result<ActiveThemes> {
+        let screen = self.ui.profile();
+        let store = self
+            .themes
+            .store
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("local theme storage is unavailable"))?;
+        let mut themes = std::collections::HashMap::new();
+        for page in ThemePage::ALL {
+            if let (Some(id), Some(prepared)) = (
+                self.themes.active.selection.page(page),
+                &self.themes.active.pages[page as usize],
+            ) {
+                let same_pages = ThemePage::ALL.into_iter().all(|page| {
+                    (self.themes.active.selection.page(page).as_ref() == Some(id))
+                        == (selection.page(page).as_ref() == Some(id))
+                });
+                if same_pages {
+                    themes
+                        .entry(id.as_str())
+                        .or_insert_with(|| prepared.clone());
+                }
+            }
+        }
+        let mut pages = std::array::from_fn(|_| None);
+        for page in ThemePage::ALL {
+            let Some(id) = selection.page(page).as_deref() else {
+                continue;
+            };
+            let prepared = match themes.entry(id) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let (mut package, dir) = store.package(id)?;
+                    package
+                        .pages
+                        .retain(|page| selection.page(page).as_deref() == Some(id));
+                    if package.layouts().next().is_none() {
+                        continue;
+                    }
+                    entry.insert(prepare_theme(
+                        &package,
+                        &dir,
+                        screen,
+                        &self.styles,
+                        &mut self.ui.text,
+                    )?)
+                }
+            };
+            pages[page as usize] = Some(prepared.clone());
+        }
+        Ok(ActiveThemes { selection, pages })
+    }
+
+    fn apply_themes(&mut self, active: ActiveThemes) -> Result<(), Error> {
+        self.themes.store()?.begin_selection(&active.selection)?;
+        self.themes.reader_chrome = None;
+        let previous = std::mem::replace(&mut self.themes.active, active);
+        let previous_layout = if previous.selection.library != self.themes.active.selection.library
+        {
+            self.themes.library_layout.take()
+        } else {
+            self.themes.library_layout
+        };
+        let result = self.show_home(Refresh::Full).and_then(|()| {
+            self.panel.wait_idle();
+            self.themes.store()?.commit_trial()?;
+            Ok(())
+        });
+        if let Err(error) = result {
+            let store = self.themes.store()?;
+            let committed = store.selection().ok().as_ref() == Some(&self.themes.active.selection);
+            if !committed {
+                self.themes.active = previous;
+                self.themes.library_layout = previous_layout;
+            }
+            self.themes.store()?.recover_if_dirty()?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn select_theme(&mut self, id: String, scope: Option<ThemePage>) -> Result<(), Error> {
+        let (package, _) = self.themes.store()?.package(&id)?;
+        let mut selection = self.themes.active.selection.clone();
+        for page in ThemePage::ALL {
+            if scope.is_none_or(|scope| scope == page) && page.layouts(&package.pages).is_some() {
+                selection.set_page(page, id.clone());
+            }
+        }
+        if selection == self.themes.active.selection {
+            return self.show_home(Refresh::Full);
+        }
+        let active = self.prepare_theme_selection(selection)?;
+        self.apply_themes(active)
+    }
+
+    fn theme_page_label(&self, page: ThemePage) -> &'static str {
+        match page {
+            ThemePage::Home => self.theme_text("首页", "Home"),
+            ThemePage::Library => self.theme_text("书库", "Library"),
+            ThemePage::Reader => self.theme_text("阅读页", "Reader"),
+            ThemePage::QuickPanel => self.theme_text("快捷栏", "Quick Panel"),
+        }
+    }
+
+    fn theme_page_action(page: ThemePage) -> ActionId {
+        match page {
+            ThemePage::Home => theme_action::HOME,
+            ThemePage::Library => theme_action::LIBRARY,
+            ThemePage::Reader => theme_action::READER,
+            ThemePage::QuickPanel => theme_action::QUICK,
+        }
+    }
+
+    fn theme_text<'a>(&self, chinese: &'a str, english: &'a str) -> &'a str {
+        if self.prefs.language == "zh" {
+            chinese
+        } else {
+            english
+        }
+    }
+
+    fn update_theme_variables(&mut self) {
+        let facts = Facts::status(&self.battery);
+        let book = self
+            .retained_reader()
+            .and_then(|r| self.lib.book(&r.session.id))
+            .or_else(|| shelf::current_book(&self.lib));
+        let today = home_stats(&crate::stats::Store::new(self.lib.data_dir())).today_minutes;
+        self.themes.variables = ThemeVariables {
+            date: clock_text().date,
+            battery: facts
+                .battery
+                .map_or_else(|| "—".into(), |b| format!("{}%", b.capacity)),
+            book_count: self.lib.books().len().to_string(),
+            reading_today: format!("{today} {}", self.theme_text("分钟", "min")),
+            quote: self
+                .quotes
+                .find(self.home_quote_id)
+                .map_or_else(String::new, |quote| quote.text.to_string()),
+            book_title: book.map_or_else(String::new, |book| book.meta.title.clone()),
+        };
+    }
+
+    fn set_quick_panel_theme(&mut self) -> bool {
+        let theme = self
+            .themes
+            .page(ThemePage::QuickPanel, self.ui.profile())
+            .map(|page| PageTheme {
+                page,
+                vars: self.themes.variables.clone(),
+            });
+        self.ui.tree.set_quick_panel_theme(theme)
+    }
+
+    fn sync_theme_panel(&mut self) {
+        if let Some(state) = self.ui.quick_panel_state() {
+            if self.set_quick_panel_theme() {
+                self.ui.set_quick_panel(&self.styles, Some(state));
+            }
+        }
+    }
+
+    fn set_reader_page_theme(&mut self, title: &str, style: &Style, page_node: NodeId) {
+        let Some(page) = self
+            .themes
+            .page(ThemePage::Reader, self.ui.profile())
+            .filter(|page| page.fits(style.width, style.height))
+        else {
+            self.themes.reader_chrome = None;
+            if let Some(view) = self.ui.tree.widget_mut::<PageView>(page_node) {
+                if view.chrome.take().is_some() {
+                    self.ui.tree.invalidate(page_node, Refresh::Auto);
+                }
+            }
+            return;
+        };
+        // Reserve the complete renderer viewport even if part of its margin
+        // happens to be white in the current book.
+        let margins = if style.fixed_layout.fullscreen {
+            [0, 0]
+        } else {
+            let margin = style.margin_px().max(0);
+            [
+                style.text_top as i32 - margin,
+                style.text_bottom as i32 - margin,
+            ]
+        };
+        let mut vars = self.themes.variables.clone();
+        vars.book_title = title.to_owned();
+        let prepared = &mut self.themes.reader_chrome;
+        if prepared.as_ref().is_none_or(|chrome| {
+            !Rc::ptr_eq(&chrome.theme.page, &page)
+                || chrome.theme.vars != vars
+                || chrome.margins != margins
+        }) {
+            let paint = page.reader_margins(&vars, &mut self.ui.text, margins[0], margins[1]);
+            *prepared = Some(ReaderChrome {
+                theme: PageTheme { page, vars },
+                margins,
+                paint: Rc::new(paint),
+            });
+        }
+        if let Some(view) = self.ui.tree.widget_mut::<PageView>(page_node) {
+            let chrome = prepared
+                .as_ref()
+                .filter(|chrome| chrome.theme.page.fits(view.page.width, view.page.height))
+                .map(|chrome| chrome.paint.clone());
+            if view
+                .chrome
+                .as_ref()
+                .zip(chrome.as_ref())
+                .is_none_or(|(old, new)| !Rc::ptr_eq(old, new))
+            {
+                view.chrome = chrome;
+                self.ui.tree.invalidate(page_node, Refresh::Auto);
+            }
+        }
+    }
+
+    fn sync_reader_theme(&mut self) {
+        if self.themes.active.pages[ThemePage::Reader as usize].is_none() {
+            self.themes.reader_chrome = None;
+            return;
+        }
+        let (style, title, page_node) = match (&self.screen, self.opening.as_deref()) {
+            (Screen::Reader(r), _) => (&r.session.style, &r.session.title, r.page_node),
+            (Screen::Opening, Some(o)) => (&o.style, &o.title, o.page_node),
+            _ => return,
+        };
+        if !self.ui.tree.contains(page_node) || self.ui.tree.widget::<PageView>(page_node).is_none()
+        {
+            return;
+        }
+        self.set_reader_page_theme(&title.clone(), &style.clone(), page_node);
+        if let Some(chrome) = &self.themes.reader_chrome {
+            self.ui.layout();
+            let density = self.ui.profile().density;
+            match (&mut self.screen, self.opening.as_deref_mut()) {
+                (Screen::Reader(r), _) => {
+                    if r.menu_open {
+                        r.menu
+                            .apply_theme(&mut self.ui.tree, &chrome.theme, density);
+                        let (_, _, fraction) = r.session.labels();
+                        r.menu.set_progress(&mut self.ui.tree, fraction);
+                    }
+                }
+                (Screen::Opening, Some(o)) if o.menu_open => {
+                    o.menu
+                        .apply_theme(&mut self.ui.tree, &chrome.theme, density);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn restore_reader_margins(&mut self, previous_full_updates: u64) -> Result<(), Error> {
+        if self.panel.full_updates() == previous_full_updates
+            || !matches!(&self.screen, Screen::Reader(r) if !r.menu_open && r.overlay.is_none())
+            || self.ui.quick_panel_state().is_some()
+        {
+            return Ok(());
+        }
+        self.sync_reader_theme();
+        let Some(chrome) = self
+            .themes
+            .reader_chrome
+            .as_ref()
+            .filter(|chrome| !chrome.paint.is_empty())
+        else {
+            return Ok(());
+        };
+        self.ui.render();
+        let damage: Vec<_> = chrome
+            .paint
+            .rects()
+            .map(|rect| aristotle_ui::ui::Damage {
+                rect,
+                waveform: aristotle_ui::waveform::Waveform::GLKW16,
+            })
+            .collect();
+        self.panel.present(&self.ui, &damage, Content::Chrome)?;
+        Ok(())
+    }
+
+    fn theme_list_size(&self) -> usize {
+        let d = self.styles.density;
+        ((self.ui.bounds().h - d.px(400)) / aristotle_ui::geom::min_target(d)).clamp(1, 5) as usize
+    }
+
+    fn repaint_themes(&mut self, refresh: Refresh) -> Result<(), Error> {
+        use theme_action as a;
+
+        let Screen::Themes(view) = &self.screen else {
+            return Ok(());
+        };
+        let s = &self.styles;
+        let facts = Facts::status(&self.battery);
+        let title = self.theme_text("百变主题", "Themes");
+        let tree = if let ThemeMenu::Code(code) = &view.menu {
+            pin_ui::build_numeric_code(
+                s,
+                &pin_ui::NumericCodeView {
+                    status: facts.status_line(),
+                    title,
+                    prompt: self.theme_text("输入 6 位作品码", "Enter a six-digit work code"),
+                    code,
+                    error: (!view.message.is_empty()).then_some(view.message.as_str()),
+                },
+            )
+        } else {
+            let mut tree = Tree::new();
+            let button =
+                |t: &mut Tree, zh, en, action| theme_button(t, s, self.theme_text(zh, en), action);
+            let heading = tree.label(title, s.font_sm());
+            let back = button(&mut tree, "返回", "Back", a::BACK);
+            let header = tree.add(
+                Node::row(16).cross(aristotle_ui::tree::Cross::Center),
+                [back, heading],
+            );
+            let mut rows = vec![header];
+            if !view.message.is_empty() {
+                rows.push(tree.label(&view.message, s.font_xs()));
+            }
+            match &view.menu {
+                ThemeMenu::List(page) => {
+                    rows.push(button(&mut tree, "输入作品码", "Enter work code", a::FETCH));
+                    rows.push(button(&mut tree, "恢复默认", "Restore defaults", a::RESET));
+                    match self
+                        .themes
+                        .store()
+                        .and_then(theme_store::ThemeStore::packages)
+                    {
+                        Ok(local) => {
+                            let capacity = self.theme_list_size();
+                            let start = *page * capacity;
+                            for (i, id) in local.iter().skip(start).take(capacity).enumerate() {
+                                let pages: Vec<_> = ThemePage::ALL
+                                    .into_iter()
+                                    .filter(|&page| {
+                                        self.themes.active.selection.page(page).as_ref() == Some(id)
+                                    })
+                                    .map(|page| self.theme_page_label(page))
+                                    .collect();
+                                let mut label = format_work_code(id);
+                                if !pages.is_empty() {
+                                    label.push_str(" · ");
+                                    label.push_str(&pages.join(" / "));
+                                }
+                                rows.push(theme_button(
+                                    &mut tree,
+                                    s,
+                                    &label,
+                                    a::LOCAL + i as ActionId,
+                                ));
+                            }
+                            if local.len() > capacity {
+                                let mut pager = Vec::new();
+                                if *page > 0 {
+                                    pager.push(button(&mut tree, "上一页", "Previous", a::PREV));
+                                }
+                                if start + capacity < local.len() {
+                                    pager.push(button(&mut tree, "下一页", "Next", a::NEXT));
+                                }
+                                rows.push(tree.add(Node::row(16), pager));
+                            }
+                        }
+                        Err(error) => rows.push(tree.label(&error.to_string(), s.font_xs())),
+                    }
+                }
+                ThemeMenu::Apply(id) => {
+                    rows.push(tree.label(&format_work_code(id), s.font_xs()));
+                    match self.themes.store().and_then(|store| store.package(id)) {
+                        Ok((package, _)) => {
+                            let pages: Vec<_> = ThemePage::ALL
+                                .into_iter()
+                                .filter(|&page| page.layouts(&package.pages).is_some())
+                                .collect();
+                            if pages.len() > 1 {
+                                rows.push(button(
+                                    &mut tree,
+                                    "应用到作品包含的页面",
+                                    "Apply all included pages",
+                                    a::ALL,
+                                ));
+                            }
+                            for page in pages {
+                                let label = format!(
+                                    "{}{}",
+                                    self.theme_text("应用到", "Apply to "),
+                                    self.theme_page_label(page)
+                                );
+                                rows.push(theme_button(
+                                    &mut tree,
+                                    s,
+                                    &label,
+                                    Self::theme_page_action(page),
+                                ));
+                            }
+                        }
+                        Err(error) => rows.push(tree.label(&error.to_string(), s.font_xs())),
+                    }
+                }
+                ThemeMenu::Download { code, .. } => {
+                    rows.push(tree.label(
+                        &format!(
+                            "{} {}",
+                            self.theme_text("正在下载", "Downloading"),
+                            format_work_code(code)
+                        ),
+                        s.font_xs(),
+                    ));
+                }
+                ThemeMenu::Code(_) => (),
+            }
+            let content = tree.add(Node::column(8), rows);
+            let root = tree.pad(Insets::all(16), content);
+            tree.set_root(root);
+            tree
+        };
+        self.ui.set_tree_with(tree, refresh);
+        self.render_ui()
+    }
+
+    fn theme_error(&mut self, settings_page: usize, error: &Error) -> Result<(), Error> {
+        self.screen = Screen::Themes(ThemeScreen {
+            settings_page,
+            menu: ThemeMenu::List(0),
+            message: format!(
+                "{} · {error}",
+                self.theme_text("无法应用主题", "Theme unavailable")
+            ),
+        });
+        self.repaint_themes(Refresh::Auto)
+    }
+
+    fn on_theme_event(&mut self, event: UiEvent) -> Result<Flow, Error> {
+        use theme_action as a;
+
+        let UiEvent::Action { id, .. } = event else {
+            return Ok(Flow::Continue);
+        };
+        let page_size = self.theme_list_size();
+        let Screen::Themes(view) = &mut self.screen else {
+            return Ok(Flow::Continue);
+        };
+        let settings_page = view.settings_page;
+        if id == a::BACK || id == pin_ui::action::CANCEL {
+            if matches!(view.menu, ThemeMenu::List(_)) {
+                self.show_settings(Refresh::Full, settings_page)?;
+            } else {
+                view.menu = ThemeMenu::List(0);
+                view.message.clear();
+                self.repaint_themes(Refresh::Full)?;
+            }
+            return Ok(Flow::Continue);
+        }
+        let result = match &mut view.menu {
+            ThemeMenu::List(page) => match id {
+                a::FETCH => {
+                    if let Some(code) = pin_ui::NumericCode::new(pin_ui::WORK_CODE_LEN) {
+                        view.menu = ThemeMenu::Code(code);
+                    }
+                    self.repaint_themes(Refresh::Full)
+                }
+                a::RESET => self.apply_themes(ActiveThemes::default()),
+                a::PREV | a::NEXT => {
+                    *page = if id == a::PREV {
+                        page.saturating_sub(1)
+                    } else {
+                        *page + 1
+                    };
+                    self.repaint_themes(Refresh::Clean)
+                }
+                id if (a::LOCAL..a::LOCAL + page_size as ActionId).contains(&id) => {
+                    let offset = *page * page_size + (id - a::LOCAL) as usize;
+                    match self
+                        .themes
+                        .store()
+                        .and_then(theme_store::ThemeStore::packages)
+                    {
+                        Ok(packages) => {
+                            if let Some(id) = packages.into_iter().nth(offset) {
+                                view.menu = ThemeMenu::Apply(id);
+                                view.message.clear();
+                            }
+                            self.repaint_themes(Refresh::Full)
+                        }
+                        Err(error) => Err(error.into()),
+                    }
+                }
+                _ => Ok(()),
+            },
+            ThemeMenu::Apply(code) => {
+                let scope = if id == a::ALL {
+                    None
+                } else if let Some(page) = ThemePage::ALL
+                    .into_iter()
+                    .find(|&page| Self::theme_page_action(page) == id)
+                {
+                    Some(page)
+                } else {
+                    return Ok(Flow::Continue);
+                };
+                let code = code.clone();
+                self.select_theme(code, scope)
+            }
+            ThemeMenu::Code(input) => {
+                view.message.clear();
+                if let Some(code) = input.apply_action(id) {
+                    let code = code.to_owned();
+                    if self
+                        .themes
+                        .store()
+                        .and_then(|store| store.package(&code))
+                        .is_ok()
+                    {
+                        view.menu = ThemeMenu::Apply(code);
+                        self.repaint_themes(Refresh::Full)
+                    } else {
+                        self.start_theme_download(code)
+                    }
+                } else {
+                    self.repaint_themes(Refresh::Auto)
+                }
+            }
+            ThemeMenu::Download { .. } => Ok(()),
+        };
+        if let Err(error) = result {
+            self.theme_error(settings_page, &error)?;
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn start_theme_download(&mut self, code: String) -> Result<(), Error> {
+        let Screen::Themes(view) = &mut self.screen else {
+            return Ok(());
+        };
+        let (tx, result) = std::sync::mpsc::channel();
+        let worker_code = code.clone();
+        let data = self.data.clone();
+        std::thread::Builder::new()
+            .name("theme-download".into())
+            .spawn(move || {
+                let _ = tx.send(theme_store::fetch(&data, &worker_code));
+                wake::signal();
+            })?;
+        view.menu = ThemeMenu::Download { code, result };
+        self.repaint_themes(Refresh::Full)
+    }
+
+    fn poll_theme_download(&mut self) -> Result<(), Error> {
+        let Screen::Themes(ThemeScreen {
+            settings_page,
+            menu: ThemeMenu::Download { code, result },
+            ..
+        }) = &self.screen
+        else {
+            return Ok(());
+        };
+        let result = match result.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(std::io::Error::other("theme download stopped"))
+            }
+        };
+        let (code, settings_page) = (code.clone(), *settings_page);
+        let installed = (|| -> Result<(), Error> {
+            let bytes = result?;
+            let screen = self.ui.profile();
+            let store = self
+                .themes
+                .store
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("local theme storage is unavailable"))?;
+            store.install(&code, &bytes, screen, |package, dir| {
+                prepare_theme(package, dir, screen, &self.styles, &mut self.ui.text).map(|_| ())
+            })?;
+            self.screen = Screen::Themes(ThemeScreen {
+                settings_page,
+                menu: ThemeMenu::Apply(code),
+                message: String::new(),
+            });
+            self.repaint_themes(Refresh::Full)
+        })();
+        if let Err(error) = installed {
+            self.theme_error(settings_page, &error)?;
+        }
+        Ok(())
+    }
+
+    /// The dictionary manager: the dictionaries folder, the local scan and
+    /// the installed dictionaries, on the settings page `settings_page`.
+    fn show_dict_settings(&mut self, refresh: Refresh, settings_page: usize) -> Result<(), Error> {
+        let facts = Facts::status(&self.battery);
+        let folder = self.active_dicts_dir().display().to_string();
+        // The index builder runs in the background: an index that appeared
+        // since the service started is ready now.
+        if let Some(service) = self.dict.as_mut() {
+            service.refresh_ready();
+        }
+        let labels: Vec<DictLabel> = self
+            .dict
+            .as_ref()
+            .map(|service| service.dicts.clone())
+            .unwrap_or_default();
+        let default = self.prefs.default_dictionary.clone();
+        let items: Vec<ui_dict_settings::DictItem> = labels
+            .iter()
+            .map(|dict| ui_dict_settings::DictItem {
+                id: &dict.id,
+                name: &dict.name,
+                label: &dict.label,
+                ready: dict.ready,
+                is_default: default.as_deref() == Some(dict.label.as_str()),
+            })
+            .collect();
+        let llm_summary = self.prefs.translate_llm.summary();
+        let model = ui_dict_settings::DictSettingsView {
+            screen: self.ui.bounds().size(),
+            status: facts.status_line(),
+            folder: &folder,
+            dicts: &items,
+            llm_summary: &llm_summary,
+        };
+        let (tree, view) =
+            ui_dict_settings::DictSettingsUi::build(&mut self.ui.text, &self.styles, &model);
+        self.ui.set_tree_with(tree, refresh);
+        self.ui.layout();
+        // The list paginates by the height the layout gave it, so the page
+        // count is known only now.
+        view.sync_pager(&mut self.ui.tree);
+        self.ui.layout();
+        self.screen = Screen::DictSettings {
+            view,
+            settings_page,
+        };
+        self.render_ui()
+    }
+
+    /// The dictionary manager's buttons: back to the settings, the folder
+    /// picker, a local dictionary scan, and the rows that choose the
+    /// default dictionary.
+    fn on_dict_settings_event(&mut self, ev: UiEvent) -> Result<Flow, Error> {
+        use ui_dict_settings::action as a;
+        let UiEvent::Action { id, .. } = ev else {
+            return Ok(Flow::Continue);
+        };
+        let settings_page = match &self.screen {
+            Screen::DictSettings { settings_page, .. } => *settings_page,
+            _ => return Ok(Flow::Continue),
+        };
+        if id >= a::DICT_ITEM {
+            let index = (id - a::DICT_ITEM) as usize;
+            let chosen = self
+                .dict
+                .as_ref()
+                .and_then(|service| service.dicts.get(index))
+                .map(|dict| dict.label.clone());
+            if let Some(label) = chosen {
+                if self.prefs.default_dictionary.as_deref() != Some(label.as_str()) {
+                    self.prefs.default_dictionary = Some(label);
+                    self.save_prefs();
+                }
+                // Rebuilt either way: the tapped row shows the press.
+                self.show_dict_settings(Refresh::Auto, settings_page)?;
+            }
+            return Ok(Flow::Continue);
+        }
+        match id {
+            a::BACK => self.show_settings(Refresh::Full, settings_page)?,
+            a::CHANGE_FOLDER => {
+                let current = self.active_dicts_dir();
+                self.font_picker_return = Some(SoonBack::DictSettings { settings_page });
+                self.show_scan_sources(
+                    Refresh::Full,
+                    ui_scan::PickerMode::DictDestination,
+                    Some(&current),
+                )?;
+            }
+            a::SCAN_LOCAL => {
+                self.scan_kind = ScanKind::Dictionaries;
+                self.scan_return = Some(SoonBack::DictSettings { settings_page });
+                self.show_scan_sources(Refresh::Full, ui_scan::PickerMode::Sources, None)?;
+            }
+            a::LLM_TRANSLATE => {
+                self.show_translate_settings(Refresh::Full, settings_page, None, None, None)?;
+            }
+            a::PREV_PAGE | a::NEXT_PAGE => self.page_dicts(id == a::NEXT_PAGE)?,
+            _ => {}
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Turns the installed dictionary list one page forward or back.
+    fn page_dicts(&mut self, forward: bool) -> Result<(), Error> {
+        use ui_dict_settings::action as a;
+        let id = if forward { a::NEXT_PAGE } else { a::PREV_PAGE };
+        let changed = match &self.screen {
+            Screen::DictSettings { view, .. } => view.handle_pager(&mut self.ui.tree, id),
+            _ => false,
+        };
+        if !changed {
+            return Ok(());
+        }
+        self.ui.layout();
+        self.ui.request_clean_refresh();
+        self.render_ui()
+    }
+
+    /// The large-model translation settings (DICT-002): the switch, the
+    /// supplier preset, the target language, and the address, key and model
+    /// of the reader's own service, with the phone's QR panel.
+    fn show_translate_settings(
+        &mut self,
+        refresh: Refresh,
+        settings_page: usize,
+        editor: Option<translate_set_ui::FieldEditor>,
+        qr_url: Option<String>,
+        message: Option<String>,
+    ) -> Result<(), Error> {
+        let facts = Facts::read(&self.battery, &self.root);
+        let key_summary = self.prefs.translate_llm.api_key_summary();
+        let view = translate_set_ui::TranslateSettingsView {
+            screen: self.ui.bounds().size(),
+            status: facts.status_line(),
+            enabled: self.prefs.translate_llm.enabled,
+            provider_index: self.prefs.translate_llm.provider_index,
+            target_index: translate_set_ui::target_index(&self.prefs.translate_llm.target),
+            endpoint: &self.prefs.translate_llm.endpoint,
+            api_key_summary: &key_summary,
+            model: &self.prefs.translate_llm.model,
+            message: message.as_deref(),
+            editor: editor.as_ref(),
+            qr_url: qr_url.as_deref(),
+        };
+        let (tree, ids) =
+            translate_set_ui::TranslateSettingsUi::build(&mut self.ui.text, &self.styles, &view);
+        self.ui.set_tree_with(tree, refresh);
+        self.screen = Screen::TranslateSettings {
+            ids,
+            settings_page,
+            editor,
+            qr_url,
+            qr_error: message,
+        };
+        self.render_ui()
+    }
+
+    /// The translation settings' buttons: the switch, the presets, the
+    /// language, the three fields and the phone's QR panel.
+    fn on_translate_settings_event(&mut self, ev: UiEvent) -> Result<Flow, Error> {
+        let UiEvent::Action { id, .. } = ev else {
+            return Ok(Flow::Continue);
+        };
+        let Screen::TranslateSettings {
+            settings_page,
+            mut editor,
+            qr_url,
+            ..
+        } = std::mem::replace(&mut self.screen, Screen::Mine)
+        else {
+            return Ok(Flow::Continue);
+        };
+        use translate_set_ui::action as a;
+        use translate_set_ui::EditField;
+
+        // The QR panel closes on Back or on its own button, back onto the
+        // settings it was opened from.
+        if qr_url.is_some() && matches!(id, a::BACK | a::QR_CLOSE) {
+            self.lan_input = None;
+            self.show_translate_settings(Refresh::Auto, settings_page, None, None, None)?;
+            return Ok(Flow::Continue);
+        }
+
+        if let Some(mut ed) = editor.take() {
+            match id {
+                a::BACK | a::FIELD_CANCEL => {
+                    self.lan_input = None;
+                    self.show_translate_settings(Refresh::Auto, settings_page, None, None, None)?;
+                    return Ok(Flow::Continue);
+                }
+                a::FIELD_SAVE | aristotle_ui::keyboard::action::CONFIRM => {
+                    let val = ed.value();
+                    match ed.field {
+                        EditField::Endpoint => self.prefs.translate_llm.set_endpoint(val),
+                        EditField::ApiKey => self.prefs.translate_llm.api_key = val,
+                        EditField::Model => self.prefs.translate_llm.model = val,
+                    }
+                    self.save_translate_llm_prefs();
+                    self.show_translate_settings(
+                        Refresh::Auto,
+                        settings_page,
+                        None,
+                        None,
+                        Some(tr(Msg::TranslateLlmSaved).to_string()),
+                    )?;
+                    return Ok(Flow::Continue);
+                }
+                other => {
+                    let _ = ed.handle_keyboard(other);
+                    self.show_translate_settings(
+                        Refresh::Auto,
+                        settings_page,
+                        Some(ed),
+                        None,
+                        None,
+                    )?;
+                    return Ok(Flow::Continue);
+                }
+            }
+        }
+
+        let mut msg: Option<String> = None;
+        match id {
+            a::BACK => {
+                self.lan_input = None;
+                self.show_dict_settings(Refresh::Full, settings_page)?;
+                return Ok(Flow::Continue);
+            }
+            a::SCAN_QR => {
+                let payload = aristotle_net::lan_input::TranslateConfigPayload {
+                    enabled: self.prefs.translate_llm.enabled,
+                    provider_index: self.prefs.translate_llm.provider_index,
+                    endpoint: self.prefs.translate_llm.endpoint.clone(),
+                    api_key: self.prefs.translate_llm.api_key.clone(),
+                    model: self.prefs.translate_llm.model.clone(),
+                    target: self.prefs.translate_llm.target.clone(),
+                };
+                match aristotle_net::lan_input::LanInputServer::start(
+                    aristotle_net::lan_input::Mode::TranslateConfig(payload),
+                    crate::wake::notify,
+                ) {
+                    Ok(srv) => {
+                        let url = srv.url.clone();
+                        self.lan_input = Some(srv);
+                        self.show_translate_settings(
+                            Refresh::Auto,
+                            settings_page,
+                            None,
+                            Some(url),
+                            None,
+                        )?;
+                        return Ok(Flow::Continue);
+                    }
+                    Err(e) => msg = Some(tf!(Msg::TranslateLlmScanFailed, error = e)),
+                }
+            }
+            i if (a::PROVIDER_BASE
+                ..a::PROVIDER_BASE + translate_set_ui::PROVIDER_COUNT as ActionId)
+                .contains(&i) =>
+            {
+                let index = (i - a::PROVIDER_BASE) as usize;
+                self.prefs.translate_llm.provider_index = index;
+                // A preset fills in its own address and model; the
+                // reader's own keeps what it has, so switching away and
+                // back does not wipe a custom service.
+                if index + 1 < aristotle_net::translate::PRESETS {
+                    let preset = aristotle_net::translate::preset(index);
+                    self.prefs
+                        .translate_llm
+                        .set_endpoint(preset.endpoint.to_string());
+                    self.prefs.translate_llm.model = preset.model.to_string();
+                }
+                self.save_translate_llm_prefs();
+                msg = Some(tf!(
+                    Msg::TranslateLlmPresetSwitched,
+                    provider = translate_set_ui::provider_label(index)
+                ));
+            }
+            i if (a::TARGET_BASE..a::TARGET_BASE + translate_set_ui::TARGET_COUNT as ActionId)
+                .contains(&i) =>
+            {
+                self.prefs.translate_llm.target =
+                    translate_set_ui::target_value((i - a::TARGET_BASE) as usize).to_string();
+                self.save_translate_llm_prefs();
+            }
+            a::TOGGLE_ENABLED => {
+                self.prefs.translate_llm.enabled = !self.prefs.translate_llm.enabled;
+                self.save_translate_llm_prefs();
+            }
+            a::EDIT_ENDPOINT => {
+                let ed = translate_set_ui::FieldEditor::new(
+                    EditField::Endpoint,
+                    &self.prefs.translate_llm.endpoint,
+                );
+                self.show_translate_settings(Refresh::Auto, settings_page, Some(ed), None, None)?;
+                return Ok(Flow::Continue);
+            }
+            a::EDIT_API_KEY => {
+                let ed = translate_set_ui::FieldEditor::new(
+                    EditField::ApiKey,
+                    &self.prefs.translate_llm.api_key,
+                );
+                self.show_translate_settings(Refresh::Auto, settings_page, Some(ed), None, None)?;
+                return Ok(Flow::Continue);
+            }
+            a::EDIT_MODEL => {
+                let ed = translate_set_ui::FieldEditor::new(
+                    EditField::Model,
+                    &self.prefs.translate_llm.model,
+                );
+                self.show_translate_settings(Refresh::Auto, settings_page, Some(ed), None, None)?;
+                return Ok(Flow::Continue);
+            }
+            _ => {}
+        }
+        self.show_translate_settings(Refresh::Auto, settings_page, None, None, msg)?;
+        Ok(Flow::Continue)
+    }
+
+    /// Save the translation settings and drop the service, so the next
+    /// translation starts with the new endpoint, key, model and firewall
+    /// entry instead of the old ones.
+    fn save_translate_llm_prefs(&mut self) {
+        self.save_prefs();
+        self.translate = None;
     }
 
     /// The page that picks the screensaver's own picture.
@@ -5064,7 +6701,6 @@ impl App {
             .device_caps
             .has_warm_light
             .then_some((self.prefs.warmth, LIGHT_STEPS));
-        let wifi = aristotle_hal::wifi::status().badge();
         aristotle_render::page::DeviceBarStatus {
             clock,
             battery_pct: status
@@ -5072,7 +6708,7 @@ impl App {
                 .map(|b| (b * 100.0).round().clamp(0.0, 100.0) as u8),
             hide_battery_pct: !self.prefs.show_battery_pct,
             charging: status.charging,
-            wifi,
+            wifi: self.wifi_status.badge(),
             frontlight: light,
             warmth,
             light_off_label: tr(Msg::BarsLightOff).to_string(),
@@ -5089,8 +6725,24 @@ impl App {
         networks: Vec<aristotle_hal::wifi::WifiNetwork>,
         message: Option<String>,
     ) -> Result<(), Error> {
+        self.wifi_status = self.display_wifi_status(aristotle_hal::wifi::status());
+        self.wifi_refresh_at = Instant::now() + WIFI_SETTINGS_STATUS_POLL;
+        self.render_wifi_settings(refresh, page, settings_page, networks, message)
+    }
+
+    fn render_wifi_settings(
+        &mut self,
+        refresh: Refresh,
+        page: usize,
+        settings_page: usize,
+        networks: Vec<aristotle_hal::wifi::WifiNetwork>,
+        message: Option<String>,
+    ) -> Result<(), Error> {
         let facts = Facts::read(&self.battery, &self.root);
-        let st = aristotle_hal::wifi::status();
+        let st = &self.wifi_status;
+        let message = message.filter(|msg| {
+            st.active_ssid().is_none() || msg != tr(Msg::DeviceSettingsWifiConnecting)
+        });
         let rows: Vec<wifi_set_ui::WifiRow> = networks
             .iter()
             .map(|n| wifi_set_ui::WifiRow {
@@ -5106,11 +6758,12 @@ impl App {
             airplane_mode: st.airplane_mode,
             wifi_enabled: st.enabled,
             scanning: false,
-            connected_ssid: st.connected_ssid.as_deref(),
+            connected_ssid: st.active_ssid(),
             ip: st.ip.as_deref(),
             message: message.as_deref(),
             networks: &rows,
         };
+        aristotle_ui::status::set_wifi_badge(st.badge());
         let (tree, ids) =
             wifi_set_ui::WifiSettingsUi::build(&mut self.ui.text, &self.styles, &view);
         self.ui.set_tree_with(tree, refresh);
@@ -5120,6 +6773,7 @@ impl App {
             self.ui.layout();
         }
         ids.sync_pager(&mut self.ui.tree);
+        let page = self.ui.tree.page(ids.list).0;
         self.screen = Screen::WifiSettings {
             ids,
             page,
@@ -5158,32 +6812,25 @@ impl App {
             _ => return Ok(Flow::Continue),
         };
         match id {
-            wifi_set_ui::action::AIRPLANE => {
+            wifi_set_ui::action::AIRPLANE | wifi_set_ui::action::WIFI_TOGGLE => {
+                let result = if id == wifi_set_ui::action::AIRPLANE {
+                    self.toggle_airplane()
+                } else {
+                    self.toggle_quick_wifi()
+                };
                 let st = aristotle_hal::wifi::status();
-                let _ = aristotle_hal::wifi::set_wireless_enabled(st.airplane_mode);
-                if st.airplane_mode {
-                    self.time_sync.schedule_auto(Duration::from_secs(4));
-                }
-                let nets = if st.airplane_mode {
+                let nets = if st.enabled && !st.airplane_mode {
                     aristotle_hal::wifi::scan().unwrap_or_default()
                 } else {
                     Vec::new()
                 };
-                self.show_wifi_settings(Refresh::Auto, 0, settings_page, nets, None)?;
-            }
-            wifi_set_ui::action::WIFI_TOGGLE => {
-                let st = aristotle_hal::wifi::status();
-                let target = !(st.enabled && !st.airplane_mode);
-                let _ = aristotle_hal::wifi::set_wireless_enabled(target);
-                if target {
-                    self.time_sync.schedule_auto(Duration::from_secs(4));
-                }
-                let nets = if target {
-                    aristotle_hal::wifi::scan().unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                self.show_wifi_settings(Refresh::Auto, 0, settings_page, nets, None)?;
+                self.show_wifi_settings(
+                    Refresh::Auto,
+                    0,
+                    settings_page,
+                    nets,
+                    result.err().map(|e| e.to_string()),
+                )?;
             }
             wifi_set_ui::action::SCAN => {
                 let nets = aristotle_hal::wifi::scan().unwrap_or_default();
@@ -5218,6 +6865,105 @@ impl App {
         Ok(Flow::Continue)
     }
 
+    fn poll_wifi_status(&mut self) -> Result<(), Error> {
+        let refresh_due = Instant::now() >= self.wifi_refresh_at;
+        if refresh_due {
+            let interval = if matches!(self.screen, Screen::WifiSettings { .. }) {
+                WIFI_SETTINGS_STATUS_POLL
+            } else {
+                WIFI_STATUS_POLL
+            };
+            self.wifi_refresh_at = Instant::now() + interval;
+            refresh_wifi_status();
+        }
+
+        let ready = WIFI_STATUS_READY.swap(false, Ordering::AcqRel);
+        let previous = if ready || refresh_due {
+            aristotle_hal::wifi::cached_status()
+                .map(|(st, _)| self.display_wifi_status(st))
+                .filter(|st| *st != self.wifi_status)
+                .map(|st| std::mem::replace(&mut self.wifi_status, st))
+        } else {
+            None
+        };
+        if previous.is_some() {
+            if let Some(mut state) = self.ui.quick_panel_state() {
+                let wifi = &self.wifi_status;
+                let wifi_on = wifi.enabled && !wifi.airplane_mode;
+                if state.wifi_on != wifi_on || state.airplane_mode != wifi.airplane_mode {
+                    state.wifi_on = wifi_on;
+                    state.airplane_mode = wifi.airplane_mode;
+                    self.ui.set_quick_panel(&self.styles, Some(state));
+                    self.render_ui()?;
+                }
+            }
+        }
+        let current = &self.wifi_status;
+        let badge = current.badge();
+        if let Some(previous) = previous {
+            aristotle_ui::status::set_wifi_badge(badge);
+            let association_changed = previous.active_ssid() != current.active_ssid();
+            let airplane_changed = previous.airplane_mode != current.airplane_mode;
+            match &self.screen {
+                Screen::Settings { page, .. } if association_changed || airplane_changed => {
+                    return self.show_settings(Refresh::Auto, *page);
+                }
+                Screen::WifiSettings {
+                    page,
+                    settings_page,
+                    networks,
+                    message,
+                    ..
+                } if association_changed
+                    || airplane_changed
+                    || previous.enabled != current.enabled
+                    || previous.ip != current.ip =>
+                {
+                    return self.render_wifi_settings(
+                        Refresh::Auto,
+                        *page,
+                        *settings_page,
+                        networks.clone(),
+                        message.clone(),
+                    );
+                }
+                _ => {}
+            }
+            if aristotle_ui::status::wifi_badge_icon(previous.badge())
+                != aristotle_ui::status::wifi_badge_icon(badge)
+                && aristotle_ui::status::update_wifi_badge(&mut self.ui.tree, badge)
+            {
+                self.render_ui()?;
+            }
+        }
+
+        if let Screen::Reader(r) = &mut self.screen {
+            use aristotle_screen::BarItem;
+            if !r.session.has_book() {
+                return Ok(());
+            }
+            let needs_redraw = std::mem::take(&mut self.reader_wifi_needs_redraw);
+            let cfg = &r.session.style.bar_config;
+            let shows_wifi = |slots: &[BarItem]| {
+                slots.contains(&BarItem::Wifi) || slots.contains(&BarItem::DeviceStatusGroup)
+            };
+            if (needs_redraw || r.session.deco.status.wifi != badge)
+                && ((cfg.show_header && shows_wifi(&cfg.header_slots))
+                    || (cfg.show_footer && shows_wifi(&cfg.footer_slots)))
+            {
+                let mut status = r.session.deco.status.clone();
+                status.wifi = badge;
+                r.session.set_bar_status(status);
+                if let Some(view) = self.ui.tree.widget_mut::<PageView>(r.page_node) {
+                    view.page = r.session.page(r.session.current)?;
+                    self.ui.tree.invalidate(r.page_node, Refresh::Auto);
+                    self.render_ui()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn show_bluetooth_settings(
         &mut self,
@@ -5229,8 +6975,32 @@ impl App {
         message: Option<String>,
         auth_prompt: Option<bt_ui::BluetoothAuthPrompt>,
     ) -> Result<(), Error> {
+        self.show_bluetooth_settings_with_status(
+            refresh,
+            page,
+            settings_page,
+            devices,
+            scanning,
+            message,
+            auth_prompt,
+            bluetooth::status_fast(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_bluetooth_settings_with_status(
+        &mut self,
+        refresh: Refresh,
+        page: usize,
+        settings_page: usize,
+        devices: Vec<bluetooth::BluetoothDevice>,
+        scanning: bool,
+        message: Option<String>,
+        auth_prompt: Option<bt_ui::BluetoothAuthPrompt>,
+        st: bluetooth::BluetoothStatus,
+    ) -> Result<(), Error> {
         let facts = Facts::read(&self.battery, &self.root);
-        let st = aristotle_hal::bluetooth::status();
+        let devices = if st.powered { devices } else { Vec::new() };
         let rows: Vec<bt_ui::BluetoothRow> = devices
             .iter()
             .map(|d| bt_ui::BluetoothRow {
@@ -5241,19 +7011,12 @@ impl App {
                 rssi: d.rssi,
             })
             .collect();
-        let connected_row = st.connected_device.as_ref().map(|d| bt_ui::BluetoothRow {
-            mac: d.mac.clone(),
-            name: d.name.clone(),
-            paired: d.paired,
-            connected: d.connected,
-            rssi: d.rssi,
-        });
         let view = bt_ui::BluetoothSettingsView {
             status: facts.status_line(),
             available: st.available,
             powered: st.powered,
             scanning,
-            connected_device: connected_row.as_ref(),
+            connected_device: rows.iter().find(|row| row.connected),
             message: message.as_deref(),
             devices: &rows,
             auth_prompt: auth_prompt.as_ref(),
@@ -5280,14 +7043,51 @@ impl App {
         self.render_ui()
     }
 
+    fn open_bluetooth_settings(&mut self, settings_page: usize) -> Result<(), Error> {
+        let status = bluetooth::status_fast();
+        if self.bt_worker.is_none()
+            && status.powered
+            && status.backend == bluetooth::BluetoothBackend::BlueZ
+        {
+            self.start_bluetooth_scan();
+        }
+        self.show_bluetooth_settings_with_status(
+            Refresh::Full,
+            0,
+            settings_page,
+            Vec::new(),
+            self.bt_worker.is_some(),
+            None,
+            None,
+            status,
+        )
+    }
+
     fn start_bluetooth_scan(&mut self) {
-        let (tx, rx) = std::sync::mpsc::channel();
+        self.start_bluetooth_settings_operation(true, || bluetooth::scan(5));
+    }
+
+    fn start_bluetooth_settings_operation(
+        &mut self,
+        reset_page: bool,
+        operation: impl FnOnce() -> std::io::Result<Vec<bluetooth::BluetoothDevice>> + Send + 'static,
+    ) {
+        let (tx, rx) = wake::channel();
         self.bt_worker = Some(rx);
         std::thread::spawn(move || {
-            let devices = aristotle_hal::bluetooth::scan(5)
-                .unwrap_or_else(|_| aristotle_hal::bluetooth::list_devices());
-            let _ = tx.send(BluetoothWorkerMsg::ScanDone(devices));
-            wake::notify();
+            let (status, devices, error) = match operation() {
+                Ok(devices) => (bluetooth::status_fast(), devices, None),
+                Err(error) => {
+                    let (status, devices) = bluetooth::status_with_devices();
+                    (status, devices, Some(error))
+                }
+            };
+            let _ = tx.send(BluetoothWorkerMsg::SettingsDone {
+                status,
+                devices,
+                error,
+                reset_page,
+            });
         });
     }
 
@@ -5314,17 +7114,103 @@ impl App {
     }
 
     fn poll_bluetooth_worker(&mut self, input: Option<&mut Input>) -> Result<(), Error> {
-        let msg = match self.bt_worker.as_ref().map(|rx| rx.try_recv()) {
-            Some(Ok(m)) => {
-                self.bt_worker = None;
-                m
+        let msg = loop {
+            match self.bt_worker.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(BluetoothWorkerMsg::QuickPoweredOn)) => {
+                    if let Some(mut state) = self.ui.quick_panel_state() {
+                        state.bluetooth_on = true;
+                        self.ui.set_quick_panel(&self.styles, Some(state));
+                        self.render_ui()?;
+                    }
+                }
+                Some(Ok(m)) => {
+                    self.bt_worker = None;
+                    break m;
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    self.bt_worker = None;
+                    return Ok(());
+                }
+                _ => return Ok(()),
             }
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                self.bt_worker = None;
-                return Ok(());
-            }
-            _ => return Ok(()),
         };
+
+        if let BluetoothWorkerMsg::QuickDone {
+            status,
+            devices,
+            error,
+        } = msg
+        {
+            if let Some(inp) = input {
+                inp.refresh_bluetooth_inputs();
+            }
+            if let Some(error) = &error {
+                eprintln!("aristotle: quick panel Bluetooth: {error}");
+            }
+            if let Some(mut state) = self.ui.quick_panel_state() {
+                state.bluetooth_on = status.powered;
+                state.action_failed |= error.is_some();
+                self.ui.set_quick_panel(&self.styles, Some(state));
+            }
+            if let Screen::BluetoothSettings {
+                page,
+                settings_page,
+                ..
+            } = self.screen
+            {
+                return self.show_bluetooth_settings_with_status(
+                    Refresh::Auto,
+                    page,
+                    settings_page,
+                    devices,
+                    false,
+                    error.map(|error| error.to_string()),
+                    None,
+                    status,
+                );
+            }
+            if self.ui.quick_panel_state().is_some() {
+                self.render_ui()?;
+            }
+            return Ok(());
+        }
+
+        if let BluetoothWorkerMsg::SettingsDone {
+            status,
+            devices,
+            error,
+            reset_page,
+        } = msg
+        {
+            if let Some(inp) = input {
+                inp.refresh_bluetooth_inputs();
+            }
+            if let Some(mut state) = self.ui.quick_panel_state() {
+                state.bluetooth_on = status.powered;
+                self.ui.set_quick_panel(&self.styles, Some(state));
+            }
+            if let Screen::BluetoothSettings {
+                page,
+                settings_page,
+                ..
+            } = self.screen
+            {
+                return self.show_bluetooth_settings_with_status(
+                    Refresh::Auto,
+                    if reset_page { 0 } else { page },
+                    settings_page,
+                    devices,
+                    false,
+                    error.map(|error| error.to_string()),
+                    None,
+                    status,
+                );
+            }
+            if self.ui.quick_panel_state().is_some() {
+                self.render_ui()?;
+            }
+            return Ok(());
+        }
 
         let (page, settings_page, prev_devices) = match &self.screen {
             Screen::BluetoothSettings {
@@ -5348,17 +7234,9 @@ impl App {
         };
 
         match msg {
-            BluetoothWorkerMsg::ScanDone(devices) => {
-                self.show_bluetooth_settings(
-                    Refresh::Auto,
-                    0,
-                    settings_page,
-                    devices,
-                    false,
-                    None,
-                    None,
-                )?;
-            }
+            BluetoothWorkerMsg::QuickPoweredOn
+            | BluetoothWorkerMsg::QuickDone { .. }
+            | BluetoothWorkerMsg::SettingsDone { .. } => unreachable!(),
             BluetoothWorkerMsg::PairDone {
                 name,
                 outcome,
@@ -5478,6 +7356,11 @@ impl App {
             _ => return Ok(Flow::Continue),
         };
 
+        // Back and paging remain available while the worker owns the radio.
+        if self.bt_worker.is_some() {
+            return Ok(Flow::Continue);
+        }
+
         // Handle active PIN entry or SSP Passkey confirmation modal first.
         if let Some(mut modal) = auth_prompt.take() {
             match id {
@@ -5563,34 +7446,33 @@ impl App {
 
         match id {
             bt_ui::action::BT_TOGGLE => {
-                let st = aristotle_hal::bluetooth::status();
-                let target = !st.powered;
-                let msg = aristotle_hal::bluetooth::set_powered(target)
-                    .err()
-                    .map(|e| e.to_string());
-                if target && msg.is_none() {
-                    let devs = aristotle_hal::bluetooth::list_devices();
-                    self.start_bluetooth_scan();
-                    self.show_bluetooth_settings(
-                        Refresh::Auto,
-                        0,
-                        settings_page,
-                        devs,
-                        true,
-                        None,
-                        None,
-                    )?;
-                } else {
-                    self.show_bluetooth_settings(
-                        Refresh::Auto,
-                        0,
-                        settings_page,
-                        Vec::new(),
-                        false,
-                        msg,
-                        None,
-                    )?;
+                let status = bluetooth::status_fast();
+                let target = !status.powered;
+                let check = self.check_bluetooth_power_change(target);
+                if check.is_ok() {
+                    self.start_bluetooth_settings_operation(true, move || {
+                        bluetooth::set_powered(target)?;
+                        if target
+                            && bluetooth::status_fast().backend
+                                == bluetooth::BluetoothBackend::BlueZ
+                        {
+                            bluetooth::scan(5)
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    });
                 }
+                let scanning = target && self.bt_worker.is_some();
+                self.show_bluetooth_settings_with_status(
+                    Refresh::Auto,
+                    page,
+                    settings_page,
+                    devices,
+                    scanning,
+                    check.err().map(|error| error.to_string()),
+                    None,
+                    status,
+                )?;
             }
             bt_ui::action::SCAN => {
                 if !scanning {
@@ -5606,43 +7488,18 @@ impl App {
                     )?;
                 }
             }
-            bt_ui::action::DISCONNECT => {
-                let msg = if let Some(dev) = aristotle_hal::bluetooth::status().connected_device {
-                    aristotle_hal::bluetooth::disconnect(&dev.mac)
-                        .err()
-                        .map(|e| e.to_string())
-                } else {
-                    None
-                };
-                let devs = aristotle_hal::bluetooth::list_devices();
-                self.show_bluetooth_settings(
-                    Refresh::Auto,
-                    page,
-                    settings_page,
-                    devs,
-                    false,
-                    msg,
-                    None,
-                )?;
-            }
-            bt_ui::action::FORGET_CURRENT => {
-                let msg = if let Some(dev) = aristotle_hal::bluetooth::status().connected_device {
-                    aristotle_hal::bluetooth::remove(&dev.mac)
-                        .err()
-                        .map(|e| e.to_string())
-                } else {
-                    None
-                };
-                let devs = aristotle_hal::bluetooth::list_devices();
-                self.show_bluetooth_settings(
-                    Refresh::Auto,
-                    0,
-                    settings_page,
-                    devs,
-                    false,
-                    msg,
-                    None,
-                )?;
+            bt_ui::action::DISCONNECT | bt_ui::action::FORGET_CURRENT => {
+                if let Some(device) = devices.into_iter().find(|device| device.connected) {
+                    let forget = id == bt_ui::action::FORGET_CURRENT;
+                    self.start_bluetooth_settings_operation(forget, move || {
+                        if forget {
+                            bluetooth::remove(&device.mac)?;
+                        } else {
+                            bluetooth::disconnect(&device.mac)?;
+                        }
+                        Ok(bluetooth::list_devices())
+                    });
+                }
             }
             id if id >= bt_ui::action::PAIR_PIN_BASE => {
                 let idx = (id - bt_ui::action::PAIR_PIN_BASE) as usize;
@@ -5994,12 +7851,8 @@ impl App {
                     if !needs_relayout {
                         reading.session.set_bar_config(new_config);
                     }
-                    let menu_settings = reading.settings;
                     self.screen = Screen::Reader(reading);
-                    self.rebuild_reader(Refresh::Full)?;
-                    if needs_relayout {
-                        self.request_restyle(menu_settings)?;
-                    }
+                    self.relayout_reader_for_orientation()?;
                     return Ok(Flow::Continue);
                 }
             }
@@ -6156,6 +8009,14 @@ impl App {
         }
         match id {
             a::BACK => return self.show_mine(Refresh::Full).map(|_| Flow::Continue),
+            theme_action::SETTINGS_ENTRY => {
+                self.screen = Screen::Themes(ThemeScreen {
+                    settings_page: page,
+                    menu: ThemeMenu::List(0),
+                    message: String::new(),
+                });
+                return self.repaint_themes(Refresh::Full).map(|_| Flow::Continue);
+            }
             a::RETURN_KINDLE => {
                 self.exit_target = launcher::Target::Kindle;
                 return Ok(Flow::Quit);
@@ -6191,15 +8052,7 @@ impl App {
                     .map(|_| Flow::Continue);
             }
             a::BLUETOOTH_SETTINGS => {
-                let devs = aristotle_hal::bluetooth::list_devices();
-                let st = aristotle_hal::bluetooth::status();
-                let scanning = st.powered;
-                if scanning {
-                    self.start_bluetooth_scan();
-                }
-                return self
-                    .show_bluetooth_settings(Refresh::Full, 0, page, devs, scanning, None, None)
-                    .map(|_| Flow::Continue);
+                return self.open_bluetooth_settings(page).map(|_| Flow::Continue);
             }
             a::TTS_SETTINGS => {
                 return self
@@ -6264,21 +8117,8 @@ impl App {
                     .map(|_| Flow::Continue);
             }
             a::DICTIONARY => {
-                if let Some(svc) = &self.dict {
-                    if !svc.dicts.is_empty() {
-                        let cur_idx = self
-                            .prefs
-                            .default_dictionary
-                            .as_deref()
-                            .and_then(|name| svc.dicts.iter().position(|d| d.label == name))
-                            .unwrap_or(0);
-                        let next = &svc.dicts[(cur_idx + 1) % svc.dicts.len()];
-                        self.prefs.default_dictionary = Some(next.label.clone());
-                        self.save_prefs();
-                    }
-                }
                 return self
-                    .show_settings(Refresh::Auto, page)
+                    .show_dict_settings(Refresh::Full, page)
                     .map(|_| Flow::Continue);
             }
             a::APP_PIN => {
@@ -6456,6 +8296,20 @@ impl App {
                     .show_settings(Refresh::Auto, page)
                     .map(|_| Flow::Continue);
             }
+            a::ENABLE_BOOKSOURCE => {
+                self.prefs.enable_booksource = !self.prefs.enable_booksource;
+                let _ = self.prefs.save(self.lib.data_dir());
+                return self
+                    .show_settings(Refresh::Auto, page)
+                    .map(|_| Flow::Continue);
+            }
+            a::ENABLE_ZLIBRARY => {
+                self.prefs.enable_zlibrary = !self.prefs.enable_zlibrary;
+                let _ = self.prefs.save(self.lib.data_dir());
+                return self
+                    .show_settings(Refresh::Auto, page)
+                    .map(|_| Flow::Continue);
+            }
             a::ENABLE_JIANGUOYUN => {
                 self.prefs.enable_jianguoyun = !self.prefs.enable_jianguoyun;
                 let _ = self.prefs.save(self.lib.data_dir());
@@ -6552,12 +8406,29 @@ impl App {
             .map(|m| self.last_touch + Duration::from_secs(m as u64 * 60))
     }
 
+    fn retained_reader(&self) -> Option<&Reading> {
+        match &self.screen {
+            Screen::Reader(r) => Some(r.as_ref()),
+            Screen::ReaderBars {
+                back: ReaderBarsReturn::Reader { reading, .. },
+                ..
+            } => Some(reading.as_ref()),
+            Screen::TtsPlayer { state, .. } => Some(state.reader.as_ref()),
+            Screen::TtsSettings {
+                back: TtsSettingsReturn::TtsPlayer(state),
+                ..
+            } => Some(state.reader.as_ref()),
+            _ => None,
+        }
+    }
+
     /// Save progress and switch the light off; powerd controls CPU suspend.
     fn fall_asleep(&mut self, by_powerd: bool) -> Result<(), Error> {
         if self.usb_mode == UsbMode::DriveMode {
             perf!("power: ignoring fall_asleep in USB DriveMode");
             return Ok(());
         }
+        self.close_quick_panel()?;
         // The snapshot and the progress need the book back from a layout.
         self.settle_restyle()?;
         // Finish an opening without repainting; cancel work without a snapshot.
@@ -7087,10 +8958,17 @@ impl App {
 
     /// Redraw the current screen with the requested refresh mode.
     fn repaint_screen(&mut self, refresh: Refresh) -> Result<(), Error> {
+        self.with_library_channels(|app| app.repaint_screen_with_channels(refresh))
+    }
+
+    fn repaint_screen_with_channels(&mut self, refresh: Refresh) -> Result<(), Error> {
         match &self.screen {
             Screen::Home { .. } => self.show_home(refresh),
+            Screen::Themes(_) => self.repaint_themes(refresh),
             Screen::Library { .. } => self.show_library(refresh),
-            Screen::Search { .. } => self.show_search(refresh),
+            Screen::Search { .. } => self.repaint_search(refresh),
+            Screen::ShelfNameEdit { .. } => self.repaint_shelf_name_editor(refresh),
+            Screen::ShelfBooksManage { .. } => self.repaint_shelf_books_manager(refresh, 0),
             Screen::Mine => self.show_mine(refresh),
             Screen::About => self.show_about(refresh),
             Screen::Ota { .. } => self.show_ota(refresh),
@@ -7226,6 +9104,23 @@ impl App {
                 let state = state.clone();
                 self.show_scan(refresh, state)
             }
+            Screen::DictSettings { settings_page, .. } => {
+                let settings_page = *settings_page;
+                self.show_dict_settings(refresh, settings_page)
+            }
+            Screen::TranslateSettings {
+                settings_page,
+                editor,
+                qr_url,
+                qr_error,
+                ..
+            } => self.show_translate_settings(
+                refresh,
+                *settings_page,
+                editor.clone(),
+                qr_url.clone(),
+                qr_error.clone(),
+            ),
             Screen::QuoteLibrary { tab, page } => {
                 let (tab, page) = (*tab, *page);
                 self.show_quote_library_page(refresh, tab, page)
@@ -7281,6 +9176,8 @@ impl App {
                 self.show_weread_shelf(refresh, page)
             }
             Screen::JianguoyunLogin => self.show_jianguoyun_login(refresh),
+            Screen::BookSource => self.show_booksource(refresh),
+            Screen::ZLibrary => self.show_zlibrary(refresh),
             Screen::JianguoyunShelf(_) => {
                 let page = self.list_page();
                 self.show_jianguoyun_shelf(refresh, page)
@@ -7440,7 +9337,11 @@ impl App {
         }
         let shows_clock = matches!(
             self.screen,
-            Screen::Home { .. } | Screen::TimeSettings { .. } | Screen::Settings { .. }
+            Screen::Home { .. }
+                | Screen::TimeSettings { .. }
+                | Screen::Settings { .. }
+                | Screen::BookSource
+                | Screen::ZLibrary
         ) || self.reader_shows_clock();
         if !shows_clock {
             return None;
@@ -7457,6 +9358,9 @@ impl App {
         if (t.hour, t.minute) == self.home_clock {
             return Ok(());
         }
+        if self.themes.has_pages() {
+            self.update_theme_variables();
+        }
         match &self.screen {
             Screen::Home { .. } => {
                 let time = aristotle_screen::format_clock_hm(t.hour, t.minute, system::clock_24h());
@@ -7464,6 +9368,7 @@ impl App {
                     return Ok(());
                 };
                 view.set_time(&mut self.ui.tree, &time);
+                view.update_theme(&mut self.ui.tree, &self.themes.variables);
                 self.ui.layout();
                 self.home_clock = (t.hour, t.minute);
                 if t.minute == 0 {
@@ -7483,6 +9388,18 @@ impl App {
                 let (page, settings_page, message) = (*page, *settings_page, message.clone());
                 self.show_time_settings(Refresh::Auto, page, settings_page, message)?;
             }
+            Screen::BookSource => {
+                self.home_clock = (t.hour, t.minute);
+                if self.ui.quick_panel_state().is_none() {
+                    self.show_booksource(Refresh::Auto)?;
+                }
+            }
+            Screen::ZLibrary => {
+                self.home_clock = (t.hour, t.minute);
+                if self.ui.quick_panel_state().is_none() {
+                    self.show_zlibrary(Refresh::Auto)?;
+                }
+            }
             Screen::Settings { page, .. } => {
                 self.home_clock = (t.hour, t.minute);
                 let page = *page;
@@ -7501,6 +9418,11 @@ impl App {
             }
             _ => {
                 self.home_clock = (t.hour, t.minute);
+                if self.ui.quick_panel_state().is_some()
+                    && self.themes.active.pages[ThemePage::QuickPanel as usize].is_some()
+                {
+                    self.render_ui()?;
+                }
             }
         }
         Ok(())
@@ -7552,13 +9474,18 @@ impl App {
             if STOP.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            let timeout = self.poll_timeout(monotonic_us(), Instant::now());
+            let now = Instant::now();
+            let mut timeout = self.poll_timeout(monotonic_us(), now);
+            if self.asleep.is_none() && self.usb_mode != UsbMode::DriveMode {
+                timeout = timeout.min(self.wifi_refresh_at.saturating_duration_since(now));
+            }
             let events = match input.poll_with_worker(timeout, self.sleep_ctl.fd(), Some(worker)) {
                 Ok(e) => e,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e.into()),
             };
             wake::drain();
+            let was_asleep = self.asleep.is_some();
             for ev in &events.touch {
                 if self.on_touch(ev)? == Flow::Quit {
                     return Ok(());
@@ -7606,9 +9533,18 @@ impl App {
             self.watch_sleep()?;
             self.restore_dimmed_light(false);
             self.panel.poll();
+            if std::mem::take(&mut self.refresh_bluetooth_input) {
+                input.refresh_bluetooth_inputs();
+            }
             self.poll_bluetooth_worker(Some(input))?;
             if self.usb_mode != UsbMode::DriveMode {
                 self.background()?;
+                if self.asleep.is_none() {
+                    if was_asleep {
+                        self.wifi_refresh_at = Instant::now();
+                    }
+                    self.poll_wifi_status()?;
+                }
                 let now = Instant::now();
                 if self.sleep_deadline().is_some_and(|d| now >= d)
                     && self.sleep_ctl.request_sleep(now)
@@ -7700,6 +9636,7 @@ impl App {
             UsbAction::None => {}
             UsbAction::SaveAndFreeze => {
                 perf!("usb: entering drive mode; settling in-flight work and saving progress");
+                self.close_quick_panel()?;
                 self.sleep_watch = None;
                 // 1. Settle in-flight restyle, cancel openings and worker tasks (Item 6):
                 self.settle_restyle()?;
@@ -7794,14 +9731,20 @@ impl App {
 
     /// Whether the UI tree (not the page-turn path) owns input right now.
     fn ui_driven(&self) -> bool {
+        if self.ui.quick_panel_state().is_some() {
+            return true;
+        }
         match &self.screen {
             Screen::Home { .. }
             | Screen::Library { .. }
             | Screen::Search { .. }
+            | Screen::ShelfNameEdit { .. }
+            | Screen::ShelfBooksManage { .. }
             | Screen::Mine
             | Screen::About
             | Screen::ComingSoon { .. }
             | Screen::Settings { .. }
+            | Screen::Themes(_)
             | Screen::ReaderBars { .. }
             | Screen::WifiSettings { .. }
             | Screen::BluetoothSettings { .. }
@@ -7814,6 +9757,8 @@ impl App {
             | Screen::Typeset { .. }
             | Screen::Network(_)
             | Screen::Scan { .. }
+            | Screen::DictSettings { .. }
+            | Screen::TranslateSettings { .. }
             | Screen::QuoteLibrary { .. }
             | Screen::Marks { .. }
             | Screen::QuoteAdd { .. }
@@ -7828,7 +9773,9 @@ impl App {
             | Screen::Ota { .. }
             | Screen::WereadShelf(_)
             | Screen::JianguoyunLogin
-            | Screen::JianguoyunShelf(_) => true,
+            | Screen::JianguoyunShelf(_)
+            | Screen::ZLibrary => true,
+            Screen::BookSource => !self.booksource_modal_active(),
             Screen::Reader(r) => r.menu_open || !r.overlay.is_none(),
             Screen::Opening => self.opening.as_ref().is_some_and(|o| o.menu_open),
         }
@@ -7843,11 +9790,17 @@ impl App {
     /// Work done between events: adopting page numbers, saving progress,
     /// the clock in the status line.
     fn background(&mut self) -> Result<(), Error> {
+        self.with_library_channels(Self::background_with_channels)
+    }
+
+    fn background_with_channels(&mut self) -> Result<(), Error> {
         if self.usb_mode == UsbMode::DriveMode {
             return Ok(());
         }
         if self.asleep.is_some() {
             self.poll_net()?;
+            self.poll_booksource()?;
+            self.poll_zlibrary()?;
             self.poll_tts()?;
             if self.tts_active() {
                 if let Some(last) = self.tts_defer_at {
@@ -7868,16 +9821,23 @@ impl App {
         // The book being laid out again after a change of typography: start
         // the layout when the changes have settled, take it over when it
         // comes back.
+        self.poll_theme_download()?;
         self.poll_restyle()?;
         self.poll_lookup()?;
         self.poll_translate()?;
         self.poll_tts()?;
         self.poll_lan_input()?;
         self.poll_net()?;
+        self.poll_booksource()?;
+        self.poll_zlibrary()?;
         self.poll_weread()?;
         self.poll_weread_web()?;
         self.poll_weread_readtime();
+        let reader_updates = self.panel.full_updates();
         self.poll_weread_notes()?;
+        if self.themes.reader_chrome.is_some() {
+            self.restore_reader_margins(reader_updates)?;
+        }
         self.poll_scan()?;
         self.poll_covers()?;
         self.poll_wifi()?;
@@ -8062,6 +10022,404 @@ impl App {
         Ok(())
     }
 
+    fn quick_panel_allowed(&self) -> bool {
+        self.asleep.is_none()
+            && !self.booksource_modal_active()
+            && self.usb_mode != UsbMode::DriveMode
+            && self.actions.is_none()
+            && !(matches!(self.screen, Screen::QuoteLibrary { .. })
+                && self.pending_delete_quote.is_some())
+            && !matches!(
+                self.screen,
+                Screen::PinLock { .. }
+                    | Screen::Themes(ThemeScreen {
+                        menu: ThemeMenu::Code(_) | ThemeMenu::Download { .. },
+                        ..
+                    })
+                    | Screen::BluetoothSettings {
+                        auth_prompt: Some(_),
+                        ..
+                    }
+                    | Screen::TranslateSettings {
+                        editor: Some(_),
+                        ..
+                    }
+                    | Screen::TranslateSettings {
+                        qr_url: Some(_),
+                        ..
+                    }
+                    | Screen::TtsSettings {
+                        editor: Some(_),
+                        ..
+                    }
+            )
+            && !matches!(&self.screen, Screen::Reader(r)
+                if !r.overlay.is_none() || r.gestures.holding())
+            && !self.opening.as_ref().is_some_and(|o| o.gestures.holding())
+    }
+
+    fn is_quick_panel_swipe(&self, swipe: Option<Gesture>) -> bool {
+        matches!(swipe, Some(Gesture::Swipe { dir: Direction::Down, from, .. })
+            if from.y < self.ui.bounds().h / 2)
+    }
+
+    fn open_quick_panel(&mut self) -> Result<(), Error> {
+        use aristotle_screen::Orientation;
+        self.ui.reset_gestures();
+        let book_id = self
+            .retained_reader()
+            .map(|r| r.session.id.as_str())
+            .or_else(|| self.opening.as_ref().map(|o| o.id.as_str()));
+        let orientation = book_id.map_or(self.prefs.orientation, |id| {
+            self.prefs.orientation_for_book(id)
+        });
+        if let Screen::Reader(r) = &mut self.screen {
+            r.gestures.reset();
+        }
+        if let Some(o) = &mut self.opening {
+            o.gestures.reset();
+        }
+        let wifi = if matches!(self.panel, Panel::Device(_)) {
+            self.display_wifi_status(aristotle_hal::wifi::status())
+        } else {
+            self.wifi_status.clone()
+        };
+        let bluetooth_on =
+            matches!(self.panel, Panel::Device(_)) && bluetooth::status_fast().powered;
+        let state = QuickPanelState {
+            frontlight_on: self.light_step() > 0,
+            auto_brightness: self.prefs.auto_brightness,
+            brightness_step: self.light_step() as u8,
+            wifi_on: wifi.enabled && !wifi.airplane_mode,
+            airplane_mode: wifi.airplane_mode,
+            bluetooth_on,
+            orientation: Orientation::from_index(orientation),
+            ..QuickPanelState::default()
+        };
+        if self.themes.active.pages[ThemePage::QuickPanel as usize].is_some() {
+            self.update_theme_variables();
+            self.set_quick_panel_theme();
+        }
+        self.ui.set_quick_panel(&self.styles, Some(state));
+        self.render_ui()
+    }
+
+    fn close_quick_panel(&mut self) -> Result<(), Error> {
+        if self.ui.quick_panel_state().is_some() {
+            self.ui.reset_gestures();
+            self.ui.set_quick_panel(&self.styles, None);
+            if matches!(self.screen, Screen::BookSource) {
+                return self.show_booksource(Refresh::Auto);
+            }
+            if matches!(self.screen, Screen::ZLibrary) {
+                return self.show_zlibrary(Refresh::Auto);
+            }
+            self.render_ui()?;
+        }
+        Ok(())
+    }
+
+    // Kindle has one wirelessEnable switch for Wi-Fi and its stock airplane
+    // indicator. Track the app's explicit airplane choice separately from Wi-Fi off.
+    fn display_wifi_status(
+        &self,
+        mut st: aristotle_hal::wifi::WifiStatus,
+    ) -> aristotle_hal::wifi::WifiStatus {
+        st.enabled &= !st.airplane_mode;
+        st.airplane_mode = self.prefs.airplane_wifi_before.is_some();
+        st
+    }
+
+    fn set_quick_wifi(&mut self, on: bool) -> std::io::Result<()> {
+        aristotle_hal::wifi::set_wireless_enabled(on)?;
+        if on {
+            self.time_sync.schedule_auto(Duration::from_secs(4));
+        }
+        self.wifi_refresh_at = Instant::now();
+        Ok(())
+    }
+
+    fn toggle_quick_wifi(&mut self) -> std::io::Result<()> {
+        let st = self.display_wifi_status(aristotle_hal::wifi::status());
+        let on = !(st.enabled && !st.airplane_mode);
+        self.set_quick_wifi(on)?;
+        if on && self.prefs.airplane_wifi_before.take().is_some() {
+            self.save_prefs();
+        }
+        Ok(())
+    }
+
+    fn check_bluetooth_power_change(&self, on: bool) -> std::io::Result<()> {
+        if self.bt_worker.is_some() {
+            return Err(std::io::Error::other("Bluetooth operation in progress"));
+        }
+        if on && self.prefs.airplane_wifi_before.is_some() {
+            return Err(std::io::Error::other(tr(Msg::QuickPanelBluetoothAirplane)));
+        }
+        Ok(())
+    }
+
+    fn set_bluetooth_power(&mut self, on: bool) -> std::io::Result<()> {
+        self.check_bluetooth_power_change(on)?;
+        bluetooth::set_powered(on)?;
+        self.refresh_bluetooth_input = true;
+        Ok(())
+    }
+
+    fn set_quick_bluetooth(&mut self, on: bool) -> std::io::Result<()> {
+        self.check_bluetooth_power_change(on)?;
+        let (tx, rx) = wake::channel();
+        std::thread::Builder::new()
+            .name("bluetooth-quick".into())
+            .spawn(move || {
+                run_quick_bluetooth(
+                    on,
+                    tx,
+                    bluetooth::set_powered,
+                    bluetooth::auto_connect_preferred,
+                    bluetooth::status_with_devices,
+                );
+            })?;
+        self.bt_worker = Some(rx);
+        Ok(())
+    }
+
+    fn toggle_airplane(&mut self) -> std::io::Result<()> {
+        if let Some(wifi_was_on) = self.prefs.airplane_wifi_before {
+            self.set_quick_wifi(wifi_was_on)?;
+            self.prefs.airplane_wifi_before = None;
+        } else {
+            if self.bt_worker.is_some() {
+                return Err(std::io::Error::other("Bluetooth operation in progress"));
+            }
+            let wifi = aristotle_hal::wifi::status();
+            let bt = bluetooth::status_fast();
+            if bt.powered {
+                self.set_bluetooth_power(false)?;
+            }
+            if let Err(error) = self.set_quick_wifi(false) {
+                if bt.powered {
+                    let _ = self.set_bluetooth_power(true);
+                }
+                return Err(error);
+            }
+            self.prefs.airplane_wifi_before = Some(wifi.enabled && !wifi.airplane_mode);
+        }
+        self.save_prefs();
+        Ok(())
+    }
+
+    fn on_quick_panel_event(
+        &mut self,
+        event: UiEvent,
+        mut state: QuickPanelState,
+    ) -> Result<Flow, Error> {
+        use quick::action::*;
+        if matches!(event, UiEvent::LongAction { id, .. }
+            if state.opens_bluetooth_settings_on_hold(id))
+        {
+            self.ui.reset_gestures();
+            self.ui.set_quick_panel(&self.styles, None);
+            let settings_page = match self.screen {
+                Screen::BluetoothSettings { .. } => {
+                    self.render_ui()?;
+                    return Ok(Flow::Continue);
+                }
+                Screen::Settings { page, .. } => page,
+                _ => 0,
+            };
+            if self.opening.is_some() || self.retained_reader().is_some() {
+                self.finish_opening(true)?;
+                self.settle_restyle()?;
+                if self.retained_reader().is_some() {
+                    self.back_to_library()?;
+                }
+            }
+            return self
+                .open_bluetooth_settings(settings_page)
+                .map(|_| Flow::Continue);
+        }
+        let UiEvent::Action { id, node, at } = event else {
+            return Ok(Flow::Continue);
+        };
+        if matches!(id, CLOSE | DISMISS) {
+            self.close_quick_panel()?;
+            return Ok(Flow::Continue);
+        }
+        if id == BLUETOOTH && self.bt_worker.is_some() {
+            return Ok(Flow::Continue);
+        }
+        let confirmation = state.confirmation;
+        let power = state.handle_power_action(id);
+        if let Some(command) = power {
+            match self.run_quick_panel_power(command) {
+                Ok(flow) => return Ok(flow),
+                Err(error) => {
+                    eprintln!("aristotle: quick panel power: {error:#}");
+                    state.action_failed = true;
+                }
+            }
+        } else if confirmation != state.confirmation {
+            state.action_failed = false;
+        } else if confirmation.is_some() {
+            return Ok(Flow::Continue);
+        } else {
+            state.action_failed = false;
+            match id {
+                FRONTLIGHT | BRIGHTNESS_SET | BRIGHTNESS_DOWN | BRIGHTNESS_UP => {
+                    let step = match id {
+                        FRONTLIGHT if state.frontlight_on => 0,
+                        FRONTLIGHT => self.last_nonzero_light.get() as u8,
+                        BRIGHTNESS_SET => quick::brightness_step_at(self.ui.tree.rect(node), at.x),
+                        _ => quick::step_brightness(state.brightness_step, id == BRIGHTNESS_UP),
+                    };
+                    self.set_light_step(u32::from(step));
+                    state.brightness_step = step;
+                    state.frontlight_on = step > 0;
+                    self.sync_quick_panel_light()?;
+                }
+                AUTO_BRIGHTNESS => {
+                    self.prefs.auto_brightness = !self.prefs.auto_brightness;
+                    state.auto_brightness = self.prefs.auto_brightness;
+                    self.sleep_ctl.set_auto_brightness(state.auto_brightness);
+                    self.save_prefs();
+                    if let Screen::Settings { page, .. } = self.screen {
+                        self.show_settings(Refresh::Auto, page)?;
+                    }
+                }
+                BLUETOOTH => {
+                    if let Err(error) = self.set_quick_bluetooth(!state.bluetooth_on) {
+                        eprintln!("aristotle: quick panel Bluetooth: {error}");
+                        state.action_failed = true;
+                    }
+                }
+                WIFI | AIRPLANE => {
+                    let result = match id {
+                        WIFI => self.toggle_quick_wifi(),
+                        _ => self.toggle_airplane(),
+                    };
+                    if let Err(error) = result {
+                        eprintln!("aristotle: quick panel radio: {error}");
+                        state.action_failed = true;
+                    }
+                    let wifi = self.display_wifi_status(aristotle_hal::wifi::status());
+                    state.wifi_on = wifi.enabled && !wifi.airplane_mode;
+                    state.airplane_mode = wifi.airplane_mode;
+                    self.wifi_refresh_at = Instant::now();
+                    if id == AIRPLANE {
+                        state.bluetooth_on = bluetooth::status_fast().powered;
+                        if matches!(self.screen, Screen::BluetoothSettings { .. }) {
+                            self.repaint_screen(Refresh::Auto)?;
+                        }
+                    }
+                }
+                ROTATE => {
+                    state.orientation = match state.orientation {
+                        aristotle_screen::Orientation::PortraitInverted => {
+                            aristotle_screen::Orientation::Auto
+                        }
+                        current => quick::rotate_clockwise(current),
+                    };
+                    self.ui.set_quick_panel(&self.styles, Some(state));
+                    self.rotate_from_quick_panel(state.orientation)?;
+                    return Ok(Flow::Continue);
+                }
+                _ => return Ok(Flow::Continue),
+            }
+        }
+        self.ui.set_quick_panel(&self.styles, Some(state));
+        self.render_ui()?;
+        Ok(Flow::Continue)
+    }
+
+    fn sync_quick_panel_light(&mut self) -> Result<(), Error> {
+        if let Screen::Settings { page, .. } = self.screen {
+            return self.show_settings(Refresh::Auto, page);
+        }
+        let level = self.light_level();
+        let bar_status = self.device_bar_status();
+        match &mut self.screen {
+            Screen::Opening => {
+                if let Some(o) = &mut self.opening {
+                    o.settings.light = level;
+                    o.menu.update_light(&mut self.ui.tree, level);
+                }
+            }
+            Screen::Reader(r) => {
+                r.settings.light = level;
+                r.menu.update_light(&mut self.ui.tree, level);
+                if r.session.has_book() {
+                    r.session.set_bar_status(bar_status);
+                    if let Some(view) = self.ui.tree.widget_mut::<PageView>(r.page_node) {
+                        view.page = r.session.page(r.session.current)?;
+                        self.ui.tree.invalidate(r.page_node, Refresh::Auto);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn rotate_from_quick_panel(
+        &mut self,
+        orientation: aristotle_screen::Orientation,
+    ) -> Result<(), Error> {
+        self.finish_opening(true)?;
+        self.settle_restyle()?;
+        self.prefs.orientation = orientation.index();
+        let book_id = self.retained_reader().map(|r| r.session.id.clone());
+        if let Some(fixed) = book_id
+            .as_ref()
+            .and_then(|id| self.prefs.book_fixed.get_mut(id))
+        {
+            if fixed.orientation.is_some() {
+                fixed.orientation = Some(orientation.index());
+            }
+        }
+        self.save_prefs();
+        self.apply_orientation(orientation);
+        if matches!(self.screen, Screen::Reader(_)) {
+            self.relayout_reader_for_orientation()?;
+            self.render_ui()
+        } else if matches!(self.screen, Screen::ReadestEdit(_)) {
+            self.ui.request_full_refresh();
+            self.render_ui()
+        } else {
+            self.repaint_screen(Refresh::Full)
+        }
+    }
+
+    fn run_quick_panel_power(&mut self, command: PowerCommand) -> Result<Flow, Error> {
+        if command == PowerCommand::Sleep {
+            self.close_quick_panel()?;
+            if self.sleep_ctl.request_sleep(Instant::now()) {
+                self.fall_asleep(false)?;
+            }
+            return Ok(Flow::Continue);
+        }
+        if !matches!(self.panel, Panel::Device(_)) {
+            bail!("system power commands require a device");
+        }
+        self.settle_restyle()?;
+        self.finish_opening(true)?;
+        self.save_reader_progress_on_exit();
+        self.prefs.save(self.lib.data_dir())?;
+        self.saver.save_sync(&self.lib, Duration::from_secs(5))?;
+        self.debounce.saved();
+        self.save_snapshot();
+        self.snapshots.sync(Duration::from_secs(5))?;
+        self.speed.save();
+        self.stats.finish_page(Instant::now());
+        self.stats.flush();
+        match command {
+            PowerCommand::Reboot => system::reboot_device()?,
+            PowerCommand::Poweroff => system::poweroff_device()?,
+            PowerCommand::Sleep => unreachable!(),
+        }
+        Ok(Flow::Quit)
+    }
+
     fn on_touch(&mut self, ev: &aristotle_hal::input::TouchEvent) -> Result<Flow, Error> {
         if self.usb_mode == UsbMode::DriveMode {
             return Ok(Flow::Continue);
@@ -8100,6 +10458,19 @@ impl App {
             ev.y = ly;
         }
         self.prewarm.input();
+        if self.ui.quick_panel_state().is_some() {
+            return self.dispatch_quick_panel_touch(ev);
+        }
+        let raw_reader = matches!(&self.screen, Screen::Reader(r)
+            if r.gestures.holding() || (!r.menu_open && r.overlay.is_none()))
+            || self.opening.as_ref().is_some_and(|o| !o.menu_open);
+        if raw_reader {
+            let swipe = self.ui.track_swipe(ev);
+            if self.is_quick_panel_swipe(swipe) && self.quick_panel_allowed() {
+                self.open_quick_panel()?;
+                return Ok(Flow::Continue);
+            }
+        }
         if self.opening.is_some() {
             return self.on_opening_touch(ev);
         }
@@ -8114,8 +10485,43 @@ impl App {
                 return Ok(Flow::Continue);
             }
         }
-        for e in self.ui.handle_touch(ev) {
-            if self.on_ui_event(e)? == Flow::Quit {
+        self.dispatch_quick_panel_touch(ev)
+    }
+
+    fn dispatch_quick_panel_touch(&mut self, ev: TouchEvent) -> Result<Flow, Error> {
+        let (events, swipe) = self.ui.handle_touch_with_swipe(ev);
+        if self.ui.quick_panel_state().is_none()
+            && self.is_quick_panel_swipe(swipe)
+            && self.quick_panel_allowed()
+        {
+            self.open_quick_panel()?;
+            return Ok(Flow::Continue);
+        }
+        // Commit a drag on lift, like a tap at the final slider position.
+        if let (
+            Some(state),
+            Some(Gesture::Swipe {
+                dir: Direction::Left | Direction::Right,
+                from,
+                to,
+            }),
+        ) = (self.ui.quick_panel_state(), swipe)
+        {
+            if let aristotle_ui::tree::Hit::Target(node) = self.ui.tree.hit(from) {
+                if self.ui.tree.node(node).action == Some(quick::action::BRIGHTNESS_SET) {
+                    return self.on_quick_panel_event(
+                        UiEvent::Action {
+                            id: quick::action::BRIGHTNESS_SET,
+                            node,
+                            at: to,
+                        },
+                        state,
+                    );
+                }
+            }
+        }
+        for event in events {
+            if self.on_ui_event(event)? == Flow::Quit {
                 return Ok(Flow::Quit);
             }
         }
@@ -8125,11 +10531,18 @@ impl App {
     /// A press of one of the page-turn buttons. They turn pages in the
     /// reader; the menu and an overlay keep them.
     fn on_key(&mut self, key: Key) -> Result<Flow, Error> {
+        self.with_library_channels(|app| app.on_key_with_channels(key))
+    }
+
+    fn on_key_with_channels(&mut self, key: Key) -> Result<Flow, Error> {
         if self.usb_mode == UsbMode::DriveMode || self.asleep.is_some() {
             return Ok(Flow::Continue);
         }
         self.last_touch = Instant::now();
         self.sleep_ctl.touched();
+        if self.ui.quick_panel_state().is_some() {
+            return Ok(Flow::Continue);
+        }
         let mut dir = match key {
             Key::PageForward => Turn::Forward,
             Key::PageBack => Turn::Back,
@@ -8139,6 +10552,14 @@ impl App {
                 Turn::Forward => Turn::Back,
                 Turn::Back => Turn::Forward,
             };
+        }
+        if matches!(self.screen, Screen::BookSource) {
+            self.turn_booksource_page(dir == Turn::Forward)?;
+            return Ok(Flow::Continue);
+        }
+        if matches!(self.screen, Screen::ZLibrary) {
+            self.turn_zlibrary_page(dir == Turn::Forward)?;
+            return Ok(Flow::Continue);
         }
         if let Screen::Reader(r) = &mut self.screen {
             if r.menu_open || r.gestures.holding() {
@@ -8217,10 +10638,74 @@ impl App {
     }
 
     fn on_ui_event(&mut self, ev: UiEvent) -> Result<Flow, Error> {
-        // The bottom bar is shared chrome: its actions belong to no
-        // screen, so they are answered before the screen sees them.
+        self.with_library_channels(|app| app.on_ui_event_with_channels(ev))
+    }
+
+    fn on_ui_event_with_channels(&mut self, ev: UiEvent) -> Result<Flow, Error> {
+        if let Some(state) = self.ui.quick_panel_state() {
+            return self.on_quick_panel_event(ev, state);
+        }
+        if matches!(
+            ev,
+            UiEvent::Action {
+                id: aristotle_ui::status::action::QUICK_PANEL,
+                ..
+            }
+        ) {
+            if self.quick_panel_allowed() {
+                self.open_quick_panel()?;
+            }
+            return Ok(Flow::Continue);
+        }
+        if self.opening.as_ref().is_some_and(|o| o.menu_open) {
+            return self.on_opening_ui_event(ev);
+        }
+        if self.booksource_modal_active() {
+            return self.on_booksource_event(ev);
+        }
+        if matches!(
+            ev,
+            UiEvent::Action {
+                id: aristotle_ui::screens::booksource_shelf::action::CHANNEL,
+                ..
+            }
+        ) && matches!(
+            self.screen,
+            Screen::Library { .. }
+                | Screen::Cloud(_)
+                | Screen::WereadShelf(_)
+                | Screen::JianguoyunShelf(_)
+                | Screen::Scan { .. }
+        ) {
+            return self.open_booksource().map(|_| Flow::Continue);
+        }
+        if matches!(
+            ev,
+            UiEvent::Action {
+                id: aristotle_ui::screens::zlibrary::action::CHANNEL,
+                ..
+            }
+        ) && self.prefs.enable_zlibrary
+            && matches!(
+                self.screen,
+                Screen::Library { .. }
+                    | Screen::Cloud(_)
+                    | Screen::WereadShelf(_)
+                    | Screen::JianguoyunShelf(_)
+                    | Screen::BookSource
+                    | Screen::Scan { .. }
+            )
+        {
+            return self
+                .open_zlibrary(zlibrary::ZLibraryBack::Library)
+                .map(|_| Flow::Continue);
+        }
+        // Z-Library handles the bottom bar itself so it can clear its pending request.
+        // For other screens, handle the shared bar before dispatching screen actions.
         if let UiEvent::Action { id, .. } = ev {
-            if let Some(tab) = ui_nav::tab_of(id) {
+            if let Some(tab) =
+                ui_nav::tab_of(id).filter(|_| !matches!(self.screen, Screen::ZLibrary))
+            {
                 if tab != self.section {
                     self.switch_section(tab)?;
                 }
@@ -8229,6 +10714,7 @@ impl App {
         }
         match &self.screen {
             Screen::Home { .. } => self.on_home_event(ev),
+            Screen::Themes(_) => self.on_theme_event(ev),
             Screen::Mine => self.on_mine_event(ev),
             Screen::Calendar { .. } => self.on_calendar_event(ev),
             Screen::BookStats { .. } => self.on_book_stats_event(ev),
@@ -8237,6 +10723,8 @@ impl App {
             Screen::ComingSoon { .. } => self.on_coming_soon_event(ev),
             Screen::Library { .. } => self.on_library_event(ev),
             Screen::Search { .. } => self.on_search_event(ev),
+            Screen::ShelfNameEdit { .. } => self.on_shelf_name_event(ev),
+            Screen::ShelfBooksManage { .. } => self.on_shelf_books_event(ev),
             Screen::Settings { .. } => self.on_settings_event(ev),
             Screen::ReaderBars { .. } => self.on_reader_bars_event(ev),
             Screen::WifiSettings { .. } => self.on_wifi_settings_event(ev),
@@ -8250,6 +10738,8 @@ impl App {
             Screen::Typeset { .. } => self.on_typeset_event(ev),
             Screen::Network(_) => self.on_network_event(ev),
             Screen::Scan { .. } => self.on_scan_event(ev),
+            Screen::DictSettings { .. } => self.on_dict_settings_event(ev),
+            Screen::TranslateSettings { .. } => self.on_translate_settings_event(ev),
             Screen::QuoteLibrary { .. } => self.on_quote_library_event(ev),
             Screen::Marks { .. } => self.on_marks_event(ev),
             Screen::QuoteAdd { .. } => self.on_quote_add_event(ev),
@@ -8262,6 +10752,8 @@ impl App {
             Screen::WereadShelf(_) => self.on_weread_shelf_event(ev),
             Screen::JianguoyunLogin => self.on_jianguoyun_login_event(ev),
             Screen::JianguoyunShelf(_) => self.on_jianguoyun_shelf_event(ev),
+            Screen::BookSource => self.on_booksource_event(ev),
+            Screen::ZLibrary => self.on_zlibrary_event(ev),
             Screen::Reader(_) => {
                 if self.reader_event_needs_book(&ev) {
                     self.settle_restyle()?;
@@ -8272,7 +10764,12 @@ impl App {
                 let reading_action =
                     matches!(ev, UiEvent::Action { id, .. } if id >= overlay::FIRST_ACTION);
                 if !r.overlay.is_none() || reading_action {
-                    self.on_overlay_event(ev).map(|_| Flow::Continue)
+                    let reader_updates = self.panel.full_updates();
+                    self.on_overlay_event(ev)?;
+                    if self.themes.reader_chrome.is_some() {
+                        self.restore_reader_margins(reader_updates)?;
+                    }
+                    Ok(Flow::Continue)
                 } else {
                     self.on_menu_event(ev).map(|_| Flow::Continue)
                 }
@@ -8338,11 +10835,15 @@ impl App {
                     );
                     let next_quote = ui_home::quotes::next_in_pool(self.home_quote_id, &pool);
                     self.home_quote_id = next_quote.id;
+                    if self.themes.has_pages() {
+                        self.themes.variables.quote = next_quote.text.to_string();
+                    }
                     let Screen::Home { view, .. } = &self.screen else {
                         return Ok(Flow::Continue);
                     };
                     let brand = tr(Msg::HomeQuoteBrand);
                     view.set_quote(&mut self.ui.tree, next_quote, brand);
+                    view.update_theme(&mut self.ui.tree, &self.themes.variables);
                     self.ui.layout();
                 }
                 id if id >= a::RECENT => {
@@ -8824,6 +11325,9 @@ impl App {
                 SoonBack::Settings { page } => self.show_settings(Refresh::Full, page)?,
                 SoonBack::SleepImages { page } => self.show_sleep_images(Refresh::Full, page)?,
                 SoonBack::Scan => self.show_scan_empty(Refresh::Full)?,
+                SoonBack::DictSettings { settings_page } => {
+                    self.show_dict_settings(Refresh::Full, settings_page)?
+                }
                 SoonBack::Quotes => self.show_quote_library(Refresh::Full)?,
                 SoonBack::Wifi => self.show_wifi_transfer(Refresh::Full, SoonBack::Mine)?,
                 SoonBack::Reader => {
@@ -8863,6 +11367,9 @@ impl App {
                         self.show_sleep_images(Refresh::Full, page)?
                     }
                     SoonBack::Scan => self.show_scan_empty(Refresh::Full)?,
+                    SoonBack::DictSettings { settings_page } => {
+                        self.show_dict_settings(Refresh::Full, settings_page)?
+                    }
                     SoonBack::Quotes => self.show_quote_library(Refresh::Full)?,
                     SoonBack::Wifi => self.show_mine(Refresh::Full)?,
                     SoonBack::Reader => {
@@ -8956,6 +11463,9 @@ impl App {
     fn return_from_font_picker(&mut self, back: SoonBack) -> Result<(), Error> {
         match back {
             SoonBack::Settings { page } => self.show_settings(Refresh::Full, page),
+            SoonBack::DictSettings { settings_page } => {
+                self.show_dict_settings(Refresh::Full, settings_page)
+            }
             SoonBack::Reader => {
                 if let Some(r) = self.saved_reading.take() {
                     let refresh_fonts = matches!(r.overlay, reading::Overlay::Typeset { .. });
@@ -9163,7 +11673,9 @@ impl App {
                     state:
                         ui_scan::ScanState::Sources {
                             mode:
-                                ui_scan::PickerMode::Destination | ui_scan::PickerMode::FontDestination,
+                                ui_scan::PickerMode::Destination
+                                | ui_scan::PickerMode::FontDestination
+                                | ui_scan::PickerMode::DictDestination,
                             ..
                         },
                     ..
@@ -9225,11 +11737,17 @@ impl App {
                 let mode = self.scan_picker_mode();
                 let allow_fonts = mode == ui_scan::PickerMode::FontDestination
                     || (mode == ui_scan::PickerMode::Sources && self.scan_kind == ScanKind::Fonts);
+                let allow_dicts = mode == ui_scan::PickerMode::DictDestination
+                    || (mode == ui_scan::PickerMode::Sources
+                        && self.scan_kind == ScanKind::Dictionaries);
                 let parent = path.as_deref().and_then(|p| {
+                    let root = scan_root(&self.root);
                     let scope = if allow_fonts {
-                        scan_scope::Scope::new_allowing_fonts(&scan_root(&self.root), p)
+                        scan_scope::Scope::new_allowing_fonts(&root, p)
+                    } else if allow_dicts {
+                        scan_scope::Scope::new_allowing_dicts(&root, p)
                     } else {
-                        scan_scope::Scope::new(&scan_root(&self.root), p)
+                        scan_scope::Scope::new(&root, p)
                     };
                     scope.and_then(|s| s.parent())
                 });
@@ -9275,12 +11793,44 @@ impl App {
                     path.as_deref(),
                 )?;
             }
+            a::DICT_DEST_CHOOSE => {
+                let current = self.active_dicts_dir();
+                self.show_scan_sources(
+                    Refresh::Full,
+                    ui_scan::PickerMode::DictDestination,
+                    Some(&current),
+                )?;
+            }
             a::DEST_USE => {
                 let Some(path) = self.scan_picker_path() else {
                     return Ok(Flow::Continue);
                 };
                 let root = scan_root(&self.root);
-                if self.scan_picker_mode() == ui_scan::PickerMode::FontDestination {
+                let mode = self.scan_picker_mode();
+                if mode == ui_scan::PickerMode::DictDestination {
+                    match dict::import::resolve_dicts_destination(&root, &path) {
+                        Ok(destination) => {
+                            let previous = self.prefs.dictionaries_destination.replace(destination);
+                            if let Err(error) = self.prefs.save(self.lib.data_dir()) {
+                                self.prefs.dictionaries_destination = previous;
+                                self.show_scan_failed(Refresh::Full, error.to_string())?;
+                                return Ok(Flow::Continue);
+                            }
+                            // The lists reload from the new folder, and the
+                            // indexes of dictionaries that have none yet are
+                            // built in the background.
+                            self.reload_dictionaries();
+                            if let Some(back) = self.font_picker_return.take() {
+                                self.return_from_font_picker(back)?;
+                                return Ok(Flow::Continue);
+                            }
+                        }
+                        Err(e) => {
+                            self.show_scan_failed(Refresh::Full, e.to_string())?;
+                            return Ok(Flow::Continue);
+                        }
+                    }
+                } else if mode == ui_scan::PickerMode::FontDestination {
                     match fonts::resolve_fonts_destination(&root, &path) {
                         Ok(destination) => {
                             let previous_pref =
@@ -9341,7 +11891,10 @@ impl App {
             a::REVIEW_NEXT => self.page_review(true)?,
             a::REVIEW_CANCEL => self.show_scan_picker(None)?,
             a::REVIEW_CONFIRM => {
-                self.confirm_import()?;
+                self.confirm_import(false)?;
+            }
+            a::REVIEW_COPY => {
+                self.confirm_import(true)?;
             }
             a::WIFI_TRANSFER => {
                 self.show_wifi_transfer(Refresh::Full, SoonBack::Scan)?;
@@ -9386,14 +11939,11 @@ impl App {
         }
         // Anything but opening a book gives up a book still opening.
         let opens_book = match (&self.screen, &ev) {
-            (Screen::Library { model, .. }, UiEvent::Action { id, .. }) => {
+            (Screen::Library { model, view }, UiEvent::Action { id, .. }) => {
                 *id == a::RESUME
-                    || (*id >= a::ITEM
-                        && *id < a::ITEM_MORE
-                        && matches!(
-                            model.target((*id - a::ITEM) as usize),
-                            Some(Target::Book(_))
-                        ))
+                    || view
+                        .item_index(*id)
+                        .is_some_and(|i| matches!(model.target(i), Some(Target::Book(_))))
             }
             _ => false,
         };
@@ -9412,11 +11962,10 @@ impl App {
             }
             UiEvent::LongAction { id, node, .. } => {
                 // A book held down opens its actions.
-                let book = match id {
-                    id if id >= a::ITEM_MORE => model.target((id - a::ITEM_MORE) as usize).cloned(),
-                    id if id >= a::ITEM => model.target((id - a::ITEM) as usize).cloned(),
-                    _ => None,
-                };
+                let book = view
+                    .more_index(id)
+                    .or_else(|| view.item_index(id))
+                    .and_then(|i| model.target(i).cloned());
                 if let Some(Target::Book(book)) = book {
                     self.open_book_actions(&book, node)?;
                 }
@@ -9474,38 +12023,99 @@ impl App {
                     self.show_library(Refresh::Auto)?;
                 }
                 a::TOGGLE_LAYOUT => {
-                    self.prefs.library_layout = match self.prefs.library_layout {
-                        Layout::List => Layout::Grid,
-                        Layout::Grid => Layout::List,
-                    };
-                    self.save_prefs();
+                    let theme = self.themes.page(ThemePage::Library, self.ui.profile());
+                    if let Some(card) = theme.as_ref().and_then(|page| page.library_card()) {
+                        let current =
+                            self.themes
+                                .library_layout
+                                .unwrap_or(if card.columns() == 1 {
+                                    ui_lib::LibraryLayout::List
+                                } else {
+                                    ui_lib::LibraryLayout::Grid
+                                });
+                        self.themes.library_layout = Some(current.toggle());
+                    } else {
+                        self.prefs.library_layout = match self.prefs.library_layout {
+                            Layout::List => Layout::Grid,
+                            Layout::Grid => Layout::List,
+                        };
+                        self.save_prefs();
+                    }
                     self.show_library(Refresh::Clean)?;
                 }
                 a::BACK => {
                     self.nav.up();
                     self.show_library(Refresh::Clean)?;
                 }
-                id if id >= a::ITEM_MORE => {
-                    let i = (id - a::ITEM_MORE) as usize;
-                    if let Some(Target::Book(book)) = model.target(i).cloned() {
-                        self.open_book_actions(&book, node)?;
+                a::ALPHA_ALL => {
+                    self.nav.alpha = None;
+                    self.show_library(Refresh::Auto)?;
+                }
+                id if (a::ALPHA_BASE..a::ALPHA_BASE + ui_search::ALPHA_BUCKETS.len() as u32)
+                    .contains(&id) =>
+                {
+                    let idx = (id - a::ALPHA_BASE) as usize;
+                    let letter = ui_search::ALPHA_BUCKETS[idx];
+                    if self.nav.alpha == Some(letter) {
+                        self.nav.alpha = None;
+                    } else {
+                        self.nav.alpha = Some(letter);
+                    }
+                    self.show_library(Refresh::Auto)?;
+                }
+                a::SHELF_CREATE => {
+                    self.show_shelf_name_editor(None, None)?;
+                }
+                a::SHELF_RENAME => {
+                    if let Some(shelf_id) = self.nav.shelf.clone() {
+                        self.show_shelf_name_editor(Some(shelf_id), None)?;
                     }
                 }
-                id if id >= a::ITEM => match model.target((id - a::ITEM) as usize).cloned() {
-                    Some(Target::Book(book)) => self.open_from_library(&book, node)?,
-                    Some(Target::Folder(name)) => {
-                        self.nav.folder.push(name);
+                a::SHELF_DELETE_CONFIRM => {
+                    if let Some(shelf_id) = self.nav.shelf.take() {
+                        self.lib.delete_shelf(&shelf_id);
+                        self.saver.save(&self.lib);
+                        self.nav.alpha = None;
                         self.show_library(Refresh::Clean)?;
                     }
-                    Some(Target::Series(name)) => {
-                        self.nav.series = Some(name);
-                        self.show_library(Refresh::Clean)?;
+                }
+                a::SHELF_MANAGE_BOOKS => {
+                    if let Some(shelf_id) = self.nav.shelf.clone() {
+                        self.show_shelf_books_manager(&shelf_id)?;
                     }
-                    None => {}
-                },
+                }
+                id if (a::ITEM_MORE..a::ITEM_MORE + a::PAGE_ACTION_SLOTS).contains(&id) => {
+                    if let Some(i) = view.more_index(id) {
+                        if let Some(Target::Book(book)) = model.target(i).cloned() {
+                            self.open_book_actions(&book, node)?;
+                        }
+                    }
+                }
+                id if (a::ITEM..a::ITEM + a::PAGE_ACTION_SLOTS).contains(&id) => {
+                    match view.item_index(id).and_then(|i| model.target(i).cloned()) {
+                        Some(Target::Book(book)) => self.open_from_library(&book, node)?,
+                        Some(Target::Folder(name)) => {
+                            self.nav.folder.push(name);
+                            self.nav.alpha = None;
+                            self.show_library(Refresh::Clean)?;
+                        }
+                        Some(Target::Series(name)) => {
+                            self.nav.series = Some(name);
+                            self.nav.alpha = None;
+                            self.show_library(Refresh::Clean)?;
+                        }
+                        Some(Target::Shelf(shelf_id)) => {
+                            self.nav.shelf = Some(shelf_id);
+                            self.nav.alpha = None;
+                            self.show_library(Refresh::Clean)?;
+                        }
+                        None => {}
+                    }
+                }
                 id => {
                     if let Some(i) = in_range(id, a::VIEW, View::ALL.len()) {
                         self.nav.view = View::ALL[i];
+                        self.nav.alpha = None;
                         self.prefs.library_view = i;
                         self.save_prefs();
                         self.show_library(Refresh::Auto)?;
@@ -9536,82 +12146,620 @@ impl App {
             ui_books.push(crate::shelf::screen_book_plain_with_sources(rec, &sources));
             book_ids.push(rec.id.clone());
         }
+        self.open_search_with(refresh, ui_books, SearchSource::Local { book_ids }, None)
+    }
+
+    pub(crate) fn show_cloud_search(&mut self, refresh: Refresh) -> Result<(), Error> {
+        let mut ui_books = Vec::with_capacity(self.cloud.books.len());
+        let mut hashes = Vec::with_capacity(self.cloud.books.len());
+        for b in &self.cloud.books {
+            let (progress, finished) =
+                crate::cloud::effective_cloud_state(b, self.lib.book(&b.book_hash));
+            let frac = if finished {
+                1.0
+            } else {
+                progress
+                    .filter(|&(_, total)| total > 0)
+                    .map_or(0.0, |(cur, total)| {
+                        (cur as f32 / total as f32).clamp(0.0, 1.0)
+                    })
+            };
+            let mut book = ui_lib::Book::new(&b.title, &b.author, frac)
+                .with_format(&b.format)
+                .with_source(ui_lib::BookSource::Readest);
+            if finished {
+                book.status = ui_lib::Status::Finished;
+            }
+            ui_books.push(book);
+            hashes.push(b.book_hash.clone());
+        }
+        let placeholder = tf!(
+            Msg::LibrarySearchIn,
+            source = ui_lib::BookSource::Readest.label()
+        );
+        self.open_search_with(
+            refresh,
+            ui_books,
+            SearchSource::Readest { hashes },
+            Some(placeholder),
+        )
+    }
+
+    pub(crate) fn show_weread_search(&mut self, refresh: Refresh) -> Result<(), Error> {
+        let mut ui_books = Vec::with_capacity(self.weread.books.len());
+        let mut book_ids = Vec::with_capacity(self.weread.books.len());
+        for b in &self.weread.books {
+            let progress = b.progress.unwrap_or(0).clamp(0, 100) as f32 / 100.0;
+            let author = self.weread.resolve_author(&b.id, &self.lib);
+            let book = ui_lib::Book::new(&b.title, &author, progress)
+                .with_format(&b.format.to_ascii_uppercase())
+                .with_source(ui_lib::BookSource::WeRead);
+            ui_books.push(book);
+            book_ids.push(b.id.clone());
+        }
+        let placeholder = tf!(
+            Msg::LibrarySearchIn,
+            source = ui_lib::BookSource::WeRead.label()
+        );
+        self.open_search_with(
+            refresh,
+            ui_books,
+            SearchSource::WeRead { book_ids },
+            Some(placeholder),
+        )
+    }
+
+    pub(crate) fn show_jianguoyun_search(&mut self, refresh: Refresh) -> Result<(), Error> {
+        let candidates = self.jianguoyun.search_candidates(&self.lib);
+        let mut ui_books = Vec::with_capacity(candidates.len());
+        let mut entries = Vec::with_capacity(candidates.len());
+        for item in candidates {
+            let format = if item.is_dir {
+                tr(Msg::JianguoyunFolderBadge).to_string()
+            } else {
+                item.format
+            };
+            let book = ui_lib::Book::new(&item.name, &item.author, 0.0)
+                .with_format(&format)
+                .with_source(ui_lib::BookSource::Jianguoyun);
+            ui_books.push(book);
+            entries.push((item.rel, item.is_dir));
+        }
+        let placeholder = tf!(
+            Msg::LibrarySearchIn,
+            source = ui_lib::BookSource::Jianguoyun.label()
+        );
+        self.open_search_with(
+            refresh,
+            ui_books,
+            SearchSource::Jianguoyun { entries },
+            Some(placeholder),
+        )
+    }
+
+    fn open_search_with(
+        &mut self,
+        refresh: Refresh,
+        ui_books: Vec<ui_lib::Book>,
+        source: SearchSource,
+        placeholder: Option<String>,
+    ) -> Result<(), Error> {
         let facts = Facts::status(&self.battery);
         let status = facts.status_line();
         let keyboard = KeyboardState::new();
         let index = ui_search::SearchIndex::build(&ui_books);
         let mut tree = Tree::new();
-        let (_root, search_ui) = ui_search::build_search_screen(
+        let cover_ids = match &source {
+            SearchSource::Local { book_ids } => Some(book_ids.clone()),
+            SearchSource::Readest { hashes } => Some(hashes.clone()),
+            _ => None,
+        };
+        let (_root, search_ui) = ui_search::build_search_screen_with_options(
             &mut tree,
             &self.styles,
             &ui_books,
             &mut |i| {
-                self.lib
-                    .books()
-                    .get(i)
+                cover_ids
+                    .as_ref()
+                    .and_then(|ids| ids.get(i))
+                    .and_then(|id| self.lib.book(id))
                     .and_then(|rec| self.covers.get(&self.lib, rec))
             },
             &index,
             &keyboard,
             &status,
+            ui_search::SearchScreenOptions {
+                selected_alpha: None,
+                result_page: 0,
+                alpha_open: false,
+                placeholder: placeholder.as_deref(),
+            },
         );
         self.ui.set_tree_with(tree, refresh);
         self.ui.layout();
         self.screen = Screen::Search {
             view: search_ui,
             books: ui_books,
-            book_ids,
+            source,
+            placeholder,
         };
         self.render_ui()
     }
 
-    fn on_search_event(&mut self, ev: UiEvent) -> Result<Flow, Error> {
+    fn repaint_search(&mut self, refresh: Refresh) -> Result<(), Error> {
         let Screen::Search {
             view,
             books,
-            book_ids,
+            source,
+            placeholder,
         } = &mut self.screen
         else {
-            return Ok(Flow::Continue);
+            return Ok(());
         };
+        let facts = Facts::status(&self.battery);
+        let status = facts.status_line();
+        let cover_ids = match source {
+            SearchSource::Local { book_ids } => Some(book_ids.clone()),
+            SearchSource::Readest { hashes } => Some(hashes.clone()),
+            _ => None,
+        };
+        let mut tree = Tree::new();
+        let (_root, new_view) = ui_search::build_search_screen_with_options(
+            &mut tree,
+            &self.styles,
+            books,
+            &mut |i| {
+                cover_ids
+                    .as_ref()
+                    .and_then(|ids| ids.get(i))
+                    .and_then(|id| self.lib.book(id))
+                    .and_then(|rec| self.covers.get(&self.lib, rec))
+            },
+            &view.index,
+            &view.keyboard,
+            &status,
+            ui_search::SearchScreenOptions {
+                selected_alpha: view.selected_alpha,
+                result_page: view.result_page,
+                alpha_open: view.alpha_open,
+                placeholder: placeholder.as_deref(),
+            },
+        );
+        self.ui.set_tree_with(tree, refresh);
+        self.ui.layout();
+        *view = new_view;
+        self.render_ui()
+    }
+
+    fn on_search_event(&mut self, ev: UiEvent) -> Result<Flow, Error> {
         let UiEvent::Action { id, node, .. } = ev else {
             return Ok(Flow::Continue);
         };
-        match view.handle_action(id) {
+        if id == aristotle_ui::keyboard::action::CONFIRM {
+            if let Screen::Search {
+                view,
+                source: SearchSource::BookSource { source_urls },
+                ..
+            } = &self.screen
+            {
+                let query = view.keyboard.query();
+                if !query.trim().is_empty() {
+                    self.submit_booksource_search(query, source_urls.clone())?;
+                }
+                return Ok(Flow::Continue);
+            }
+        }
+        let outcome = {
+            let Screen::Search { view, .. } = &mut self.screen else {
+                return Ok(Flow::Continue);
+            };
+            view.handle_action(id)
+        };
+        match outcome {
             ui_search::SearchOutcome::Back => {
                 // 收起键盘后全屏刷新一次 (GC16)
-                self.show_library(Refresh::Full)?;
+                let back_target = match &self.screen {
+                    Screen::Search { source, .. } => match source {
+                        SearchSource::Local { .. } => 0u8,
+                        SearchSource::Readest { .. } => 1,
+                        SearchSource::WeRead { .. } => 2,
+                        SearchSource::Jianguoyun { .. } => 3,
+                        SearchSource::BookSource { .. } => 4,
+                    },
+                    _ => 0,
+                };
+                match back_target {
+                    1 => self.show_cloud(Refresh::Full, 0)?,
+                    2 => self.show_weread_shelf(Refresh::Full, 0)?,
+                    3 => self.show_jianguoyun_shelf(Refresh::Full, 0)?,
+                    4 => self.show_booksource(Refresh::Full)?,
+                    _ => self.show_library(Refresh::Full)?,
+                }
             }
             ui_search::SearchOutcome::OpenBook(orig_idx) => {
-                if let Some(id) = book_ids.get(orig_idx) {
-                    let id = id.clone();
-                    self.open_from_library(&id, node)?;
+                let picked = match &self.screen {
+                    Screen::Search { source, .. } => match source {
+                        SearchSource::Local { book_ids } => {
+                            book_ids.get(orig_idx).cloned().map(|id| (0u8, id, false))
+                        }
+                        SearchSource::Readest { hashes } => {
+                            hashes.get(orig_idx).cloned().map(|h| (1u8, h, false))
+                        }
+                        SearchSource::WeRead { book_ids } => {
+                            book_ids.get(orig_idx).cloned().map(|id| (2u8, id, false))
+                        }
+                        SearchSource::Jianguoyun { entries } => entries
+                            .get(orig_idx)
+                            .cloned()
+                            .map(|(rel, is_dir)| (3u8, rel, is_dir)),
+                        SearchSource::BookSource { .. } => None,
+                    },
+                    _ => None,
+                };
+                if let Some((kind, key, is_dir)) = picked {
+                    match kind {
+                        0 => self.open_from_library(&key, node)?,
+                        1 => self.start_cloud_download(key, Some(node))?,
+                        2 => {
+                            let is_downloaded = self.weread.books.iter().any(|b| {
+                                b.id == key
+                                    && matches!(
+                                        b.download,
+                                        aristotle_ui::screens::weread_shelf::WereadDownloadState::Downloaded
+                                    )
+                            });
+                            if is_downloaded {
+                                self.open_weread_book(&key)?;
+                            } else {
+                                self.start_weread_download(&key)?;
+                                self.show_weread_shelf(Refresh::Full, 0)?;
+                            }
+                        }
+                        3 => {
+                            if is_dir {
+                                self.enter_jianguoyun_dir(&key)?;
+                            } else {
+                                let downloaded = self
+                                    .jianguoyun
+                                    .hash_of(&key)
+                                    .is_some_and(|h| self.lib.book(h).is_some());
+                                if downloaded || self.jianguoyun.remote(&key).is_some() {
+                                    self.open_jianguoyun_entry(&key)?;
+                                    if !matches!(self.screen, Screen::Reader(_) | Screen::Opening) {
+                                        self.show_jianguoyun_shelf(Refresh::Full, 0)?;
+                                    }
+                                } else if let Some((parent, _)) = key.rsplit_once('/') {
+                                    self.enter_jianguoyun_dir(parent)?;
+                                } else {
+                                    self.jianguoyun.current_dir.clear();
+                                    self.jianguoyun.alpha_filter = None;
+                                    self.jianguoyun.show_cached("");
+                                    self.show_jianguoyun_shelf(Refresh::Clean, 0)?;
+                                    self.refresh_jianguoyun();
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             ui_search::SearchOutcome::Changed => {
-                let facts = Facts::status(&self.battery);
-                let status = facts.status_line();
-                let mut tree = Tree::new();
-                let (_root, new_view) = ui_search::build_search_screen(
-                    &mut tree,
-                    &self.styles,
-                    books,
-                    &mut |i| {
-                        self.lib
-                            .books()
-                            .get(i)
-                            .and_then(|rec| self.covers.get(&self.lib, rec))
-                    },
-                    &view.index,
-                    &view.keyboard,
-                    &status,
-                );
-                self.ui.set_tree_with(tree, Refresh::Auto);
-                self.ui.layout();
-                *view = new_view;
-                self.render_ui()?;
+                self.repaint_search(Refresh::Auto)?;
             }
             ui_search::SearchOutcome::None => {}
+        }
+        Ok(Flow::Continue)
+    }
+
+    // --- Custom Shelves Management ----------------------------------------
+
+    fn show_shelf_name_editor(
+        &mut self,
+        editing_shelf_id: Option<String>,
+        attach_book_id: Option<String>,
+    ) -> Result<(), Error> {
+        let mut keyboard = KeyboardState::new();
+        if let Some(ref shelf_id) = editing_shelf_id {
+            if let Some(shelf) = self.lib.shelf(shelf_id) {
+                keyboard.committed = shelf.name.clone();
+            }
+        }
+        let editor = ui_lib::ShelfNameEditor {
+            keyboard,
+            editing_shelf_id,
+            error: None,
+            attach_book_id,
+        };
+        self.screen = Screen::ShelfNameEdit { editor };
+        self.repaint_shelf_name_editor(Refresh::Full)
+    }
+
+    fn repaint_shelf_name_editor(&mut self, refresh: Refresh) -> Result<(), Error> {
+        let Screen::ShelfNameEdit { editor } = &self.screen else {
+            return Ok(());
+        };
+        let facts = Facts::status(&self.battery);
+        let status = facts.status_line();
+        let mut tree = Tree::new();
+        ui_lib::build_shelf_name_screen(&mut tree, &self.styles, editor, &status);
+        self.ui.set_tree_with(tree, refresh);
+        self.ui.layout();
+        self.render_ui()
+    }
+
+    fn on_shelf_name_event(&mut self, ev: UiEvent) -> Result<Flow, Error> {
+        use aristotle_library::library::ShelfNameError;
+        use aristotle_ui::keyboard::{action as kb_action, InputMode};
+
+        let UiEvent::Action { id, .. } = ev else {
+            return Ok(Flow::Continue);
+        };
+        if id == ui_lib::action::SHELF_NAME_BACK {
+            self.show_library(Refresh::Full)?;
+            return Ok(Flow::Continue);
+        }
+        if id == kb_action::CONFIRM {
+            let (name, editing_id, attach_book_id) = match &self.screen {
+                Screen::ShelfNameEdit { editor } => (
+                    editor.keyboard.query(),
+                    editor.editing_shelf_id.clone(),
+                    editor.attach_book_id.clone(),
+                ),
+                _ => return Ok(Flow::Continue),
+            };
+            let result = match editing_id {
+                Some(ref shelf_id) => self
+                    .lib
+                    .rename_shelf(shelf_id, &name)
+                    .map(|_| shelf_id.clone()),
+                None => self.lib.create_shelf(&name).map(|s| s.id.clone()),
+            };
+            match result {
+                Ok(shelf_id) => {
+                    if let Some(book_id) = attach_book_id {
+                        self.lib.add_book_to_shelf(&shelf_id, &book_id);
+                    }
+                    self.saver.save(&self.lib);
+                    self.show_library(Refresh::Full)?;
+                }
+                Err(err) => {
+                    let msg = match err {
+                        ShelfNameError::Empty => tr(Msg::LibraryShelfNameEmpty),
+                        ShelfNameError::Duplicate => tr(Msg::LibraryShelfNameExists),
+                    };
+                    if let Screen::ShelfNameEdit { editor } = &mut self.screen {
+                        editor.error = Some(msg.to_string());
+                    }
+                    self.repaint_shelf_name_editor(Refresh::Auto)?;
+                }
+            }
+            return Ok(Flow::Continue);
+        }
+
+        let mut changed = false;
+        if let Screen::ShelfNameEdit { editor } = &mut self.screen {
+            match id {
+                kb_action::SPACE => {
+                    editor.keyboard.press_space();
+                    changed = true;
+                }
+                kb_action::DELETE => {
+                    editor.keyboard.press_delete();
+                    changed = true;
+                }
+                kb_action::MODE_ZH => {
+                    editor.keyboard.set_mode(InputMode::Chinese);
+                    changed = true;
+                }
+                kb_action::MODE_EN => {
+                    editor.keyboard.set_mode(InputMode::English);
+                    changed = true;
+                }
+                kb_action::TOGGLE_PAGE => {
+                    editor.keyboard.toggle_page();
+                    changed = true;
+                }
+                kb_action::SHIFT => {
+                    editor.keyboard.press_shift();
+                    changed = true;
+                }
+                kb_action::CAND_PREV => {
+                    editor.keyboard.prev_cand_page();
+                    changed = true;
+                }
+                kb_action::CAND_NEXT => {
+                    editor.keyboard.next_cand_page();
+                    changed = true;
+                }
+                id if (kb_action::CAND_BASE..kb_action::CAND_BASE + 10).contains(&id) => {
+                    let idx = (id - kb_action::CAND_BASE) as usize;
+                    changed = editor.keyboard.pick_candidate(idx);
+                }
+                id if (kb_action::KEY_BASE..kb_action::KEY_BASE + 0x1000).contains(&id) => {
+                    if let Some(ch) = char::from_u32(id - kb_action::KEY_BASE) {
+                        editor.keyboard.press_key(ch);
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+            if changed {
+                editor.error = None;
+            }
+        }
+        if changed {
+            self.repaint_shelf_name_editor(Refresh::Auto)?;
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn show_shelf_books_manager(&mut self, shelf_id: &str) -> Result<(), Error> {
+        let Some(shelf) = self.lib.shelf(shelf_id) else {
+            return self.show_library(Refresh::Clean);
+        };
+        let shelf_name = shelf.name.clone();
+        let member_ids: HashSet<String> = shelf.book_ids.iter().cloned().collect();
+        let sorted = self.lib.query(&aristotle_library::Query {
+            sort: aristotle_library::SortKey::Pinyin,
+            ..aristotle_library::Query::default()
+        });
+        let choices: Vec<ui_lib::ShelfBookChoice> = sorted
+            .into_iter()
+            .map(|rec| {
+                let author = rec
+                    .meta
+                    .authors
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui_lib::ShelfBookChoice {
+                    id: rec.id.clone(),
+                    title: rec.meta.title.clone(),
+                    author,
+                    format: rec.format.name().to_uppercase(),
+                    selected: member_ids.contains(&rec.id),
+                }
+            })
+            .collect();
+        let placeholder_ui = ui_lib::ShelfBooksUi::empty();
+        self.screen = Screen::ShelfBooksManage {
+            shelf_id: shelf_id.to_string(),
+            shelf_name,
+            choices,
+            alpha_filter: None,
+            view: placeholder_ui,
+        };
+        self.repaint_shelf_books_manager(Refresh::Full, 0)
+    }
+
+    fn repaint_shelf_books_manager(&mut self, refresh: Refresh, page: usize) -> Result<(), Error> {
+        let Screen::ShelfBooksManage {
+            shelf_name,
+            choices,
+            alpha_filter,
+            view,
+            ..
+        } = &mut self.screen
+        else {
+            return Ok(());
+        };
+        let facts = Facts::status(&self.battery);
+        let status = facts.status_line();
+        let mut tree = Tree::new();
+        let (_root, new_view) = ui_lib::build_shelf_books_screen(
+            &mut tree,
+            &self.styles,
+            shelf_name,
+            choices,
+            *alpha_filter,
+            &status,
+        );
+        self.ui.set_tree_with(tree, refresh);
+        self.ui.layout();
+        if page > 0 {
+            self.ui.tree.set_page(new_view.list, page);
+            self.ui.layout();
+        }
+        new_view.sync(&mut self.ui.tree);
+        *view = new_view;
+        self.render_ui()
+    }
+
+    fn on_shelf_books_event(&mut self, ev: UiEvent) -> Result<Flow, Error> {
+        use ui_lib::action as a;
+        match ev {
+            UiEvent::Swipe(dir) => {
+                let mut turned = false;
+                if let Screen::ShelfBooksManage { view, .. } = &mut self.screen {
+                    if view.handle_swipe(&mut self.ui.tree, dir) {
+                        self.ui.layout();
+                        view.sync(&mut self.ui.tree);
+                        turned = true;
+                    }
+                }
+                if turned {
+                    self.ui.request_clean_refresh();
+                    self.render_ui()?;
+                }
+            }
+            UiEvent::Action { id, .. } => match id {
+                a::SHELF_BOOKS_BACK => {
+                    self.show_library(Refresh::Clean)?;
+                }
+                a::SHELF_BOOKS_SAVE => {
+                    let payload = match &self.screen {
+                        Screen::ShelfBooksManage {
+                            shelf_id, choices, ..
+                        } => Some((
+                            shelf_id.clone(),
+                            choices
+                                .iter()
+                                .filter(|c| c.selected)
+                                .map(|c| c.id.clone())
+                                .collect::<Vec<_>>(),
+                        )),
+                        _ => None,
+                    };
+                    if let Some((shelf_id, selected_ids)) = payload {
+                        self.lib.set_shelf_books(&shelf_id, selected_ids);
+                        self.saver.save(&self.lib);
+                    }
+                    self.show_library(Refresh::Clean)?;
+                }
+                a::ALPHA_ALL => {
+                    if let Screen::ShelfBooksManage { alpha_filter, .. } = &mut self.screen {
+                        *alpha_filter = None;
+                    }
+                    self.repaint_shelf_books_manager(Refresh::Auto, 0)?;
+                }
+                id if (a::ALPHA_BASE..a::ALPHA_BASE + ui_search::ALPHA_BUCKETS.len() as u32)
+                    .contains(&id) =>
+                {
+                    let idx = (id - a::ALPHA_BASE) as usize;
+                    let letter = ui_search::ALPHA_BUCKETS[idx];
+                    if let Screen::ShelfBooksManage { alpha_filter, .. } = &mut self.screen {
+                        if *alpha_filter == Some(letter) {
+                            *alpha_filter = None;
+                        } else {
+                            *alpha_filter = Some(letter);
+                        }
+                    }
+                    self.repaint_shelf_books_manager(Refresh::Auto, 0)?;
+                }
+                id if (a::SHELF_BOOKS_TOGGLE_BASE
+                    ..a::SHELF_BOOKS_TOGGLE_BASE + a::PAGE_ACTION_SLOTS)
+                    .contains(&id) =>
+                {
+                    let page = self.list_page();
+                    let mut toggled = false;
+                    if let Screen::ShelfBooksManage { choices, view, .. } = &mut self.screen {
+                        if let Some(book_id) = view.book_id_for_action(id).map(str::to_string) {
+                            if let Some(choice) = choices.iter_mut().find(|c| c.id == book_id) {
+                                choice.selected = !choice.selected;
+                                toggled = true;
+                            }
+                        }
+                    }
+                    if toggled {
+                        self.repaint_shelf_books_manager(Refresh::Auto, page)?;
+                    }
+                }
+                id => {
+                    let mut handled = false;
+                    if let Screen::ShelfBooksManage { view, .. } = &mut self.screen {
+                        if view.handle(&mut self.ui.tree, id) {
+                            self.ui.layout();
+                            view.sync(&mut self.ui.tree);
+                            handled = true;
+                        }
+                    }
+                    if handled {
+                        self.render_ui()?;
+                    }
+                }
+            },
+            _ => {}
         }
         Ok(Flow::Continue)
     }
@@ -9659,6 +12807,9 @@ impl App {
         card: Option<NodeId>,
         jump: Option<aristotle_library::index::Annotation>,
     ) -> Result<(), Error> {
+        if self.booksource_replacing(id) {
+            return Ok(());
+        }
         if self.pending.as_ref().is_some_and(|p| p.id == id) {
             return Ok(());
         }
@@ -9838,6 +12989,14 @@ impl App {
         );
         // A screen switch: the stock UI's flashing full refresh (mode 8).
         self.ui.set_tree_with(tree, Refresh::Full);
+        if self
+            .themes
+            .page(ThemePage::Reader, self.ui.profile())
+            .is_some()
+        {
+            self.update_theme_variables();
+            self.set_reader_page_theme(&session.title, &session.style, page_node);
+        }
         self.ui.gesture_config_mut().long_press_us = 500_000;
         self.render_ui()?;
         let prewarm_note = if p.adopted_prewarm {
@@ -9910,6 +13069,14 @@ impl App {
         );
         // A screen switch: the stock UI's flashing full refresh (mode 8).
         self.ui.set_tree_with(tree, Refresh::Full);
+        if self
+            .themes
+            .page(ThemePage::Reader, self.ui.profile())
+            .is_some()
+        {
+            self.update_theme_variables();
+            self.set_reader_page_theme(&src.title, &style, page_node);
+        }
         self.ui.gesture_config_mut().long_press_us = 500_000;
         self.render_ui()?;
         perf!(
@@ -9967,17 +13134,12 @@ impl App {
     /// and the menu work at once; anything else waits for the book, then
     /// goes the normal way.
     fn on_opening_touch(&mut self, ev: TouchEvent) -> Result<Flow, Error> {
+        if self.opening.as_ref().is_some_and(|o| o.menu_open) {
+            return self.dispatch_quick_panel_touch(ev);
+        }
         let Some(o) = self.opening.as_mut() else {
             return Ok(Flow::Continue);
         };
-        if o.menu_open {
-            for e in self.ui.handle_touch(ev) {
-                if self.on_ui_event(e)? == Flow::Quit {
-                    return Ok(Flow::Quit);
-                }
-            }
-            return Ok(Flow::Continue);
-        }
         for intent in o.gestures.feed(ev) {
             if self.opening_intent(intent)? {
                 continue;
@@ -10005,7 +13167,13 @@ impl App {
                 let Some((_, page)) = target.cloned() else {
                     return Ok(false);
                 };
-                let waited = self.panel.show_page(&page, false, "turn")?;
+                let waited = show_reader_page(
+                    &mut self.panel,
+                    self.themes.reader_chrome.as_ref(),
+                    &page,
+                    false,
+                    "turn",
+                )?;
                 let tap_to_submit = monotonic_us().saturating_sub(at_us) as f64 / 1000.0;
                 o.turned = dir == Turn::Forward;
                 if let Some(w) = self.ui.tree.widget_mut::<PageView>(o.page_node) {
@@ -10026,6 +13194,7 @@ impl App {
             // opens they do nothing (no wait, nothing on the panel).
             Intent::Hold { .. } | Intent::Drag(_) | Intent::Release(_) | Intent::Tap(_) => Ok(true),
             Intent::OpenMenu => {
+                self.sync_reader_theme();
                 let light = self.light_level();
                 let night = self.prefs.night;
                 let Some(o) = self.opening.as_mut() else {
@@ -10046,9 +13215,13 @@ impl App {
                     &mut o.nav,
                     &mut o.progress,
                 );
+                if let Some(chrome) = &self.themes.reader_chrome {
+                    o.menu
+                        .apply_theme(&mut self.ui.tree, &chrome.theme, self.styles.density);
+                }
                 self.ui.tree.set_text(o.menu.chapter_label, &info.chapter);
                 self.ui.tree.set_text(o.menu.page_label, &info.label);
-                self.ui.tree.set_progress(o.menu.progress, info.fraction);
+                o.menu.set_progress(&mut self.ui.tree, info.fraction);
                 if let Some(w) = self.ui.tree.widget_mut::<Slider>(o.menu.light) {
                     w.value = light;
                 }
@@ -10080,7 +13253,13 @@ impl App {
                 self.ui.tree.set_hidden(o.nav, true);
                 self.ui.render();
                 let page = o.shown().1.clone();
-                self.panel.show_page(&page, false, "menu closed")?;
+                show_reader_page(
+                    &mut self.panel,
+                    self.themes.reader_chrome.as_ref(),
+                    &page,
+                    false,
+                    "menu closed",
+                )?;
             }
             UiEvent::Action {
                 id: menu_action::BACK,
@@ -10109,15 +13288,22 @@ impl App {
         if !stale || self.panel.full_updates() != full_updates_before {
             return Ok(());
         }
+        self.sync_reader_theme();
         let Screen::Reader(r) = &mut self.screen else {
             return Ok(());
         };
         self.ui.tree.invalidate(r.page_node, Refresh::Auto);
-        if r.menu_open {
+        if r.menu_open || self.ui.quick_panel_state().is_some() {
             self.render_ui_with(Content::Page)
         } else {
             let page = r.session.page(r.session.current)?;
-            self.panel.show_page(&page, false, "corrected page")?;
+            show_reader_page(
+                &mut self.panel,
+                self.themes.reader_chrome.as_ref(),
+                &page,
+                false,
+                "corrected page",
+            )?;
             self.ui.render();
             Ok(())
         }
@@ -10275,6 +13461,7 @@ impl App {
         if let Some(w) = self.ui.tree.widget_mut::<PageView>(page_node) {
             w.page = page.clone();
         }
+        self.set_reader_page_theme(&session.title, &session.style, page_node);
         self.formatting_progress.reset();
         self.enter_reader(
             session, o.menu, page_node, o.nav, o.progress, o.settings, o.gestures, o.turned,
@@ -10286,7 +13473,8 @@ impl App {
                 update_menu_labels(&mut self.ui, r, self.readest.manual_message.as_deref());
             }
         }
-        match (same, deferred, menu_open) {
+        let has_overlay = menu_open || self.ui.quick_panel_state().is_some();
+        match (same, deferred, has_overlay) {
             (_, true, _) => {}
             (true, false, true) => self.render_ui()?,
             // The UI's copy of the screen already has these pixels: no
@@ -10299,7 +13487,13 @@ impl App {
                 self.render_ui_with(Content::Page)?;
             }
             (false, false, false) => {
-                self.panel.show_page(&page, false, "corrected page")?;
+                show_reader_page(
+                    &mut self.panel,
+                    self.themes.reader_chrome.as_ref(),
+                    &page,
+                    false,
+                    "corrected page",
+                )?;
                 self.ui.tree.invalidate(page_node, Refresh::Auto);
                 // The panel already shows the page; this only updates the UI's copy.
                 self.ui.render();
@@ -10337,6 +13531,9 @@ impl App {
         turned: bool,
     ) {
         session.set_bar_status(self.device_bar_status());
+        // The page already on the panel may have Wi-Fi chrome from a snapshot
+        // or from the open worker, before the session got live device status.
+        self.reader_wifi_needs_redraw = true;
         // The book is here now: the turns follow the engine it really runs
         // on, whatever the snapshot's opening gestures guessed (VERT-101
         // M1) and respect RTL comic page direction.
@@ -10495,12 +13692,22 @@ impl App {
             Intent::Hold { at } => self.hold(at),
             Intent::Drag(p) => self.drag(p),
             Intent::Release(p) => self.release(p),
-            Intent::Tap(p) => self.quiet_tap(p),
+            Intent::Tap(p) => {
+                let reader_updates = self.panel.full_updates();
+                self.quiet_tap(p)?;
+                if self.themes.reader_chrome.is_some() {
+                    self.restore_reader_margins(reader_updates)?;
+                }
+                Ok(())
+            }
         }
     }
 
     /// Fire a long press on the page while the finger rests.
     fn tick_reading(&mut self, now_us: u64) -> Result<(), Error> {
+        if self.ui.quick_panel_state().is_some() {
+            return Ok(());
+        }
         let Screen::Reader(r) = &mut self.screen else {
             return Ok(());
         };
@@ -10520,6 +13727,7 @@ impl App {
             self.restyler.queue_turn(dir, at_us);
             return Ok(());
         }
+        self.sync_reader_theme();
         let Screen::Reader(r) = &mut self.screen else {
             return Ok(());
         };
@@ -10555,7 +13763,13 @@ impl App {
             let _ = r;
             self.dim_for_night_flash();
         }
-        let waited = self.panel.show_page(&page, flash, "turn")?;
+        let waited = show_reader_page(
+            &mut self.panel,
+            self.themes.reader_chrome.as_ref(),
+            &page,
+            flash,
+            "turn",
+        )?;
         let Screen::Reader(r) = &mut self.screen else {
             return Ok(());
         };
@@ -10645,6 +13859,7 @@ impl App {
     }
 
     fn open_menu(&mut self) -> Result<(), Error> {
+        self.sync_reader_theme();
         let light = self.light_level();
         let night = self.prefs.night;
         let Screen::Reader(r) = &mut self.screen else {
@@ -10665,6 +13880,10 @@ impl App {
             &mut r.nav,
             &mut r.progress,
         );
+        if let Some(chrome) = &self.themes.reader_chrome {
+            r.menu
+                .apply_theme(&mut self.ui.tree, &chrome.theme, self.styles.density);
+        }
         update_menu_labels(&mut self.ui, r, self.readest.manual_message.as_deref());
         if let Some(w) = self.ui.tree.widget_mut::<Slider>(r.menu.light) {
             w.value = light;
@@ -10716,6 +13935,7 @@ impl App {
     }
 
     fn close_menu(&mut self) -> Result<(), Error> {
+        self.sync_reader_theme();
         let Screen::Reader(r) = &mut self.screen else {
             return Ok(());
         };
@@ -10734,7 +13954,13 @@ impl App {
             },
             Err(e) => return Err(e),
         };
-        self.panel.show_page(&page, false, "menu closed")?;
+        show_reader_page(
+            &mut self.panel,
+            self.themes.reader_chrome.as_ref(),
+            &page,
+            false,
+            "menu closed",
+        )?;
         self.page_changed();
         Ok(())
     }
@@ -10871,7 +14097,7 @@ impl App {
             self.saver.save(&self.lib);
         }
         self.screen = Screen::Reader(reader);
-        self.rebuild_reader(Refresh::Full)?;
+        self.relayout_reader_for_orientation()?;
         Ok(())
     }
 
@@ -11203,6 +14429,33 @@ impl App {
                     )?;
                 }
             }
+            Submission::TranslateConfig(cfg) => {
+                self.prefs.translate_llm.enabled = cfg.enabled;
+                self.prefs.translate_llm.provider_index = cfg
+                    .provider_index
+                    .min(aristotle_net::translate::PRESETS - 1);
+                self.prefs.translate_llm.endpoint = cfg.endpoint;
+                self.prefs.translate_llm.api_key = cfg.api_key;
+                self.prefs.translate_llm.model = cfg.model;
+                // The form offers three languages; anything else the
+                // browser sends is the automatic choice.
+                self.prefs.translate_llm.target =
+                    translate_set_ui::target_value(translate_set_ui::target_index(&cfg.target))
+                        .to_string();
+                self.save_translate_llm_prefs();
+                self.lan_input = None;
+                if let Screen::TranslateSettings { settings_page, .. } =
+                    std::mem::replace(&mut self.screen, Screen::Mine)
+                {
+                    self.show_translate_settings(
+                        Refresh::Auto,
+                        settings_page,
+                        None,
+                        None,
+                        Some(tr(Msg::TranslateLlmScanSaved).to_string()),
+                    )?;
+                }
+            }
             Submission::Text(val) => {
                 self.lan_input = None;
                 if let Screen::TtsSettings { back, editor, .. } =
@@ -11330,6 +14583,7 @@ impl App {
                 let mut s = r.settings;
                 match id {
                     menu_action::BACK => self.back_to_library(),
+                    menu_action::MENU => self.close_menu(),
                     // The two cloud-sync actions of the open book (SYNC-111).
                     // The menu stays open so its one-line result is visible; a
                     // pulled position is offered once the menu closes.
@@ -11490,6 +14744,10 @@ impl App {
             &mut r.nav,
             &mut r.progress,
         );
+        if let Some(chrome) = &self.themes.reader_chrome {
+            r.menu
+                .apply_theme(&mut self.ui.tree, &chrome.theme, self.styles.density);
+        }
         update_menu_labels(&mut self.ui, r, self.readest.manual_message.as_deref());
         let now = aristotle_library::library::now();
         self.lib
@@ -11510,24 +14768,19 @@ impl App {
     /// - `push_readest`: whether reading progress or local annotations/tombstones
     ///   changed while this book was open (or no reader is open).
     fn save_reader_progress_on_exit(&mut self) -> (bool, bool) {
-        let r = match &self.screen {
-            Screen::Reader(r) => r.as_ref(),
-            Screen::TtsPlayer { state, .. } => state.reader.as_ref(),
-            Screen::TtsSettings {
-                back: TtsSettingsReturn::TtsPlayer(state),
-                ..
-            } => state.reader.as_ref(),
-            _ => return (true, true),
+        let Some(r) = self.retained_reader() else {
+            return (true, true);
         };
         let now = aristotle_library::library::now();
         let progress = r.session.progress(now);
         let progress_changed = should_save_progress(r.turned, &r.opened_locator, &progress.locator);
-        if progress_changed {
-            self.lib.set_progress(&r.session.id, progress);
-        }
         let notes_changed = self.lib.book(&r.session.id).is_some_and(|b| {
             b.annotations != r.opened_annotations || b.annotation_tombstones != r.opened_tombstones
         });
+        if progress_changed {
+            let id = r.session.id.clone();
+            self.lib.set_progress(&id, progress);
+        }
         (progress_changed, progress_changed || notes_changed)
     }
 
@@ -11583,12 +14836,15 @@ impl App {
         Ok(())
     }
 
-    /// Save progress, give back the light and the stock screensaver, and
-    /// show the day-mode transition until the stock UI takes over.
+    /// Save progress and release the display before returning screensaver
+    /// ownership. The launcher draws the final handoff frame.
     fn leave(self) -> Result<(), Error> {
         let mut app = self;
         // A forward turn made while the book was opening counts.
-        app.finish_opening(true)?;
+        if let Err(error) = app.finish_opening(true) {
+            eprintln!("aristotle: finishing book open on exit: {error:#}");
+        }
+        app.restore_dimmed_light(true);
         if app.usb_mode != UsbMode::DriveMode {
             app.panel.set_night(None);
             app.ui.set_night(false);
@@ -11619,7 +14875,6 @@ impl App {
                 app.apply_light_step(step);
             }
         }
-        app.sleep_ctl.restore();
         // Only a known drive mode skips the flush: the userstore is on its
         // way out then. Every other exit saves, whatever a query of volumd
         // says (USB-001 review 3).
@@ -11634,16 +14889,9 @@ impl App {
             app.saver.flush();
             app.snapshots.flush();
         }
-        if app.usb_mode != UsbMode::DriveMode {
-            if let Err(error) = transition::show(
-                &mut app.panel,
-                &mut app.ui,
-                aristotle_ui::screens::transition::Stage::Restoring,
-                Refresh::Auto,
-            ) {
-                eprintln!("aristotle: restoring transition: {error:#}");
-            }
-        }
+        app.panel.wait_idle();
+        drop(app.panel);
+        app.sleep_ctl.restore();
         perf!("quit: progress saved, returning to stock UI");
         Ok(())
     }
@@ -11728,7 +14976,7 @@ fn reader_tree_with_sync_channels(
     extra: &mut dyn FnMut(&mut Tree) -> Vec<NodeId>,
 ) -> (Tree, Menu, NodeId, NodeId, ProgressNodes) {
     let mut t = Tree::new();
-    let page_node = t.custom(PageView { page });
+    let page_node = t.custom(PageView { page, chrome: None });
     let mut layers = vec![page_node];
     layers.extend(extra(&mut t));
     // The progress bar and the line of text beside it.
@@ -11749,6 +14997,19 @@ fn reader_tree_with_sync_channels(
     let menu = aristotle_ui::screens::reader::build_menu_for_sync_channels(
         &mut t, styles, &spec, settings, channels,
     );
+    let quick_button = aristotle_ui::screens::icon_button(
+        &mut t,
+        aristotle_ui::icons::Icon::PullDown,
+        34,
+        aristotle_ui::status::action::QUICK_PANEL,
+    );
+    // Keep the target in the top bar's trailing inset, past the bookmark.
+    let quick_button = t.fixed(Some(64), Some(64), Some(quick_button));
+    let quick_button = t.align(1.0, 0.5, quick_button);
+    let mut top = t.node(menu.top).children.clone();
+    top.push(quick_button);
+    let top = t.add(Node::new(Kind::Stack), top);
+    t.set_children(menu.top, vec![top]);
     // The prototype has no second row of reading actions: 目录, 标注 and
     // 跳转 live in the bottom sheet. Keep an empty node for the reading
     // state that still hides it with the menu.
@@ -11797,7 +15058,7 @@ fn update_menu_labels(ui: &mut Ui, r: &mut Reading, sync_status: Option<&str>) {
     let (chapter, page, fraction) = r.session.labels();
     ui.tree.set_text(r.menu.chapter_label, &chapter);
     ui.tree.set_text(r.menu.page_label, &page);
-    ui.tree.set_progress(r.menu.progress, fraction);
+    r.menu.set_progress(&mut ui.tree, fraction);
     let bookmarked = r.session.bookmarked(r.session.current).is_some();
     if let Some(w) = ui.tree.widget_mut::<BookmarkRibbon>(r.menu.bookmark) {
         w.bookmarked = bookmarked;
@@ -11881,6 +15142,7 @@ mod tests {
             rx,
             purpose: ScanPurpose::Review {
                 sources: Vec::new(),
+                dicts: None,
             },
             ack: None,
             _handle: None,
@@ -11979,7 +15241,7 @@ mod tests {
         let last = books.iter().position(|b| b.path == "Krol.txt").unwrap();
         app.toggle_review(first).unwrap();
         app.toggle_review(last).unwrap();
-        app.confirm_import().unwrap();
+        app.confirm_import(false).unwrap();
         wait_for_scan(&mut app);
         let Screen::Scan {
             state: ui_scan::ScanState::Imported {
@@ -12130,7 +15392,7 @@ mod tests {
         assert!(books[index].selectable());
         assert!(selected.iter().all(|checked| !*checked));
         app.toggle_review(index).unwrap();
-        app.confirm_import().unwrap();
+        app.confirm_import(false).unwrap();
         wait_for_scan(&mut app);
         let Screen::Scan {
             state: ui_scan::ScanState::Imported { migrated, .. },
@@ -12173,7 +15435,7 @@ mod tests {
         for i in 0..count {
             app.toggle_review(i).unwrap();
         }
-        app.confirm_import().unwrap();
+        app.confirm_import(false).unwrap();
         app.cancel_scan().unwrap();
         wait_for_scan(&mut app);
         let Screen::Scan {
@@ -12372,6 +15634,15 @@ mod tests {
     }
 
     fn memory_app_profile(library: &Path, root: &Path, profile: ScreenProfile) -> App {
+        memory_app_with_prefs(library, root, profile, Prefs::default())
+    }
+
+    fn memory_app_with_prefs(
+        library: &Path,
+        root: &Path,
+        profile: ScreenProfile,
+        prefs: Prefs,
+    ) -> App {
         let args = Args {
             transition: None,
             library: library.to_path_buf(),
@@ -12397,8 +15668,8 @@ mod tests {
         build_app(
             &args,
             panel,
-            Prefs::default(),
-            start_dictionaries(&args),
+            prefs.clone(),
+            start_dictionaries_with(&args, &prefs),
             powerd::Sleep::none(),
             profile.density.dpi(),
         )
@@ -13000,6 +16271,20 @@ mod tests {
         zip.finish().unwrap();
     }
 
+    /// A minimal StarDict set (`ifo`, empty `idx`, tiny `dict`): enough for
+    /// the scanner and the importer, which read the files and the `.ifo`'s
+    /// book name, and for the indexer, which finds no entries.
+    fn write_stardict(dir: &Path, stem: &str, bookname: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let ifo = format!(
+            "StarDict's dict ifo file\nversion=3.0.0\nbookname={bookname}\nwordcount=0\n\
+             idxfilesize=0\nidxoffsetbits=32\nsametypesequence=m\n"
+        );
+        std::fs::write(dir.join(format!("{stem}.ifo")), ifo).unwrap();
+        std::fs::write(dir.join(format!("{stem}.idx")), b"").unwrap();
+        std::fs::write(dir.join(format!("{stem}.dict")), b"\n").unwrap();
+    }
+
     /// A library in a fresh directory with the "Reopened" book at 40 %,
     /// its page numbers on disk and a snapshot made ahead of time: before
     /// the page numbers were known (its footer lacks "x / y", so the open
@@ -13465,6 +16750,259 @@ mod tests {
         let t = monotonic_us();
         touch(app, HalPhase::Down, x, y, t);
         touch(app, HalPhase::Up, x, y, t + 60_000);
+    }
+
+    #[test]
+    fn theme_settings_applies_offline_with_a_flash_and_recovers_an_interrupted_trial() {
+        let library = testdir("theme-settings");
+        let root = library.join("documents");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app =
+            memory_app_profile(&library, &root, ScreenProfile::new(600, 800, 167).unwrap());
+        let quick_slots: Vec<_> = aristotle_ui::theme_v2::QUICK_PANEL_ACTIONS
+            .into_iter()
+            .enumerate()
+            .map(|(i, action)| {
+                let mut slot = serde_json::json!({"action": action});
+                if !aristotle_ui::theme_v2::is_locked_quick_action(action) {
+                    slot["placement"] = serde_json::json!({
+                        "anchor": "top_left", "x": 100 + (i % 4) * 200, "y": 150 + (i / 4) * 175,
+                        "width": 110, "height": 110,
+                    });
+                }
+                slot
+            })
+            .collect();
+        let package = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 2,
+            "pages": {
+                "home": {"portrait": {"slots": [{
+                    "action": 2,
+                    "placement": {"anchor": "top_left", "x": 100, "y": 200, "width": 220, "height": 110}
+                }]}},
+                "library": {"portrait": {"card_template": {"layout": "grid_4", "frame_style": "stamp"}}},
+                "reader": {"portrait": {}},
+                "quick_panel": {"portrait": {"slots": quick_slots}}
+            }
+        })).unwrap();
+        let store = app.themes.store().unwrap();
+        for code in ["001234", "004567"] {
+            store
+                .install(code, &package, app.ui.profile(), |_, _| Ok(()))
+                .unwrap();
+        }
+
+        let tap_action = |app: &mut App, action| {
+            let node = (0..app.ui.tree.len() as u32)
+                .map(NodeId)
+                .find(|&node| {
+                    !app.ui.tree.rect(node).is_empty()
+                        && app.ui.tree.node(node).action == Some(action)
+                })
+                .unwrap();
+            let at = app.ui.tree.rect(node).center();
+            assert!(app.ui.bounds().contains(at));
+            tap(app, at.x as u32, at.y as u32);
+        };
+        app.show_settings(Refresh::Full, 0).unwrap();
+        tap_action(&mut app, theme_action::SETTINGS_ENTRY);
+        tap_action(&mut app, theme_action::LOCAL);
+        let before = app.panel.full_updates();
+        tap_action(&mut app, theme_action::HOME);
+        assert!(matches!(app.screen, Screen::Home { .. }));
+        assert_eq!(app.panel.full_updates(), before + 1);
+
+        for (code_index, action) in [
+            (1, theme_action::LIBRARY),
+            (1, theme_action::READER),
+            (0, theme_action::QUICK),
+        ] {
+            app.show_settings(Refresh::Full, 0).unwrap();
+            tap_action(&mut app, theme_action::SETTINGS_ENTRY);
+            tap_action(&mut app, theme_action::LOCAL + code_index);
+            tap_action(&mut app, action);
+        }
+        let store = app.themes.store().unwrap();
+        let committed = store.selection().unwrap();
+        assert_eq!(committed.home.as_deref(), Some("001234"));
+        assert_eq!(committed.library.as_deref(), Some("004567"));
+        assert_eq!(committed.reader.as_deref(), Some("004567"));
+        assert_eq!(committed.quick_panel.as_deref(), Some("001234"));
+        store
+            .begin_selection(&theme_store::Selection {
+                home: Some("004567".into()),
+                ..theme_store::Selection::default()
+            })
+            .unwrap();
+        drop(app);
+
+        let mut app = memory_app(&library, &root);
+        assert_eq!(app.themes.active.selection, committed);
+        assert!(!library.join("themes-v2/pending_theme").exists());
+        for page in ThemePage::ALL {
+            assert!(app.themes.page(page, app.ui.profile()).is_some());
+        }
+        app.show_settings(Refresh::Full, 0).unwrap();
+        tap_action(&mut app, theme_action::SETTINGS_ENTRY);
+        let before = app.panel.full_updates();
+        tap_action(&mut app, theme_action::RESET);
+        assert_eq!(app.panel.full_updates(), before + 1);
+        let store = app.themes.store().unwrap();
+        assert_eq!(
+            store.selection().unwrap(),
+            theme_store::Selection::default()
+        );
+        assert_eq!(store.packages().unwrap(), ["001234", "004567"]);
+    }
+
+    #[test]
+    fn quick_panel_button_and_upper_swipe_are_global_but_pin_lock_blocks_them() {
+        let library = testdir("quick-panel-global");
+        let root = library.join("documents");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = memory_app(&library, &root);
+        app.show_home(Refresh::Full).unwrap();
+        let button = (0..app.ui.tree.len() as u32)
+            .map(NodeId)
+            .find(|&node| {
+                app.ui.tree.node(node).action == Some(aristotle_ui::status::action::QUICK_PANEL)
+            })
+            .unwrap();
+        let at = app.ui.tree.rect(button).center();
+        tap(&mut app, at.x as u32, at.y as u32);
+        assert!(app.ui.quick_panel_state().is_some());
+        tap(&mut app, 300, 1200);
+        assert!(app.ui.quick_panel_state().is_none());
+        assert!(matches!(app.screen, Screen::Home { .. }));
+
+        let swipe_down = |app: &mut App, from_y| {
+            let time = monotonic_us();
+            touch(app, HalPhase::Down, 350, from_y, time);
+            touch(app, HalPhase::Move, 350, from_y + 250, time + 30_000);
+            touch(app, HalPhase::Up, 350, from_y + 250, time + 60_000);
+        };
+        app.show_mine(Refresh::Full).unwrap();
+        swipe_down(&mut app, 750);
+        assert!(app.ui.quick_panel_state().is_none());
+        swipe_down(&mut app, 250);
+        assert!(app.ui.quick_panel_state().is_some());
+        app.close_quick_panel().unwrap();
+
+        app.show_pin_lock(
+            Refresh::Full,
+            pin_ui::PinMode::Unlock,
+            String::new(),
+            None,
+            None,
+            0,
+            None,
+        )
+        .unwrap();
+        swipe_down(&mut app, 250);
+        assert!(app.ui.quick_panel_state().is_none());
+    }
+
+    #[test]
+    fn quick_panel_bluetooth_long_press_opens_settings() {
+        let library = testdir("quick-panel-bluetooth");
+        let root = library.join("documents");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = memory_app(&library, &root);
+        app.show_settings(Refresh::Full, 0).unwrap();
+        app.open_quick_panel().unwrap();
+        let tile = (0..app.ui.tree.len() as u32)
+            .map(NodeId)
+            .find(|&node| app.ui.tree.node(node).action == Some(quick::action::BLUETOOTH))
+            .unwrap();
+        let at = app.ui.tree.rect(tile).center();
+        let t = monotonic_us();
+        touch(&mut app, HalPhase::Down, at.x as u32, at.y as u32, t);
+        for ev in app.ui.tick(t + 650_000) {
+            app.on_ui_event(ev).unwrap();
+        }
+        touch(
+            &mut app,
+            HalPhase::Up,
+            at.x as u32,
+            at.y as u32,
+            t + 700_000,
+        );
+
+        assert!(app.ui.quick_panel_state().is_none());
+        assert!(matches!(app.screen, Screen::BluetoothSettings { .. }));
+    }
+
+    #[test]
+    fn quick_panel_bluetooth_ignores_reconnect_error_after_power_on() {
+        let library = testdir("quick-panel-bluetooth-reconnect");
+        let root = library.join("documents");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = memory_app(&library, &root);
+        app.open_quick_panel().unwrap();
+        let (tx, rx) = wake::channel();
+        run_quick_bluetooth(
+            true,
+            tx,
+            |on| {
+                assert!(on);
+                Ok(())
+            },
+            || {
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(BluetoothWorkerMsg::QuickPoweredOn)
+                ));
+                Some(Err(std::io::Error::other("connection failed")))
+            },
+            || {
+                (
+                    bluetooth::BluetoothStatus {
+                        backend: bluetooth::BluetoothBackend::BlueZ,
+                        available: true,
+                        powered: true,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                )
+            },
+        );
+        app.bt_worker = Some(rx);
+        app.poll_bluetooth_worker(None).unwrap();
+
+        let state = app.ui.quick_panel_state().unwrap();
+        assert!(state.bluetooth_on && !state.action_failed);
+        assert!(app.bt_worker.is_none());
+    }
+
+    #[test]
+    fn quick_panel_bluetooth_reports_power_error() {
+        let library = testdir("quick-panel-bluetooth-power-error");
+        let root = library.join("documents");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = memory_app(&library, &root);
+        app.open_quick_panel().unwrap();
+        let (tx, rx) = wake::channel();
+        run_quick_bluetooth(
+            true,
+            tx,
+            |_| Err(std::io::Error::other("power failed")),
+            || panic!("must skip reconnect after a power error"),
+            || {
+                (
+                    bluetooth::BluetoothStatus {
+                        available: true,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                )
+            },
+        );
+        app.bt_worker = Some(rx);
+        app.poll_bluetooth_worker(None).unwrap();
+
+        let state = app.ui.quick_panel_state().unwrap();
+        assert!(!state.bluetooth_on && state.action_failed);
+        assert!(app.bt_worker.is_none());
     }
 
     /// A finger resting 600 ms at (`x`, `y`), then lifted.
@@ -14087,6 +17625,9 @@ mod tests {
             destination: destination.clone(),
             font_paths: Vec::new(),
             fonts_destination,
+            dict_paths: Vec::new(),
+            dicts_destination: app.active_dicts_dir(),
+            keep_originals: false,
         })
         .unwrap();
         wait_for_scan(&mut app);
@@ -14139,6 +17680,9 @@ mod tests {
                 destination,
                 font_paths: Vec::new(),
                 fonts_destination: app.active_fonts_dir(),
+                dict_paths: Vec::new(),
+                dicts_destination: app.active_dicts_dir(),
+                keep_originals: false,
             },
             ack: Some(ack),
             _handle: None,
@@ -14187,7 +17731,7 @@ mod tests {
         app.start_scan().unwrap();
         wait_for_scan(&mut app);
         app.toggle_review(0).unwrap();
-        app.confirm_import().unwrap();
+        app.confirm_import(false).unwrap();
         wait_for_scan(&mut app);
         assert_eq!(app.lib.books().len(), 1);
         assert_eq!(
@@ -14202,6 +17746,444 @@ mod tests {
         );
         assert!(!root.join("book.txt").exists());
         app.leave().unwrap();
+    }
+
+    impl App {
+        /// The event a tap on the first node carrying `action` sends.
+        fn action_event(&self, action: aristotle_ui::tree::ActionId) -> UiEvent {
+            let node = (0..self.ui.tree.len())
+                .map(|i| NodeId(i as u32))
+                .find(|id| self.ui.tree.node(*id).action == Some(action))
+                .unwrap_or_else(|| panic!("action {action} is not on the screen"));
+            UiEvent::Action {
+                id: action,
+                node,
+                at: aristotle_ui::geom::Point::default(),
+            }
+        }
+
+        /// Every word on the screen, in reading order.
+        fn page_text(&self) -> String {
+            (0..self.ui.tree.len())
+                .filter_map(|i| match &self.ui.tree.node(NodeId(i as u32)).kind {
+                    Kind::Text { para, .. } => Some(
+                        para.spans
+                            .iter()
+                            .map(|s| s.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    }
+
+    #[test]
+    fn the_dictionary_manager_opens_the_llm_translation_settings() {
+        let dir = testdir("dict-llm-translate");
+        let root = dir.join("books");
+        let library = dir.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = memory_app(&library, &root);
+
+        app.show_dict_settings(Refresh::Full, 1).unwrap();
+        assert!(
+            app.page_text().contains(tr(Msg::TranslateLlmSummaryOff)),
+            "the manager says the readers' own translation is off"
+        );
+
+        // The entry card opens the settings page.
+        app.on_dict_settings_event(app.action_event(ui_dict_settings::action::LLM_TRANSLATE))
+            .unwrap();
+        assert!(
+            matches!(
+                app.screen,
+                Screen::TranslateSettings {
+                    settings_page: 1,
+                    qr_url: None,
+                    ..
+                }
+            ),
+            "the dictionary manager opens the translation settings"
+        );
+        use translate_set_ui::action as ta;
+
+        // The switch and a preset: the address and the model come with the
+        // preset and the preferences are saved.
+        app.on_translate_settings_event(app.action_event(ta::TOGGLE_ENABLED))
+            .unwrap();
+        app.on_translate_settings_event(app.action_event(ta::PROVIDER_BASE + 1))
+            .unwrap();
+        assert!(app.prefs.translate_llm.enabled);
+        assert_eq!(app.prefs.translate_llm.provider_index, 1);
+        assert_eq!(
+            app.prefs.translate_llm.endpoint,
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(app.prefs.translate_llm.model, "deepseek-chat");
+        let config = app.prefs.translate_llm.to_translate_config();
+        assert_eq!(
+            config.backend,
+            aristotle_net::translate::Backend::Custom,
+            "a complete configuration answers with the reader's own service"
+        );
+        assert_eq!(
+            config.custom.as_ref().map(|c| c.model.as_str()),
+            Some("deepseek-chat")
+        );
+        assert_eq!(
+            config.timeouts,
+            aristotle_net::translate::llm_timeouts(),
+            "a large model gets the longer timeouts"
+        );
+
+        // The target language is saved too, and a change drops the service
+        // so the next translation starts with the new configuration.
+        app.translate = Some(TranslateService::start());
+        app.on_translate_settings_event(app.action_event(ta::TARGET_BASE + 1))
+            .unwrap();
+        assert_eq!(app.prefs.translate_llm.target, "zh-Hans");
+        assert!(
+            app.translate.is_none(),
+            "the service is rebuilt on the next translation"
+        );
+
+        // Back leads to the dictionary manager, whose card names the model.
+        app.on_translate_settings_event(app.action_event(ta::BACK))
+            .unwrap();
+        assert!(matches!(
+            app.screen,
+            Screen::DictSettings {
+                settings_page: 1,
+                ..
+            }
+        ));
+        assert!(
+            app.page_text().contains("DeepSeek · deepseek-chat"),
+            "the manager shows the configured supplier and model: {}",
+            app.page_text()
+        );
+
+        app.leave().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn translate_llm_qr_submission_saves_and_closes_the_session() {
+        use aristotle_net::http::{Client, Request, Timeouts};
+        use aristotle_net::lan_input::TranslateConfigPayload;
+        use aristotle_net::policy::Policy;
+        use aristotle_net::url::Url;
+
+        let dir = testdir("dict-llm-qr");
+        let root = dir.join("books");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = memory_app(&dir.join("library"), &root);
+        app.show_translate_settings(Refresh::Full, 1, None, None, None)
+            .unwrap();
+        app.on_translate_settings_event(app.action_event(translate_set_ui::action::SCAN_QR))
+            .unwrap();
+
+        let server = app.lan_input.as_ref().unwrap();
+        assert!(matches!(
+            &app.screen,
+            Screen::TranslateSettings { qr_url: Some(url), .. } if url == &server.url
+        ));
+        let query = server.url.split_once('?').unwrap().1;
+        let url = Url::parse(&format!("http://127.0.0.1:{}/submit?{query}", server.port)).unwrap();
+        let payload = TranslateConfigPayload {
+            enabled: true,
+            provider_index: 3,
+            endpoint: "https://translation.example.test:8443/v1".into(),
+            api_key: "test-translation-key".into(),
+            model: "test-model".into(),
+            target: "en".into(),
+        };
+        let request = Request::post(url, serde_json::to_vec(&payload).unwrap())
+            .header("Content-Type", "application/json");
+        let client = Client::new(Policy::open(), Timeouts::quick(Duration::from_secs(3)));
+        assert_eq!(client.send(&request, 4096).unwrap().status, 200);
+
+        app.translate = Some(TranslateService::start());
+        app.poll_lan_input().unwrap();
+        assert!(app.lan_input.is_none());
+        assert!(app.translate.is_none());
+        assert!(matches!(
+            &app.screen,
+            Screen::TranslateSettings {
+                settings_page: 1,
+                qr_url: None,
+                ..
+            }
+        ));
+        assert!(app.page_text().contains(tr(Msg::TranslateLlmScanSaved)));
+        let saved = Prefs::load(app.lib.data_dir()).translate_llm;
+        assert_eq!(saved, app.prefs.translate_llm);
+        assert_eq!(saved.endpoint, payload.endpoint);
+        assert_eq!(saved.api_key, payload.api_key);
+        assert_eq!(saved.model, payload.model);
+        assert_eq!(saved.target, payload.target);
+        assert!(saved.enabled);
+
+        app.leave().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn translate_llm_qr_close_invalidates_the_previous_pairing() {
+        use aristotle_net::http::{Client, Request, Timeouts};
+        use aristotle_net::lan_input::TranslateConfigPayload;
+        use aristotle_net::policy::Policy;
+        use aristotle_net::url::Url;
+        use translate_set_ui::action::{BACK, QR_CLOSE, SCAN_QR};
+
+        let dir = testdir("dict-llm-qr-close");
+        let root = dir.join("books");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = memory_app(&dir.join("library"), &root);
+        app.show_translate_settings(Refresh::Full, 1, None, None, None)
+            .unwrap();
+        let before = app.prefs.translate_llm.clone();
+        let client = Client::new(Policy::open(), Timeouts::quick(Duration::from_secs(3)));
+
+        app.on_translate_settings_event(app.action_event(SCAN_QR))
+            .unwrap();
+        let first = app.lan_input.as_ref().unwrap();
+        let (_, old_query) = first.url.split_once('?').unwrap();
+        let old_query = old_query.to_string();
+        let first_page =
+            Url::parse(&format!("http://127.0.0.1:{}/?{old_query}", first.port)).unwrap();
+        assert_eq!(
+            client
+                .send(&Request::get(first_page.clone()), 64 * 1024)
+                .unwrap()
+                .status,
+            200
+        );
+        app.on_translate_settings_event(app.action_event(QR_CLOSE))
+            .unwrap();
+        assert!(app.lan_input.is_none());
+        assert!(matches!(
+            app.screen,
+            Screen::TranslateSettings { qr_url: None, .. }
+        ));
+        assert!(
+            client
+                .send(&Request::get(first_page), 64 * 1024)
+                .map_or(true, |response| response.status != 200),
+            "a closed session must not still serve the form"
+        );
+
+        app.on_translate_settings_event(app.action_event(SCAN_QR))
+            .unwrap();
+        let next = app.lan_input.as_ref().unwrap();
+        let (_, new_query) = next.url.split_once('?').unwrap();
+        assert_ne!(new_query, old_query);
+        let stale_form =
+            Url::parse(&format!("http://127.0.0.1:{}/?{old_query}", next.port)).unwrap();
+        let stale_submit = Url::parse(&format!(
+            "http://127.0.0.1:{}/submit?{old_query}",
+            next.port
+        ))
+        .unwrap();
+        let payload = TranslateConfigPayload {
+            enabled: true,
+            provider_index: 3,
+            endpoint: "https://translation.example.test/v1".into(),
+            api_key: "simulated-key".into(),
+            model: "simulated-model".into(),
+            target: "en".into(),
+        };
+        let post = Request::post(stale_submit, serde_json::to_vec(&payload).unwrap())
+            .header("Content-Type", "application/json");
+        assert_eq!(
+            client.send(&Request::get(stale_form), 4096).unwrap().status,
+            404
+        );
+        assert_eq!(client.send(&post, 4096).unwrap().status, 404);
+        let new_form = Url::parse(&format!("http://127.0.0.1:{}/?{new_query}", next.port)).unwrap();
+        assert_eq!(
+            client
+                .send(&Request::get(new_form), 64 * 1024)
+                .unwrap()
+                .status,
+            200
+        );
+        app.poll_lan_input().unwrap();
+        assert_eq!(app.prefs.translate_llm, before);
+        assert_eq!(Prefs::load(app.lib.data_dir()).translate_llm, before);
+
+        app.on_translate_settings_event(app.action_event(BACK))
+            .unwrap();
+        assert!(app.lan_input.is_none());
+        assert!(matches!(
+            app.screen,
+            Screen::TranslateSettings { qr_url: None, .. }
+        ));
+        app.leave().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_dictionary_scan_imports_the_sets_and_reloads_the_dictionaries() {
+        let dir = testdir("dict-scan-import");
+        let root = dir.join("books");
+        let library = dir.join("library");
+        let inbox = root.join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        write_stardict(&inbox, "en-zh", "English–Chinese");
+        let mut app = memory_app(&library, &root);
+        app.show_dict_settings(Refresh::Full, 1).unwrap();
+        assert!(matches!(
+            app.screen,
+            Screen::DictSettings {
+                settings_page: 1,
+                ..
+            }
+        ));
+
+        // "Scan local dictionaries" opens the source picker the books and
+        // fonts use, with the dictionaries folder on it.
+        app.on_dict_settings_event(app.action_event(ui_dict_settings::action::SCAN_LOCAL))
+            .unwrap();
+        match &app.screen {
+            Screen::Scan {
+                state:
+                    ui_scan::ScanState::Sources {
+                        mode,
+                        dicts_destination,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(*mode, ui_scan::PickerMode::Sources);
+                assert_eq!(
+                    PathBuf::from(dicts_destination),
+                    app.active_dicts_dir(),
+                    "the picker names the dictionaries folder"
+                );
+            }
+            _ => panic!("the dictionary scan opens the source picker"),
+        }
+
+        app.scan_whole = true;
+        app.start_scan().unwrap();
+        wait_for_scan(&mut app);
+        let rows = match &app.screen {
+            Screen::Scan {
+                state: ui_scan::ScanState::Review { books, .. },
+                ..
+            } => books.clone(),
+            _ => panic!("the scan stages its dictionaries for review"),
+        };
+        assert_eq!(rows.len(), 1, "one StarDict set was found");
+        assert!(rows[0].is_dict);
+        assert!(rows[0].selectable(), "a complete set outside moves");
+        let badge = rows[0].status_badge.clone().unwrap_or_default();
+        assert!(
+            badge.starts_with(tr(Msg::DictTag)),
+            "the row is a dictionary: {badge}"
+        );
+        assert!(
+            badge.ends_with(tr(Msg::DictStatusPending)),
+            "a complete set outside the folder is ready to move: {badge}"
+        );
+
+        app.toggle_review(0).unwrap();
+        app.confirm_import(false).unwrap();
+        wait_for_scan(&mut app);
+        let destination = app.active_dicts_dir();
+        for name in ["en-zh.ifo", "en-zh.idx", "en-zh.dict"] {
+            assert!(
+                destination.join("en-zh").join(name).is_file(),
+                "{name} was moved into the dictionaries folder"
+            );
+            assert!(
+                !inbox.join(name).exists(),
+                "{name} is no longer in the inbox"
+            );
+        }
+        // The service was started again: the new dictionary is there without
+        // a restart.
+        let dicts = app
+            .dict
+            .as_ref()
+            .expect("the service is running")
+            .dicts
+            .clone();
+        assert!(
+            dicts
+                .iter()
+                .any(|d| d.id == "en-zh" && d.name == "English–Chinese"),
+            "the reloaded service lists the new dictionary: {dicts:?}"
+        );
+
+        // The report's way back leads to the dictionary manager it came from.
+        app.on_scan_event(app.action_event(ui_scan::action::VIEW_LIBRARY))
+            .unwrap();
+        assert!(matches!(
+            app.screen,
+            Screen::DictSettings {
+                settings_page: 1,
+                ..
+            }
+        ));
+
+        // Tapping the row makes it the default dictionary; the settings keep
+        // it and the row carries the default mark.
+        app.on_dict_settings_event(app.action_event(ui_dict_settings::action::DICT_ITEM))
+            .unwrap();
+        assert_eq!(app.prefs.default_dictionary.as_deref(), Some("en–zh"));
+        let marked =
+            (0..app.ui.tree.len()).any(|i| match &app.ui.tree.node(NodeId(i as u32)).kind {
+                Kind::Text { para, .. } => para
+                    .spans
+                    .iter()
+                    .any(|span| span.text == tr(Msg::DictDefaultBadge)),
+                _ => false,
+            });
+        assert!(marked, "the chosen dictionary is marked as the default");
+        app.leave().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_custom_dictionaries_folder_is_loaded_at_startup() {
+        let dir = testdir("dict-custom-startup");
+        let root = dir.join("books");
+        let library = dir.join("library");
+        let custom = root.join("my-dicts");
+        std::fs::create_dir_all(&root).unwrap();
+        write_stardict(&custom.join("en-zh"), "en-zh", "English–Chinese");
+        let prefs = Prefs {
+            dictionaries_destination: Some(custom.clone()),
+            ..Prefs::default()
+        };
+        let profile = ScreenProfile::new(1072, 1448, 300).unwrap();
+        let app = memory_app_with_prefs(&library, &root, profile, prefs);
+        assert_eq!(
+            app.active_dicts_dir(),
+            std::fs::canonicalize(&custom).unwrap(),
+            "the designated folder is the active one"
+        );
+        // The platform default folder does not exist here, so the dictionary
+        // can only have come from the preferences the app started with.
+        let dicts = app
+            .dict
+            .as_ref()
+            .expect("the service is running")
+            .dicts
+            .clone();
+        assert!(
+            dicts
+                .iter()
+                .any(|d| d.id == "en-zh" && d.name == "English–Chinese"),
+            "a restart loads the reader's own dictionaries folder: {dicts:?}"
+        );
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

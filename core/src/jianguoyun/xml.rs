@@ -50,6 +50,92 @@ pub fn parse_propfind_response(
     Ok(entries)
 }
 
+/// Parse a `PROPFIND Depth: 1` response for `.moyue/sync/` and return the
+/// 32-character lowercase hexadecimal hashes of `<hash>.json` sync records.
+///
+/// Only files directly under the requested directory are considered. Hidden entries,
+/// `404` responses and non-`<32-hex-hash>.json` files are ignored. Returned
+/// hashes are lowercased, sorted and deduplicated for deterministic ordering.
+pub fn parse_sync_hashes_response(
+    xml: &str,
+    requested_dir_url: &str,
+) -> Result<Vec<String>, JianguoyunError> {
+    let document =
+        Document::parse(xml).map_err(|error| JianguoyunError::XmlParse(error.to_string()))?;
+    let multistatus = document
+        .descendants()
+        .find(|node| node.is_element() && node.tag_name().name() == "multistatus")
+        .ok_or_else(|| JianguoyunError::XmlParse("missing <multistatus> element".to_string()))?;
+    let requested_path = normalized_href_path(requested_dir_url);
+    let mut hashes = Vec::new();
+    for response in multistatus
+        .children()
+        .filter(|node| node.is_element() && node.tag_name().name() == "response")
+    {
+        if let Some(hash) = parse_sync_hash_response(response, &requested_path) {
+            hashes.push(hash);
+        }
+    }
+    hashes.sort();
+    hashes.dedup();
+    Ok(hashes)
+}
+
+fn parse_sync_hash_response(response: Node<'_, '_>, requested_path: &str) -> Option<String> {
+    let href = response
+        .children()
+        .find(|node| node.is_element() && node.tag_name().name() == "href")?
+        .text()?
+        .trim();
+    if href.is_empty() || response_is_not_found(response) {
+        return None;
+    }
+
+    let path = normalized_href_path(href);
+    let (parent, segment) = path.rsplit_once('/')?;
+    if parent != requested_path.trim_end_matches('/') {
+        return None;
+    }
+
+    let mut is_dir = false;
+    let mut saw_prop = false;
+    for propstat in response
+        .children()
+        .filter(|node| node.is_element() && node.tag_name().name() == "propstat")
+    {
+        if let Some(status) = propstat_status(propstat) {
+            if !(200..300).contains(&status) {
+                continue;
+            }
+        }
+        for prop in propstat
+            .children()
+            .filter(|node| node.is_element() && node.tag_name().name() == "prop")
+        {
+            saw_prop = true;
+            for child in prop.children().filter(|node| node.is_element()) {
+                if child.tag_name().name() == "resourcetype" {
+                    is_dir = child
+                        .children()
+                        .any(|node| node.is_element() && node.tag_name().name() == "collection");
+                }
+            }
+        }
+    }
+    if !saw_prop || is_dir {
+        return None;
+    }
+
+    let (stem, extension) = segment.rsplit_once('.')?;
+    if !extension.eq_ignore_ascii_case("json") {
+        return None;
+    }
+    if stem.len() != 32 || !stem.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(stem.to_ascii_lowercase())
+}
+
 fn parse_response(response: Node<'_, '_>, requested_path: &str) -> Option<RemoteEntry> {
     let href = response
         .children()
@@ -482,5 +568,105 @@ mod tests {
         assert_eq!(normalized_href_path("//host/dav/x/"), "/dav/x");
         assert_eq!(normalized_href_path("/dav/x/?depth=1"), "/dav/x");
         assert_eq!(normalized_href_path("/"), "/");
+    }
+
+    #[test]
+    fn parse_sync_hashes_filters_non_hash_entries_and_sorts() {
+        let sync_url = "https://dav.jianguoyun.com/dav/.moyue/sync/";
+        let hash_a = "0123456789abcdef0123456789abcdef";
+        let hash_b = "fedcba9876543210fedcba9876543210";
+        let body = [
+            response("D", "/dav/.moyue/sync/", "sync", true, 0),
+            response(
+                "D",
+                &format!("/dav/.moyue/sync/{}.JSON", hash_b.to_ascii_uppercase()),
+                &format!("{}.JSON", hash_b.to_ascii_uppercase()),
+                false,
+                256,
+            ),
+            response(
+                "D",
+                &format!("/dav/.moyue/sync/{hash_a}.json"),
+                &format!("{hash_a}.json"),
+                false,
+                128,
+            ),
+            // Duplicate of hash_a should be deduplicated.
+            response(
+                "D",
+                &format!("/dav/.moyue/sync/{hash_a}.json"),
+                &format!("{hash_a}.json"),
+                false,
+                128,
+            ),
+            // Directory with a 32-hex name must be skipped.
+            response(
+                "D",
+                "/dav/.moyue/sync/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json/",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+                true,
+                0,
+            ),
+            // Invalid names: hidden, short hex, non-hex, wrong extension.
+            response("D", "/dav/.moyue/sync/.DS_Store", ".DS_Store", false, 4),
+            response(
+                "D",
+                "/dav/.moyue/sync/deadbeef.json",
+                "deadbeef.json",
+                false,
+                4,
+            ),
+            response(
+                "D",
+                "/dav/.moyue/sync/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.json",
+                "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.json",
+                false,
+                4,
+            ),
+            response(
+                "D",
+                &format!("/dav/.moyue/sync/{hash_a}.txt"),
+                &format!("{hash_a}.txt"),
+                false,
+                4,
+            ),
+            "<D:response><D:href>/dav/.moyue/sync/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json</D:href>\
+             <D:status>HTTP/1.1 404 Not Found</D:status></D:response>"
+                .to_string(),
+        ]
+        .concat();
+
+        let hashes = parse_sync_hashes_response(&document("D", &body), sync_url).unwrap();
+        assert_eq!(hashes, vec![hash_a.to_string(), hash_b.to_string()]);
+    }
+
+    #[test]
+    fn parse_sync_hashes_requires_the_requested_parent_directory() {
+        let sync_url = "https://dav.jianguoyun.com/dav/.moyue/sync/";
+        let direct = "0123456789abcdef0123456789abcdef";
+        let nested = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sibling = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let body = [
+            response("D", &format!("{sync_url}{direct}.json"), "direct", false, 1),
+            response(
+                "D",
+                &format!("/dav/.moyue/sync/nested/{nested}.json"),
+                "nested",
+                false,
+                1,
+            ),
+            response(
+                "D",
+                &format!("/dav/.moyue/sync-other/{sibling}.json"),
+                "sibling",
+                false,
+                1,
+            ),
+        ]
+        .concat();
+        assert_eq!(
+            parse_sync_hashes_response(&document("D", &body), sync_url).unwrap(),
+            [direct]
+        );
     }
 }

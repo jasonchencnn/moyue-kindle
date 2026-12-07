@@ -753,6 +753,22 @@ _new=$(installed_version)
 
 printf 'version=%s\nphase=done\n' "$m_version" > "$OTA/journal" || true
 sync 2> /dev/null || true
+# Keep an installed SH Integration shelf entry in step with the new bundle
+# (for example updated icon metadata or launcher logic) without creating one
+# for users who did not install SH Integration.
+_sh_entry=$R/mnt/us/documents/墨阅.sh
+if [ -f "$_sh_entry" ] && [ ! -L "$_sh_entry" ] && \
+    [ -f "$APP/moyue-entry.sh" ] && [ ! -L "$APP/moyue-entry.sh" ]; then
+    _sh_tmp=$R/mnt/us/documents/.moyue-entry.sh.tmp.$$
+    if cp "$APP/moyue-entry.sh" "$_sh_tmp" 2> /dev/null && \
+        { chmod 755 "$_sh_tmp" 2> /dev/null || true; } && \
+        mv -f "$_sh_tmp" "$_sh_entry" 2> /dev/null; then
+        log "updated SH Integration entry: $_sh_entry"
+    else
+        rm -f "$_sh_tmp" 2> /dev/null || true
+        log "warning: could not update SH Integration entry: $_sh_entry"
+    fi
+fi
 rm -rf "$OTA/backup" "$OTA/journal"
 if [ "${1:-}" = handover ]; then
     rm -f "$_pkg" 2> /dev/null || true

@@ -25,11 +25,16 @@ use super::icon_button;
 use crate::geom::{mm, Insets, Rect, Size, MIN_TARGET};
 use crate::icons::Icon;
 use crate::input::Direction;
+use crate::layout_spec::{LibraryGrid, LibrarySpec};
 use crate::status::{self, LoadingNodes, StatusBar};
 use crate::text::{Align, Paragraph, TextEngine};
 use crate::theme::{
     home_margin, margin, Space, Styles, CARD, INK, INK_2, INK_3, INK_MID, PAPER, RULE,
 };
+use crate::theme_render::{
+    framed_cover, keeps_native_targets, native_control, native_controls, PageTheme,
+};
+use crate::theme_v2::LibraryCard;
 use crate::tree::{
     pages, ActionId, Constraints, Cross, Feedback, Kind, Node, NodeId, PaintCx, Refresh, Tree,
     Widget,
@@ -186,16 +191,18 @@ pub fn sample_books() -> Vec<Book> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Books,
+    Shelves,
     Folders,
     Series,
 }
 
 impl View {
-    pub const ALL: [View; 3] = [View::Books, View::Folders, View::Series];
+    pub const ALL: [View; 4] = [View::Books, View::Shelves, View::Folders, View::Series];
 
     pub fn label(self) -> &'static str {
         tr(match self {
             View::Books => Msg::LibraryViewBooks,
+            View::Shelves => Msg::LibraryViewShelves,
             View::Folders => Msg::LibraryViewFolders,
             View::Series => Msg::LibraryViewSeries,
         })
@@ -290,6 +297,12 @@ pub enum Item {
         books: usize,
         finished: usize,
     },
+    Shelf {
+        id: String,
+        name: String,
+        books: usize,
+        reading: usize,
+    },
 }
 
 /// Where the list is: the home screen with its views, or one shelf.
@@ -298,6 +311,7 @@ pub enum Place<'a> {
     Home { view: View, filter: Filter },
     Folder { name: &'a str },
     Series { name: &'a str },
+    Shelf { id: &'a str, name: &'a str },
 }
 
 pub mod action {
@@ -345,11 +359,50 @@ pub mod action {
     pub const WEREAD_LIBRARY: ActionId = 43;
     /// Nutstore (Jianguoyun) library segment
     pub const JIANGUOYUN_LIBRARY: ActionId = 44;
+    /// Open the A–Z / `#` alphabet index overlay.
+    pub const ALPHA_OPEN: ActionId = 45;
+    /// Close the A–Z / `#` alphabet index overlay without changing the filter.
+    pub const ALPHA_CLOSE: ActionId = 46;
+    /// Clear the active A–Z / `#` letter filter.
+    pub const ALPHA_ALL: ActionId = 47;
+    /// Create a new custom shelf.
+    pub const SHELF_CREATE: ActionId = 48;
+    /// Rename the currently open custom shelf.
+    pub const SHELF_RENAME: ActionId = 49;
+    /// Open the delete-shelf confirmation dialog.
+    pub const SHELF_DELETE: ActionId = 50;
+    /// Confirm deleting the currently open custom shelf (grouping only).
+    pub const SHELF_DELETE_CONFIRM: ActionId = 51;
+    /// Cancel deleting the custom shelf.
+    pub const SHELF_DELETE_CANCEL: ActionId = 52;
+    /// Open the batch book manager for the currently open custom shelf.
+    pub const SHELF_MANAGE_BOOKS: ActionId = 53;
+    /// Back out of the shelf name editor screen.
+    pub const SHELF_NAME_BACK: ActionId = 54;
+    /// Back out of the batch book manager screen without saving.
+    pub const SHELF_BOOKS_BACK: ActionId = 55;
+    /// Save the batch book selection for the custom shelf.
+    pub const SHELF_BOOKS_SAVE: ActionId = 56;
+    /// Previous page in the batch book manager.
+    pub const SHELF_BOOKS_PREV: ActionId = 57;
+    /// Next page in the batch book manager.
+    pub const SHELF_BOOKS_NEXT: ActionId = 58;
+    /// `ALPHA_BASE + i` selects `ALPHA_BUCKETS[i]` (`0..27`).
+    pub const ALPHA_BASE: ActionId = 60;
 
-    /// `ITEM + i` opens `Shelf::items[i]`.
+    /// Bounded number of page-relative row action slots (`0..PAGE_ACTION_SLOTS`).
+    ///
+    /// Every rendered page (list or grid) fits far fewer than 64 items, so
+    /// mapping row `r_idx` to `r_idx % PAGE_ACTION_SLOTS` keeps `ITEM`,
+    /// `ITEM_MORE`, and `SHELF_BOOKS_TOGGLE_BASE` strictly disjoint regardless
+    /// of total library size (even with >50k books).
+    pub const PAGE_ACTION_SLOTS: ActionId = 64;
+    /// `ITEM + slot` opens the visible row bound to `slot`.
     pub const ITEM: ActionId = 100;
-    /// `ITEM_MORE + i` opens actions for `Shelf::items[i]`.
+    /// `ITEM_MORE + slot` opens actions for the visible book row bound to `slot`.
     pub const ITEM_MORE: ActionId = 50_000;
+    /// `SHELF_BOOKS_TOGGLE_BASE + slot` toggles the visible book row in the batch picker.
+    pub const SHELF_BOOKS_TOGGLE_BASE: ActionId = 60_000;
 }
 
 /// Which cell of the "Local / Cloud" segmented control is chosen.
@@ -359,12 +412,15 @@ pub enum Segment {
     Cloud,
     Weread,
     Jianguoyun,
+    /// The Cloud BookSource shelf.
+    BookSource,
+    /// The Z-Library shelf.
+    ZLibrary,
 }
 
 /// Which cloud channels the library's segmented control shows.
 ///
-/// The control always has the local cell; the three cloud cells (Readest,
-/// WeRead, Nutstore) appear only when their channel is turned on in Settings.
+/// The local cell is always visible. Cloud cells follow the reader settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChannelVisibility {
     /// The Readest cloud library.
@@ -375,10 +431,57 @@ pub struct ChannelVisibility {
     pub jianguoyun: bool,
 }
 
+thread_local! {
+    static BOOKSOURCE_VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ZLIBRARY_VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Apply the BookSource preference while the app builds its shared shelf chrome.
+/// Legacy channel and preview models can continue to use their three-field literals.
+pub fn with_booksource_channel<T>(visible: bool, render: impl FnOnce() -> T) -> T {
+    with_channel_visibility(&BOOKSOURCE_VISIBLE, visible, render)
+}
+
+/// Apply the Z-Library preference while building shared shelf chrome.
+pub fn with_zlibrary_channel<T>(visible: bool, render: impl FnOnce() -> T) -> T {
+    with_channel_visibility(&ZLIBRARY_VISIBLE, visible, render)
+}
+
+fn with_channel_visibility<T>(
+    channel: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
+    visible: bool,
+    render: impl FnOnce() -> T,
+) -> T {
+    channel.with(|value| {
+        struct Restore<'a>(&'a std::cell::Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(value, value.replace(visible));
+        render()
+    })
+}
+
 impl ChannelVisibility {
+    /// Whether the app enabled Cloud BookSource for this shelf.
+    pub fn booksource(self) -> bool {
+        BOOKSOURCE_VISIBLE.get()
+    }
+
+    /// Whether the app enabled Z-Library for this shelf.
+    pub fn zlibrary(self) -> bool {
+        ZLIBRARY_VISIBLE.get()
+    }
+
     /// How many cloud channels are on.
     pub fn count(self) -> usize {
-        usize::from(self.readest) + usize::from(self.weread) + usize::from(self.jianguoyun)
+        usize::from(self.readest)
+            + usize::from(self.weread)
+            + usize::from(self.jianguoyun)
+            + usize::from(self.booksource())
+            + usize::from(self.zlibrary())
     }
 
     /// The visibility of the two channels the older call sites know about.
@@ -401,8 +504,7 @@ pub fn list_insets() -> Insets {
 /// One cell of the "Local / Cloud" segmented control: the chosen cell is
 /// black with white bold text and takes no action.
 ///
-/// `compact` is the four-cell row: a smaller face and a single line, so that
-/// four labels fit a six-inch panel without wrapping or truncation.
+/// Compact rows use a smaller face and keep every cell on one line.
 fn segment_cell(
     t: &mut Tree,
     s: &Styles,
@@ -425,18 +527,25 @@ fn segment_cell(
     let mut para = Paragraph::plain(label, style, Align::Left);
     para.style.max_lines = Some(1);
     let label = t.text(para);
-    let aligned = t.align(0.5, 0.5, label);
-    let mut cell = Node::column(0).border(0, 0, 18).flex(1);
+    let (cell, content) = if compact {
+        (
+            Node::new(Kind::MinSize(Size::new(64, 0))),
+            t.pad(Insets::vh(0, 2), label),
+        )
+    } else {
+        (Node::column(0).flex(1), t.align(0.5, 0.5, label))
+    };
+    let mut cell = cell.border(0, 0, 18);
     if chosen {
         cell = cell.bg(INK);
     }
     if let Some(id) = id {
         cell = cell.action(id).feedback(Feedback::Invert);
     }
-    t.add(cell, [aligned])
+    t.add(cell, [content])
 }
 
-/// The local cell's label. The four-cell row has no room for the word
+/// The local cell's label. The compact row has no room for the word
 /// "books", so it drops it and keeps the count.
 pub fn segment_local_label(local_books_count: usize, compact: bool) -> String {
     if compact {
@@ -520,11 +629,10 @@ pub fn segment_control_for(
 }
 
 /// The library's segmented control with every channel Settings turns on:
-/// Local, plus Readest, WeRead and Nutstore.
+/// Local, plus Readest, WeRead, Nutstore, Cloud BookSource and Z-Library.
 ///
-/// Four cells share the row of a six-inch panel, so the row is compact: a
-/// smaller face, a shorter local label and one line per cell. The labels
-/// never wrap, so the row keeps its height on every panel.
+/// Four or more channels use a compact font. Denser rows size cells by their
+/// labels, and the six-cell row leaves off the local count to fit the labels.
 #[allow(clippy::too_many_arguments)]
 pub fn segment_control_channels(
     t: &mut Tree,
@@ -560,23 +668,42 @@ pub fn segment_control_channels(
             jianguoyun,
         ));
     }
+    if channels.booksource() || selected == Segment::BookSource {
+        cells.push((
+            Segment::BookSource,
+            tr(Msg::BooksourceChannel).to_string(),
+            (selected != Segment::BookSource).then_some(super::booksource_shelf::action::CHANNEL),
+        ));
+    }
+    if channels.zlibrary() || selected == Segment::ZLibrary {
+        cells.push((
+            Segment::ZLibrary,
+            tr(Msg::ZlibraryTitle).to_string(),
+            (selected != Segment::ZLibrary).then_some(super::zlibrary::action::CHANNEL),
+        ));
+    }
     let compact = cells.len() > 3;
-    let local_label = segment_local_label(local_books_count, compact);
-    let nodes: Vec<NodeId> = cells
-        .into_iter()
-        .enumerate()
-        .map(|(i, (segment, label, id))| {
-            let label = if i == 0 {
-                local_label.clone()
-            } else if compact && segment == Segment::Cloud {
-                BookSource::Readest.label().to_string()
-            } else {
-                label
-            };
-            segment_cell(t, s, &label, segment == selected, id, compact)
-        })
-        .collect();
-    let gap = if compact { 2 } else { 6 };
+    let local_label = if cells.len() == 6 {
+        BookSource::Local.label().to_string()
+    } else {
+        segment_local_label(local_books_count, compact)
+    };
+    let mut nodes = Vec::new();
+    if compact {
+        nodes.push(t.spacer(1));
+    }
+    for (segment, label, id) in cells {
+        let label = match segment {
+            Segment::Local => &local_label,
+            Segment::Cloud if compact => BookSource::Readest.label(),
+            _ => &label,
+        };
+        nodes.push(segment_cell(t, s, label, segment == selected, id, compact));
+        if compact {
+            nodes.push(t.spacer(1));
+        }
+    }
+    let gap = if compact { 0 } else { 6 };
     let row = t.add(Node::row(gap).cross(Cross::Stretch), nodes);
     let inner = t.pad(Insets::all(6), row);
     t.add(Node::column(0).bg(CARD).border(0, 0, 24), [inner])
@@ -635,6 +762,13 @@ pub struct Shelf<'a> {
     pub local_books_count: usize,
 }
 
+/// Optional filters and controls layered onto the local library screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LibraryOptions {
+    /// Active A–Z / `#` letter filter, if any.
+    pub alpha_filter: Option<char>,
+}
+
 /// Handles to the nodes the library updates in place.
 pub struct Library {
     pub list: NodeId,
@@ -657,6 +791,18 @@ pub struct Library {
     pub jump_target: usize,
     /// Whether the jump dialog is open.
     pub jump_open: bool,
+    /// A–Z / `#` alphabet index overlay root.
+    pub alpha_overlay: NodeId,
+    /// Whether the alphabet index overlay is open.
+    pub alpha_open: bool,
+    /// Delete-shelf confirmation overlay (only built inside `Place::Shelf`).
+    pub delete_shelf_overlay: Option<NodeId>,
+    /// Whether the delete-shelf confirmation overlay is open.
+    pub delete_shelf_open: bool,
+    /// Original index into `Shelf::items` for each built row in `self.rows`.
+    row_targets: Vec<usize>,
+    /// `(slot, original_item_index)` pairs currently visible on the active page.
+    visible_slots: std::cell::RefCell<Vec<(usize, usize)>>,
 }
 
 /// How long a book row must be held to open the book's actions: the same
@@ -772,35 +918,78 @@ impl Library {
         size: Size,
         channels: ChannelVisibility,
     ) -> (Tree, Self) {
+        Self::build_shelf_with_options(text, s, shelf, size, channels, LibraryOptions::default())
+    }
+
+    /// Builds a shelf with optional A–Z / `#` filtering and custom-shelf controls.
+    pub fn build_shelf_with_options(
+        text: &mut TextEngine,
+        s: &Styles,
+        shelf: &Shelf,
+        size: Size,
+        channels: ChannelVisibility,
+        options: LibraryOptions,
+    ) -> (Tree, Self) {
+        Self::build_shelf_with_theme(text, s, shelf, size, channels, options, None)
+    }
+
+    /// Builds the shelf with its optional page theme and current layout choice.
+    pub fn build_shelf_with_theme(
+        text: &mut TextEngine,
+        s: &Styles,
+        shelf: &Shelf,
+        size: Size,
+        channels: ChannelVisibility,
+        options: LibraryOptions,
+        theme: Option<(&PageTheme, Option<LibraryLayout>)>,
+    ) -> (Tree, Self) {
+        let card_template = theme.and_then(|(theme, _)| theme.page.library_card());
+        let layout = card_template.map_or(shelf.layout, |card| {
+            theme
+                .and_then(|(_, layout)| layout)
+                .unwrap_or(if card.columns() == 1 {
+                    LibraryLayout::List
+                } else {
+                    LibraryLayout::Grid
+                })
+        });
         let width = (size.w as f32 * 300.0 / s.density.dpi() as f32).round() as i32;
-        let panel = crate::theme::PanelLayout::for_size(size, s.density);
+        let spec = LibrarySpec::for_size(size, s.density);
+        let landscape = size.w > size.h;
         let mut t = Tree::new();
         let bar = status_line(&mut t, s, &shelf.status);
         let status = t.pad(Insets::new(0, home_margin(), 0, home_margin()), bar.root);
         let mut column = vec![status];
 
-        // The sort order: next to the views at home, in the header of a shelf.
-        let sort_label = t.label(shelf.sort, s.font_link());
-        let chevron = t.icon(Icon::ChevronDown, 28, INK);
-        let g = t.gap(8, 1);
-        let sort_row = t.add(Node::row(0).cross(Cross::Center), [sort_label, g, chevron]);
-        let sort = t.add(
-            Node::row(0)
-                .cross(Cross::Center)
-                .action(action::SORT)
-                .feedback(Feedback::Invert),
-            [sort_row],
-        );
-        let sort = t.fixed(None, Some(64), Some(sort));
+        // Build the sort button only where it is attached, avoiding orphaned nodes.
+        let build_sort_btn = |t: &mut Tree, compact: bool| {
+            let style = if compact { s.font_xs() } else { s.font_link() };
+            let sort_label = t.label(shelf.sort, style);
+            let chevron = t.icon(Icon::ChevronDown, if compact { 24 } else { 28 }, INK);
+            let g = t.gap(if compact { 4 } else { 8 }, 1);
+            let sort_row = t.add(Node::row(0).cross(Cross::Center), [sort_label, g, chevron]);
+            let sort = t.add(
+                Node::row(0)
+                    .cross(Cross::Center)
+                    .action(action::SORT)
+                    .feedback(Feedback::Invert),
+                [sort_row],
+            );
+            t.fixed(None, Some(64), Some(sort))
+        };
+
+        let alpha_btn =
+            super::search::build_alpha_button(&mut t, s, options.alpha_filter, action::ALPHA_OPEN);
 
         // Header: the title with actions, or back and the shelf's name.
         let title;
+        let mut delete_shelf_overlay = None;
         match shelf.place {
             Place::Home { .. } => {
                 let title_text = tr(Msg::LibraryTitle);
                 let title_style = s.font_lg().bold().line_height(1.2).tracking(4.0);
                 title = t.label(title_text, title_style);
-                let toggle_icon = match shelf.layout {
+                let toggle_icon = match layout {
                     LibraryLayout::List => Icon::Grid,
                     LibraryLayout::Grid => Icon::List,
                 };
@@ -809,14 +998,14 @@ impl Library {
                 let toggle = icon_button(&mut t, toggle_icon, 44, action::TOGGLE_LAYOUT);
                 let buttons = t.add(
                     Node::row(8).cross(Cross::Center),
-                    [search_btn, wifi_btn, toggle],
+                    [alpha_btn, search_btn, wifi_btn, toggle],
                 );
                 let fill = t.spacer(1);
                 let header = t.add(Node::row(0).cross(Cross::Center), [title, fill, buttons]);
-                let header_h = if shelf.layout == LibraryLayout::Grid {
-                    104
+                let header_h = if layout == LibraryLayout::Grid {
+                    spec.grid_header_h
                 } else {
-                    112
+                    spec.header_h
                 };
                 let header = t.fixed(None, Some(header_h), Some(header));
                 let header = t.pad(Insets::new(0, home_margin(), 0, home_margin()), header);
@@ -837,10 +1026,10 @@ impl Library {
                         channels,
                     );
                     let seg_box = t.fixed(None, Some(76), Some(seg_box));
-                    let bottom_margin = if shelf.layout == LibraryLayout::Grid {
-                        24
+                    let bottom_margin = if layout == LibraryLayout::Grid {
+                        spec.segment_gap
                     } else {
-                        28
+                        spec.segment_gap + 4
                     };
                     let seg_control = t.pad(
                         Insets::new(0, home_margin(), bottom_margin, home_margin()),
@@ -849,15 +1038,16 @@ impl Library {
                     column.push(seg_control);
                 }
             }
-            Place::Folder { name } | Place::Series { name } => {
+            Place::Folder { name } | Place::Series { name } | Place::Shelf { name, .. } => {
                 let back = icon_button(&mut t, Icon::ArrowLeft, 44, action::BACK);
                 let mut p = Paragraph::plain(name, s.headline(), Align::Left);
                 p.style.max_lines = Some(2);
                 title = t.text(p);
-                let kind = tr(if matches!(shelf.place, Place::Folder { .. }) {
-                    Msg::LibraryFolder
-                } else {
-                    Msg::LibrarySeries
+                let kind = tr(match shelf.place {
+                    Place::Folder { .. } => Msg::LibraryFolder,
+                    Place::Series { .. } => Msg::LibrarySeries,
+                    Place::Shelf { .. } => Msg::LibraryShelf,
+                    Place::Home { .. } => unreachable!(),
                 });
                 let count = shelf
                     .items
@@ -867,11 +1057,12 @@ impl Library {
                 let sub = t.label(&format!("{kind} · {}", books_label(count)), s.small());
                 let words = t.add(Node::column(2).flex(1), [title, sub]);
                 let g = t.gap(Space::XS, 1);
-                let mut parts = vec![back, g, words];
+                let mut parts = vec![back, g, words, alpha_btn];
                 if !shelf.sort.is_empty() {
-                    parts.push(sort);
+                    parts.push(t.gap(Space::XS, 1));
+                    parts.push(build_sort_btn(&mut t, false));
                 }
-                let toggle_icon = match shelf.layout {
+                let toggle_icon = match layout {
                     LibraryLayout::List => Icon::Grid,
                     LibraryLayout::Grid => Icon::List,
                 };
@@ -883,36 +1074,139 @@ impl Library {
                 let g = t.gap(1, Space::S);
                 let rule = t.rule(2, RULE);
                 column.extend([header, g, rule]);
+
+                if let Place::Shelf { name, .. } = shelf.place {
+                    let manage = shelf_action_pill(
+                        &mut t,
+                        s,
+                        tr(Msg::LibraryShelfManageBooks),
+                        action::SHELF_MANAGE_BOOKS,
+                        true,
+                    );
+                    let rename = shelf_action_pill(
+                        &mut t,
+                        s,
+                        tr(Msg::LibraryShelfRename),
+                        action::SHELF_RENAME,
+                        false,
+                    );
+                    let delete = shelf_action_pill(
+                        &mut t,
+                        s,
+                        tr(Msg::LibraryShelfDelete),
+                        action::SHELF_DELETE,
+                        false,
+                    );
+                    let bar = t.add(Node::row(12).cross(Cross::Center), [manage, rename, delete]);
+                    let bar = t.pad(Insets::new(16, home_margin(), 0, home_margin()), bar);
+                    column.push(bar);
+                    delete_shelf_overlay = Some(build_delete_shelf_overlay(&mut t, s, name));
+                }
             }
         }
 
-        // Tabs row: Books / Folders / Series + Scan + Sort
+        // Tabs row: Books / Shelves / Folders / Series + Scan + Sort.
+        // Always stays on a single row of height `tabs_h` so grid layout keeps
+        // its exact 3x2 vertical budget on 6-inch panels.
         if let Place::Home { view, .. } = shelf.place {
+            let available = (width - 2 * home_margin()).max(1);
+            let measure_px =
+                |text: &mut TextEngine, label: &str, style: &crate::text::TextStyle| {
+                    (text.measure(label, style) * 300.0 / s.density.dpi() as f32).ceil() as i32
+                };
+            let base_tabs_w: i32 = View::ALL
+                .iter()
+                .map(|v| {
+                    let st = if *v == view {
+                        s.font_base().bold()
+                    } else {
+                        s.font_base()
+                    };
+                    measure_px(text, v.label(), &st)
+                })
+                .sum();
+            let scan_w = measure_px(text, tr(Msg::LibraryScan), &s.font_xs()) + 88;
+            let sort_w = measure_px(text, shelf.sort, &s.font_link()) + 56;
+            let tools_w = scan_w + sort_w + 24;
+
+            let compact_tabs = base_tabs_w + 3 * 28 + tools_w + 32 > available;
+            let sm_tabs_w: i32 = View::ALL
+                .iter()
+                .map(|v| {
+                    let st = if *v == view {
+                        s.font_sm().bold()
+                    } else {
+                        s.font_sm()
+                    };
+                    measure_px(text, v.label(), &st)
+                })
+                .sum();
+            let ultra_compact = compact_tabs && (sm_tabs_w + 3 * 18 + tools_w + 48 > available);
+            let tab_gap = if ultra_compact {
+                12
+            } else if compact_tabs {
+                18
+            } else {
+                28
+            };
             let mut tab_nodes = Vec::new();
             for (i, v) in View::ALL.iter().enumerate() {
                 let is_selected = *v == view;
                 let action_id = action::VIEW + i as ActionId;
+                let style = if ultra_compact {
+                    if is_selected {
+                        s.font_xs().bold().line_height(1.2)
+                    } else {
+                        s.font_xs().gray(INK_MID).line_height(1.2)
+                    }
+                } else if compact_tabs {
+                    if is_selected {
+                        s.font_sm().bold().line_height(1.2)
+                    } else {
+                        s.font_sm().gray(INK_MID).line_height(1.2)
+                    }
+                } else if is_selected {
+                    s.font_base().bold().line_height(1.2)
+                } else {
+                    s.font_base().gray(INK_MID).line_height(1.2)
+                };
                 if is_selected {
-                    let label = t.label(v.label(), s.font_base().bold().line_height(1.2));
+                    let label = t.label(v.label(), style);
+                    let line_w = if ultra_compact { 36 } else { 48 };
                     let line = t.add(Node::column(0).bg(INK).border(0, 0, 3), []);
-                    let line = t.fixed(Some(56), Some(6), Some(line));
-                    let col = t.add(Node::column(12).cross(Cross::Center), [label, line]);
-                    let tab_btn = t.button(Node::plain(), col, action_id);
+                    let line = t.fixed(Some(line_w), Some(6), Some(line));
+                    let col = t.add(Node::column(10).cross(Cross::Center), [label, line]);
+                    let tab_btn = t.add(
+                        Node::row(0)
+                            .cross(Cross::Center)
+                            .action(action_id)
+                            .feedback(Feedback::Invert),
+                        [col],
+                    );
                     tab_nodes.push(tab_btn);
                 } else {
-                    let label = t.label(v.label(), s.font_base().gray(INK_MID).line_height(1.2));
-                    let padded = t.pad(Insets::new(0, 0, 18, 0), label);
-                    let tab_btn = t.button(Node::plain(), padded, action_id);
+                    let label = t.label(v.label(), style);
+                    let padded = t.pad(Insets::new(0, 0, 16, 0), label);
+                    let tab_btn = t.add(
+                        Node::row(0)
+                            .cross(Cross::Center)
+                            .action(action_id)
+                            .feedback(Feedback::Invert),
+                        [padded],
+                    );
                     tab_nodes.push(tab_btn);
                 }
             }
-            let tabs_left = t.add(Node::row(44).cross(Cross::End), tab_nodes);
+            let tabs_left = t.add(Node::row(tab_gap).cross(Cross::End), tab_nodes);
 
             // Scan button
             let scan_icon = t.icon(Icon::Refresh, 28, INK);
             let scan_label = t.label(tr(Msg::LibraryScan), s.font_xs());
-            let scan_inner = t.add(Node::row(8).cross(Cross::Center), [scan_icon, scan_label]);
-            let scan_inner = t.pad(Insets::vh(0, 20), scan_inner);
+            let scan_inner = t.add(Node::row(6).cross(Cross::Center), [scan_icon, scan_label]);
+            let scan_inner = t.pad(
+                Insets::vh(0, if ultra_compact { 10 } else { 16 }),
+                scan_inner,
+            );
             let scan_btn = t.add(
                 Node::row(0)
                     .bg(PAPER)
@@ -924,9 +1218,14 @@ impl Library {
             );
             let scan_btn = t.fixed(None, Some(64), Some(scan_btn));
 
-            let tools_right = t.add(Node::row(16).cross(Cross::Center), [scan_btn, sort]);
+            let sort_btn = build_sort_btn(&mut t, ultra_compact);
+
+            let tools_right = t.add(
+                Node::row(if ultra_compact { 8 } else { 12 }).cross(Cross::Center),
+                [scan_btn, sort_btn],
+            );
             let fill = t.spacer(1);
-            let tabs_h = if shelf.layout == LibraryLayout::Grid {
+            let tabs_h = if layout == LibraryLayout::Grid {
                 64
             } else {
                 68
@@ -940,7 +1239,7 @@ impl Library {
             column.push(tabs_row);
         }
 
-        // Shelf filter chips in the books view.
+        // Shelf filter chips in the books view, or New shelf button in the shelves view.
         let filter = match shelf.place {
             Place::Home {
                 view: View::Books,
@@ -982,29 +1281,77 @@ impl Library {
                 }
                 let chips_col = t.add(Node::column(12), chip_rows);
                 let chips_pad = t.pad(Insets::new(28, home_margin(), 0, home_margin()), chips_col);
-                let is_grid = shelf.layout == LibraryLayout::Grid;
+                let is_grid = layout == LibraryLayout::Grid;
                 let chips_row = t.add(Node::column(0).hidden(is_grid), [chips_pad]);
                 column.push(chips_row);
                 Some(filter)
             }
+            Place::Home {
+                view: View::Shelves,
+                ..
+            } => {
+                let plus = t.icon(Icon::Plus, 28, PAPER);
+                let lbl = t.label(tr(Msg::LibraryShelfCreate), s.font_xs().bold().gray(PAPER));
+                let inner = t.add(Node::row(10).cross(Cross::Center), [plus, lbl]);
+                let pad = t.pad(Insets::vh(0, 22), inner);
+                let create_btn = t.add(
+                    Node::row(0)
+                        .bg(INK)
+                        .border(0, 0, 20)
+                        .cross(Cross::Center)
+                        .action(action::SHELF_CREATE)
+                        .feedback(Feedback::Invert),
+                    [pad],
+                );
+                let create_btn = t.fixed(None, Some(68), Some(create_btn));
+                let bar = t.add(Node::row(0).cross(Cross::Center), [create_btn]);
+                let bar = t.pad(Insets::new(20, home_margin(), 0, home_margin()), bar);
+                column.push(bar);
+                None
+            }
             _ => None,
         };
 
+        let present_alphas = super::search::present_alphas(shelf.items.iter().filter_map(|item| {
+            if let Item::Book(b) = item {
+                if filter.is_some_and(|f| !f.accepts(b)) {
+                    return None;
+                }
+            }
+            Some(item_title(item))
+        }));
+
         // The list or grid, one page at a time.
         let mut rows = Vec::new();
+        let mut row_targets = Vec::new();
         let mut cover_nodes = Vec::new();
-        let (list, pages_node) = match shelf.layout {
+        let (list, pages_node) = match layout {
             LibraryLayout::List => {
                 for (i, item) in shelf.items.iter().enumerate() {
-                    let id = action::ITEM + i as ActionId;
+                    if let Some(letter) = options.alpha_filter {
+                        if super::search::alpha_bucket(item_title(item)) != letter {
+                            continue;
+                        }
+                    }
+                    if let Item::Book(b) = item {
+                        if filter.is_some_and(|f| !f.accepts(b)) {
+                            continue;
+                        }
+                    }
+                    let slot = (rows.len() % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+                    let id = action::ITEM + slot;
                     let row = match item {
                         Item::Book(b) => {
-                            if filter.is_some_and(|f| !f.accepts(b)) {
-                                continue;
-                            }
                             let in_series = matches!(shelf.place, Place::Series { .. });
-                            let (row, cover) =
-                                Self::book_row(&mut t, s, b, shelf.covers, in_series, i, id);
+                            let (row, cover) = Self::book_row(
+                                &mut t,
+                                s,
+                                b,
+                                shelf.covers,
+                                in_series,
+                                (slot, id),
+                                card_template,
+                            );
                             if shelf.covers == CoverMode::Photos {
                                 if let Some(cover) = cover {
                                     cover_nodes.push((i, cover));
@@ -1036,57 +1383,104 @@ impl Library {
                             }
                             Self::shelf_row(&mut t, s, Icon::Series, name, &sub, id)
                         }
+                        Item::Shelf {
+                            name,
+                            books,
+                            reading,
+                            ..
+                        } => {
+                            let mut sub = books_label(*books);
+                            if *reading > 0 {
+                                sub.push_str(" · ");
+                                sub.push_str(&tf!(Msg::LibraryFolderReading, n = reading));
+                            }
+                            Self::shelf_row(&mut t, s, Icon::Library, name, &sub, id)
+                        }
                     };
                     rows.push(row);
+                    row_targets.push(i);
                 }
                 let mut children = Vec::new();
                 if rows.is_empty() {
-                    let msg = tr(match shelf.place {
-                        Place::Home {
-                            view: View::Folders,
-                            ..
-                        } => Msg::LibraryNoFolders,
-                        Place::Home {
-                            view: View::Series, ..
-                        } => Msg::LibraryNoSeries,
-                        _ if shelf.items.is_empty() && shelf.hero.is_none() => Msg::LibraryNoBooks,
-                        _ => Msg::LibraryEmptyShelf,
-                    });
-                    let l = t.text(Paragraph::plain(msg, s.ui().gray(INK_2), Align::Center));
+                    let msg = empty_shelf_message(shelf, options.alpha_filter);
+                    let l = t.text(Paragraph::plain(&msg, s.ui().gray(INK_2), Align::Center));
                     children.push(t.pad(Insets::vh(mm(10.0), Space::L), l));
                 } else {
                     children.extend(rows.iter().copied());
                 }
                 let pages_node = t.add(pages(24).flex(1), children);
                 let list = t.add(
-                    Node::new(Kind::Padding(list_insets())).flex(1),
+                    Node::new(Kind::Padding(Insets::new(
+                        28,
+                        home_margin(),
+                        0,
+                        home_margin(),
+                    )))
+                    .flex(1),
                     [pages_node],
                 );
                 (list, pages_node)
             }
             LibraryLayout::Grid => {
                 let available = (width - 2 * home_margin()).max(1);
-                // Compact covers leave room for two complete rows and the pager.
-                let (columns, card_w) = match panel {
-                    crate::theme::PanelLayout::Compact => (3, 188),
-                    crate::theme::PanelLayout::Standard => (3, 272),
-                    crate::theme::PanelLayout::Large => (4, 320),
-                };
-                let card_w =
-                    card_w.min(((available - (columns as i32 - 1) * 24) / columns as i32).max(1));
-                let cover_h = (card_w as f32 * 363.0 / 272.0).round() as i32;
-                let card = (card_w, cover_h);
-                let col_gap = ((available - columns as i32 * card_w) / (columns as i32 - 1)).max(1);
+                let metrics = card_template.map_or_else(
+                    || spec.grid(available, landscape),
+                    |card| {
+                        let min = MIN_TARGET + 1;
+                        let columns = (card.columns().max(2) as i32).min((available / min).max(1));
+                        let gap = (card.gap.unwrap_or(20.0).round() as i32)
+                            .min((available - columns * min).max(0) / (columns - 1).max(1));
+                        let cover_w =
+                            ((available - (columns - 1) * gap) / columns).min(if landscape {
+                                spec.landscape_max_cover_w
+                            } else {
+                                spec.max_cover_w
+                            });
+                        let cover_h =
+                            (cover_w as f32 / card.cover_ratio.unwrap_or(0.75)).round() as i32;
+                        LibraryGrid {
+                            columns: columns as usize,
+                            cover_w,
+                            cover_h: cover_h.min(spec.max_cover_w * 4 / 3),
+                            gap,
+                        }
+                    },
+                );
+                let columns = metrics.columns;
+                let card_w = metrics.cover_w;
+                let card = (card_w, metrics.cover_h);
+                let col_gap = metrics.gap;
+                // A row narrower than the page (the cover width is clamped
+                // so two rows still fit) is centred as a block, so every row
+                // shares one left edge and the pager keeps its air.
+                let row_w = columns as i32 * card_w + (columns as i32 - 1) * col_gap;
+                let side = ((available - row_w) / 2).max(0);
 
                 for (i, item) in shelf.items.iter().enumerate() {
-                    let id = action::ITEM + i as ActionId;
+                    if let Some(letter) = options.alpha_filter {
+                        if super::search::alpha_bucket(item_title(item)) != letter {
+                            continue;
+                        }
+                    }
+                    if let Item::Book(b) = item {
+                        if filter.is_some_and(|f| !f.accepts(b)) {
+                            continue;
+                        }
+                    }
+                    let slot = (rows.len() % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+                    let id = action::ITEM + slot;
                     let cell = match item {
                         Item::Book(b) => {
-                            if filter.is_some_and(|f| !f.accepts(b)) {
-                                continue;
-                            }
-                            let (cell, cover) =
-                                Self::book_grid_cell(&mut t, s, b, card, shelf.covers, id);
+                            let (cell, cover) = Self::book_grid_cell(
+                                &mut t,
+                                s,
+                                b,
+                                card,
+                                spec,
+                                shelf.covers,
+                                id,
+                                card_template,
+                            );
                             if shelf.covers == CoverMode::Photos {
                                 cover_nodes.push((i, cover));
                             }
@@ -1096,46 +1490,48 @@ impl Library {
                             name,
                             books,
                             reading,
-                        } => Self::folder_grid_cell(&mut t, s, name, *books, *reading, card, id),
+                        } => Self::folder_grid_cell(
+                            &mut t, s, name, *books, *reading, card, spec, id,
+                        ),
                         Item::Series {
                             name,
                             books,
                             finished,
-                        } => Self::series_grid_cell(&mut t, s, name, *books, *finished, card, id),
+                        } => Self::series_grid_cell(
+                            &mut t, s, name, *books, *finished, card, spec, id,
+                        ),
+                        Item::Shelf {
+                            name,
+                            books,
+                            reading,
+                            ..
+                        } => Self::custom_shelf_grid_cell(
+                            &mut t, s, name, *books, *reading, card, spec, id,
+                        ),
                     };
                     rows.push(cell);
+                    row_targets.push(i);
                 }
                 let mut children = Vec::new();
                 if rows.is_empty() {
-                    let msg = tr(match shelf.place {
-                        Place::Home {
-                            view: View::Folders,
-                            ..
-                        } => Msg::LibraryNoFolders,
-                        Place::Home {
-                            view: View::Series, ..
-                        } => Msg::LibraryNoSeries,
-                        _ if shelf.items.is_empty() && shelf.hero.is_none() => Msg::LibraryNoBooks,
-                        _ => Msg::LibraryEmptyShelf,
-                    });
-                    let l = t.text(Paragraph::plain(msg, s.ui().gray(INK_2), Align::Center));
+                    let msg = empty_shelf_message(shelf, options.alpha_filter);
+                    let l = t.text(Paragraph::plain(&msg, s.ui().gray(INK_2), Align::Center));
                     children.push(t.pad(Insets::vh(mm(10.0), Space::L), l));
                 } else {
                     for row_chunk in rows.chunks(columns) {
-                        let row = t.add(
+                        children.push(t.add(
                             Node::row(col_gap).cross(Cross::Start),
                             row_chunk.iter().copied(),
-                        );
-                        children.push(row);
+                        ));
                     }
                 }
-                let pages_node = t.add(pages(40).flex(1), children);
+                let pages_node = t.add(pages(spec.page_gap).flex(1), children);
                 let list = t.add(
                     Node::new(Kind::Padding(Insets::new(
-                        24,
-                        home_margin(),
-                        0,
-                        home_margin(),
+                        spec.top_pad,
+                        home_margin() + side,
+                        spec.bottom_pad,
+                        home_margin() + side,
                     )))
                     .flex(1),
                     [pages_node],
@@ -1183,8 +1579,63 @@ impl Library {
         let content = t.add(Node::column(0), [col, nav.root]);
 
         let (jump_overlay, jump_label) = build_jump_overlay(&mut t, s);
-        let root = t.add(Node::new(Kind::Stack), [content, jump_overlay]);
+        let alpha_overlay = super::search::build_alpha_overlay(
+            &mut t,
+            s,
+            &super::search::AlphaOverlayConfig {
+                selected: options.alpha_filter,
+                present: present_alphas,
+                action_close: action::ALPHA_CLOSE,
+                action_all: action::ALPHA_ALL,
+                action_letter_base: action::ALPHA_BASE,
+            },
+        );
+        let content = if let Some((theme, _)) = theme {
+            let controls = native_controls(&t, content);
+            t.set_root(content);
+            t.set_density(s.density);
+            t.layout(Rect::from_size(size), text);
+            let reserved = [
+                t.rect(list),
+                t.rect(status),
+                t.rect(nav.root),
+                t.rect(title),
+            ];
+            let available: Vec<_> = theme
+                .page
+                .targets()
+                .filter(|&(id, rect)| {
+                    controls.contains_key(&id)
+                        && !reserved.iter().any(|area| rect.intersects(area))
+                        && keeps_native_targets(&t, &controls, s.density, id, rect)
+                })
+                .collect();
+            theme
+                .page
+                .compose_with_native(
+                    &mut t,
+                    &theme.vars,
+                    Some(content),
+                    None,
+                    |id, rect| available.contains(&(id, rect)),
+                    |t, id, font| native_control(t, controls[&id], font),
+                )
+                .root
+        } else {
+            content
+        };
+        let mut stack_children = vec![content, jump_overlay, alpha_overlay];
+        if let Some(del_overlay) = delete_shelf_overlay {
+            stack_children.push(del_overlay);
+        }
+        let root = t.add(Node::new(Kind::Stack), stack_children);
         t.set_root(root);
+        let initial_slots = row_targets
+            .iter()
+            .enumerate()
+            .take(action::PAGE_ACTION_SLOTS as usize)
+            .map(|(r_idx, &orig_idx)| (r_idx, orig_idx))
+            .collect();
         let lib = Self {
             list: pages_node,
             pager_label,
@@ -1198,6 +1649,12 @@ impl Library {
             jump_label,
             jump_target: 1,
             jump_open: false,
+            alpha_overlay,
+            alpha_open: false,
+            delete_shelf_overlay,
+            delete_shelf_open: false,
+            row_targets,
+            visible_slots: std::cell::RefCell::new(initial_slots),
         };
         (t, lib)
     }
@@ -1208,7 +1665,9 @@ impl Library {
         } else {
             s.font_xs().line_height(1.0).gray(INK)
         };
-        let label = t.label(text, style);
+        let mut p = Paragraph::plain(text, style, Align::Left);
+        p.style.max_lines = Some(1);
+        let label = t.text(p);
         let pad = t.pad(Insets::new(2, 18, 0, 18), label);
         let bg = if finished { INK } else { PAPER };
         t.add(
@@ -1223,18 +1682,22 @@ impl Library {
         b: &Book,
         covers: CoverMode,
         in_series: bool,
-        item_index: usize,
-        id: ActionId,
+        (slot, id): (ActionId, ActionId),
+        themed: Option<&LibraryCard>,
     ) -> (NodeId, Option<NodeId>) {
         let mut image_node = None;
-        let cover_box = if covers != CoverMode::None {
+        let cover_box = if covers != CoverMode::None || themed.is_some() {
             let cover = Cover::new(&b.title, &b.author, s.family)
                 .with_mark(b.mark())
                 .with_source_tag(b.source.label())
                 .with_image(b.cover.clone().filter(|_| covers == CoverMode::Photos));
             let cover_node = t.custom(cover);
             image_node = Some(cover_node);
-            Some(t.fixed(Some(108), Some(144), Some(cover_node)))
+            let frame = themed.map_or(cover_node, |card| framed_cover(t, cover_node, card));
+            let height = themed
+                .and_then(|card| card.cover_ratio)
+                .map_or(144, |ratio| (108.0 / ratio).round().min(164.0) as i32);
+            Some(t.fixed(Some(108), Some(height), Some(frame)))
         } else {
             None
         };
@@ -1248,17 +1711,27 @@ impl Library {
         let title = t.text(tp);
 
         let src_lbl = b.source.label();
+        let author = if themed.is_some_and(|card| card.show_author == Some(false)) {
+            ""
+        } else {
+            &b.author
+        };
         let meta_str = if let Some((series, idx)) = &b.series {
             if let Some(lbl) = series_label(series, *idx, in_series) {
-                format!("{} · {} · {} · {}", b.author, b.format, src_lbl, lbl)
+                format!("{author} · {} · {} · {}", b.format, src_lbl, lbl)
             } else {
-                format!("{} · {} · {}", b.author, b.format, src_lbl)
+                format!("{author} · {} · {}", b.format, src_lbl)
             }
         } else {
-            format!("{} · {} · {}", b.author, b.format, src_lbl)
+            format!("{author} · {} · {}", b.format, src_lbl)
+        };
+        let meta_str = if themed.is_some_and(|card| card.show_author == Some(false)) {
+            meta_str.trim_start_matches(" · ")
+        } else {
+            &meta_str
         };
         let mut mp = Paragraph::plain(
-            &meta_str,
+            meta_str,
             s.font_xs().gray(INK_MID).line_height(1.3),
             Align::Left,
         );
@@ -1289,16 +1762,22 @@ impl Library {
             }
         };
 
+        let show_title = !themed.is_some_and(|card| card.show_title == Some(false));
+        let show_progress = !themed.is_some_and(|card| card.show_progress == Some(false));
         let info = t.add(
             Node::column(8).cross(Cross::Start).flex(1),
-            [title, meta, status_row],
+            show_title
+                .then_some(title)
+                .into_iter()
+                .chain([meta])
+                .chain(show_progress.then_some(status_row)),
         );
 
         let more_icon = t.icon(Icon::More, 40, INK);
         let more_align = t.align(0.5, 0.5, more_icon);
         let more_btn = t.add(
             Node::column(0)
-                .action(action::ITEM_MORE + item_index as ActionId)
+                .action(action::ITEM_MORE + slot)
                 .feedback(Feedback::Invert),
             [more_align],
         );
@@ -1371,20 +1850,24 @@ impl Library {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn book_grid_cell(
         t: &mut Tree,
         s: &Styles,
         b: &Book,
         (card_w, cover_h): (i32, i32),
+        spec: &LibrarySpec,
         covers: CoverMode,
         id: ActionId,
+        themed: Option<&LibraryCard>,
     ) -> (NodeId, NodeId) {
         let cover = Cover::new(&b.title, &b.author, s.family)
             .with_mark(b.mark())
             .with_source_tag(b.source.label())
             .with_image(b.cover.clone().filter(|_| covers == CoverMode::Photos));
         let cover_node = t.custom(cover);
-        let cover_box = t.fixed(Some(card_w), Some(cover_h), Some(cover_node));
+        let frame = themed.map_or(cover_node, |card| framed_cover(t, cover_node, card));
+        let cover_box = t.fixed(Some(card_w), Some(cover_h), Some(frame));
 
         let mut tp = Paragraph::plain(&b.title, s.font_sm().bold().line_height(1.3), Align::Left);
         tp.style.max_lines = Some(1);
@@ -1415,12 +1898,21 @@ impl Library {
         };
         let status = t.fixed(Some(card_w), Some(40), Some(status));
 
-        let g1 = t.gap(1, 16);
-        let g2 = t.gap(1, 10);
-        let col = t.add(
-            Node::column(0).cross(Cross::Start),
-            [cover_box, g1, title_box, g2, status],
-        );
+        let g1 = t.gap(1, spec.cover_info_gap);
+        let g2 = t.gap(1, spec.info_status_gap);
+        let mut children = vec![cover_box];
+        if !themed.is_some_and(|card| card.show_title == Some(false)) {
+            children.extend([g1, title_box]);
+        }
+        if themed.is_some_and(|card| card.show_author == Some(true)) && !b.author.is_empty() {
+            let mut author = Paragraph::plain(&b.author, s.font_xs(), Align::Left);
+            author.style.max_lines = Some(1);
+            children.push(t.text(author));
+        }
+        if !themed.is_some_and(|card| card.show_progress == Some(false)) {
+            children.extend([g2, status]);
+        }
+        let col = t.add(Node::column(0).cross(Cross::Start), children);
         let col = t.fixed(Some(card_w), None, Some(col));
         let cell = t.add(
             Node::new(Kind::MinSize(crate::geom::Size::new(
@@ -1452,6 +1944,7 @@ impl Library {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn folder_grid_cell(
         t: &mut Tree,
         s: &Styles,
@@ -1459,6 +1952,7 @@ impl Library {
         books: usize,
         reading: usize,
         (card_w, cover_h): (i32, i32),
+        spec: &LibrarySpec,
         id: ActionId,
     ) -> NodeId {
         let icon = t.icon(Icon::Folder, 72, INK);
@@ -1485,8 +1979,8 @@ impl Library {
         let sub_node = t.text(sp);
         let sub_box = t.fixed(Some(card_w), Some(28), Some(sub_node));
 
-        let g1 = t.gap(1, 16);
-        let g2 = t.gap(1, 10);
+        let g1 = t.gap(1, spec.cover_info_gap);
+        let g2 = t.gap(1, spec.info_status_gap);
         let col = t.add(
             Node::column(0).cross(Cross::Start),
             [icon_box, g1, name_box, g2, sub_box],
@@ -1502,6 +1996,7 @@ impl Library {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn series_grid_cell(
         t: &mut Tree,
         s: &Styles,
@@ -1509,6 +2004,7 @@ impl Library {
         books: usize,
         finished: usize,
         (card_w, cover_h): (i32, i32),
+        spec: &LibrarySpec,
         id: ActionId,
     ) -> NodeId {
         let icon = t.icon(Icon::Series, 72, INK);
@@ -1535,8 +2031,8 @@ impl Library {
         let sub_node = t.text(sp);
         let sub_box = t.fixed(Some(card_w), Some(28), Some(sub_node));
 
-        let g1 = t.gap(1, 16);
-        let g2 = t.gap(1, 10);
+        let g1 = t.gap(1, spec.cover_info_gap);
+        let g2 = t.gap(1, spec.info_status_gap);
         let col = t.add(
             Node::column(0).cross(Cross::Start),
             [icon_box, g1, name_box, g2, sub_box],
@@ -1552,7 +2048,59 @@ impl Library {
         )
     }
 
-    /// Updates the pager after layout: page label and arrow states.
+    #[allow(clippy::too_many_arguments)]
+    fn custom_shelf_grid_cell(
+        t: &mut Tree,
+        s: &Styles,
+        name: &str,
+        books: usize,
+        reading: usize,
+        (card_w, cover_h): (i32, i32),
+        spec: &LibrarySpec,
+        id: ActionId,
+    ) -> NodeId {
+        let icon = t.icon(Icon::Library, 72, INK);
+        let icon_box = t.align(0.5, 0.5, icon);
+        let icon_box = t.add(Node::column(0).border(2, RULE, 14), [icon_box]);
+        let icon_box = t.fixed(Some(card_w), Some(cover_h), Some(icon_box));
+
+        let mut np = Paragraph::plain(name, s.font_sm().bold().line_height(1.3), Align::Left);
+        np.style.max_lines = Some(1);
+        let name_node = t.text(np);
+        let name_box = t.fixed(Some(card_w), None, Some(name_node));
+
+        let mut sub = books_label(books);
+        if reading > 0 {
+            sub.push_str(" · ");
+            sub.push_str(&tf!(Msg::LibraryFolderReading, n = reading));
+        }
+        let mut sp = Paragraph::plain(
+            &sub,
+            s.font_xs().gray(INK_MID).line_height(1.3),
+            Align::Left,
+        );
+        sp.style.max_lines = Some(1);
+        let sub_node = t.text(sp);
+        let sub_box = t.fixed(Some(card_w), Some(28), Some(sub_node));
+
+        let g1 = t.gap(1, spec.cover_info_gap);
+        let g2 = t.gap(1, spec.info_status_gap);
+        let col = t.add(
+            Node::column(0).cross(Cross::Start),
+            [icon_box, g1, name_box, g2, sub_box],
+        );
+        let col = t.fixed(Some(card_w), None, Some(col));
+        t.add(
+            Node::new(Kind::MinSize(crate::geom::Size::new(
+                MIN_TARGET, MIN_TARGET,
+            )))
+            .action(id)
+            .feedback(Feedback::Invert),
+            [col],
+        )
+    }
+
+    /// Updates the pager and visible page-relative slot table after layout.
     pub fn sync(&self, t: &mut Tree) {
         let (page, count) = t.page(self.list);
         let count = count.max(1);
@@ -1562,6 +2110,38 @@ impl Library {
         if self.jump_open {
             t.set_text(self.jump_label, &page_of(self.jump_target, count));
         }
+        let mut slots = self.visible_slots.borrow_mut();
+        slots.clear();
+        let modulo = action::PAGE_ACTION_SLOTS as usize;
+        for (r_idx, (&row, &orig_idx)) in self.rows.iter().zip(&self.row_targets).enumerate() {
+            if !t.rect(row).is_empty() {
+                slots.push((r_idx % modulo, orig_idx));
+            }
+        }
+    }
+
+    /// Resolves a bounded `ITEM + slot` action on the currently visible page
+    /// to its original index in `Shelf::items`.
+    pub fn item_index(&self, id: ActionId) -> Option<usize> {
+        self.resolve_slot(action::ITEM, id)
+    }
+
+    /// Resolves a bounded `ITEM_MORE + slot` action on the currently visible
+    /// page to its original index in `Shelf::items`.
+    pub fn more_index(&self, id: ActionId) -> Option<usize> {
+        self.resolve_slot(action::ITEM_MORE, id)
+    }
+
+    fn resolve_slot(&self, base: ActionId, id: ActionId) -> Option<usize> {
+        let slot = id.checked_sub(base)?;
+        if slot >= action::PAGE_ACTION_SLOTS {
+            return None;
+        }
+        let slot = slot as usize;
+        self.visible_slots
+            .borrow()
+            .iter()
+            .find_map(|&(s, orig_idx)| (s == slot).then_some(orig_idx))
     }
 
     /// Applies an action that stays within this screen. Returns true if it
@@ -1615,6 +2195,30 @@ impl Library {
                 t.set_hidden(self.jump_overlay, true);
                 self.jump_open = false;
             }
+            action::ALPHA_OPEN => {
+                t.set_hidden(self.alpha_overlay, false);
+                self.alpha_open = true;
+            }
+            action::ALPHA_CLOSE => {
+                t.set_hidden(self.alpha_overlay, true);
+                self.alpha_open = false;
+            }
+            action::SHELF_DELETE => {
+                if let Some(overlay) = self.delete_shelf_overlay {
+                    t.set_hidden(overlay, false);
+                    self.delete_shelf_open = true;
+                } else {
+                    return false;
+                }
+            }
+            action::SHELF_DELETE_CANCEL => {
+                if let Some(overlay) = self.delete_shelf_overlay {
+                    t.set_hidden(overlay, true);
+                    self.delete_shelf_open = false;
+                } else {
+                    return false;
+                }
+            }
             _ => return false,
         }
         true
@@ -1623,7 +2227,7 @@ impl Library {
     /// Applies a swipe gesture to flip pages. Up/Left flips to next page,
     /// Down/Right flips to previous page. Returns true if handled.
     pub fn handle_swipe(&mut self, t: &mut Tree, dir: Direction) -> bool {
-        if self.jump_open {
+        if self.jump_open || self.alpha_open || self.delete_shelf_open {
             return false;
         }
         let (page, _) = t.page(self.list);
@@ -1709,11 +2313,503 @@ fn build_jump_overlay(t: &mut Tree, s: &Styles) -> (NodeId, NodeId) {
     (root, jump_label)
 }
 
-/// Folder and series shelves of a sample library, for the preview.
+fn item_title(item: &Item) -> &str {
+    match item {
+        Item::Book(b) => &b.title,
+        Item::Folder { name, .. } | Item::Series { name, .. } | Item::Shelf { name, .. } => name,
+    }
+}
+
+fn empty_shelf_message(shelf: &Shelf, alpha_filter: Option<char>) -> String {
+    if let Some(letter) = alpha_filter {
+        return tf!(Msg::LibraryAlphaEmpty, letter = letter);
+    }
+    tr(match shelf.place {
+        Place::Home {
+            view: View::Shelves,
+            ..
+        } => Msg::LibraryNoShelves,
+        Place::Home {
+            view: View::Folders,
+            ..
+        } => Msg::LibraryNoFolders,
+        Place::Home {
+            view: View::Series, ..
+        } => Msg::LibraryNoSeries,
+        Place::Shelf { .. } => Msg::LibraryShelfEmpty,
+        _ if shelf.items.is_empty() && shelf.hero.is_none() => Msg::LibraryNoBooks,
+        _ => Msg::LibraryEmptyShelf,
+    })
+    .to_string()
+}
+
+fn shelf_action_pill(
+    t: &mut Tree,
+    s: &Styles,
+    label: &str,
+    act: ActionId,
+    primary: bool,
+) -> NodeId {
+    let style = if primary {
+        s.font_xs().bold().gray(PAPER)
+    } else {
+        s.font_xs().bold().gray(INK)
+    };
+    let mut p = Paragraph::plain(label, style, Align::Center);
+    p.style.max_lines = Some(1);
+    let text = t.text(p);
+    let centered = t.align(0.5, 0.5, text);
+    let pad = t.pad(Insets::vh(0, 14), centered);
+    let btn = t.add(
+        Node::column(0)
+            .bg(if primary { INK } else { PAPER })
+            .border(2, INK, 18)
+            .action(act)
+            .feedback(Feedback::Invert),
+        [pad],
+    );
+    let sized = t.fixed(None, Some(72), Some(btn));
+    t.add(Node::column(0).flex(1), [sized])
+}
+
+fn build_delete_shelf_overlay(t: &mut Tree, s: &Styles, name: &str) -> NodeId {
+    let scrim = t.add(
+        Node::column(0)
+            .flex(1)
+            .action(action::SHELF_DELETE_CANCEL)
+            .feedback(Feedback::None),
+        [],
+    );
+    let title_str = tf!(Msg::LibraryShelfDeleteConfirmTitle, name = name);
+    let mut tp = Paragraph::plain(&title_str, s.title(), Align::Left);
+    tp.style.max_lines = Some(2);
+    let title = t.text(tp);
+
+    let mut hp = Paragraph::plain(
+        tr(Msg::LibraryShelfDeleteConfirmHint),
+        s.ui().gray(INK_2),
+        Align::Left,
+    );
+    hp.style.max_lines = Some(3);
+    let hint = t.text(hp);
+
+    let cancel = jump_btn(
+        t,
+        s,
+        tr(Msg::CommonCancel),
+        action::SHELF_DELETE_CANCEL,
+        false,
+        2,
+    );
+    let confirm = jump_btn(
+        t,
+        s,
+        tr(Msg::LibraryActionConfirmDelete),
+        action::SHELF_DELETE_CONFIRM,
+        true,
+        3,
+    );
+    let buttons = t.add(Node::row(16).cross(Cross::Center), [cancel, confirm]);
+
+    let g1 = t.gap(1, 12);
+    let g2 = t.gap(1, 24);
+    let content = t.add(
+        Node::column(0).cross(Cross::Stretch),
+        [title, g1, hint, g2, buttons],
+    );
+    let padded = t.pad(Insets::new(24, margin(), 32, margin()), content);
+    let rule = t.rule(3, INK);
+    let sheet = t.add(Node::column(0).bg(PAPER), [rule, padded]);
+    t.add(Node::column(0).hidden(true), [scrim, sheet])
+}
+
+/// State for the shelf name input screen (create or rename a custom shelf).
+#[derive(Clone, Debug)]
+pub struct ShelfNameEditor {
+    /// On-screen keyboard state holding the name being typed.
+    pub keyboard: crate::keyboard::KeyboardState,
+    /// `None` when creating a new shelf, `Some(shelf_id)` when renaming.
+    pub editing_shelf_id: Option<String>,
+    /// Validation error message (empty / duplicate), if any.
+    pub error: Option<String>,
+    /// If opened from a book's long-press sheet, immediately add this book
+    /// to the newly created shelf and return to the book's library screen.
+    pub attach_book_id: Option<String>,
+}
+
+/// Builds the create/rename custom shelf screen reusing the on-screen keyboard.
+pub fn build_shelf_name_screen(
+    t: &mut Tree,
+    s: &Styles,
+    editor: &ShelfNameEditor,
+    status: &StatusLine,
+) -> NodeId {
+    let bar = status_line(t, s, status);
+    let status_bar = t.pad(Insets::vh(0, margin()), bar.root);
+
+    let back_btn = icon_button(t, Icon::ArrowLeft, 44, action::SHELF_NAME_BACK);
+    let heading_msg = if editor.editing_shelf_id.is_some() {
+        Msg::LibraryShelfRename
+    } else {
+        Msg::LibraryShelfCreate
+    };
+    let heading = t.label(tr(heading_msg), s.headline());
+    let header_bar = t.add(Node::row(16).cross(Cross::Center), [back_btn, heading]);
+    let header_bar = t.pad(Insets::vh(0, margin()), header_bar);
+
+    let input = crate::keyboard::build_input_box(
+        t,
+        s,
+        &editor.keyboard.committed,
+        &editor.keyboard.pinyin,
+        tr(Msg::LibraryShelfNamePlaceholder),
+    );
+    let input_wrap = t.fixed(None, Some(s.density.px(88)), Some(input));
+    let mut body_items = vec![input_wrap];
+    if let Some(err) = &editor.error {
+        let err_lbl = t.label(err, s.ui_bold().gray(INK));
+        body_items.push(t.pad(Insets::new(16, 0, 0, 0), err_lbl));
+    }
+    let body_col = t.add(Node::column(12).cross(Cross::Stretch), body_items);
+    let body_pad = t.pad(Insets::new(24, margin(), 0, margin()), body_col);
+
+    let top_half = t.add(Node::column(12).flex(1), [status_bar, header_bar, body_pad]);
+    let kb = crate::keyboard::build_keyboard(t, s, &editor.keyboard, tr(Msg::LibraryShelfSave));
+    let root = t.add(Node::column(0), [top_half, kb]);
+    t.set_root(root);
+    root
+}
+
+/// One book row inside the batch shelf-membership manager screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShelfBookChoice {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub format: String,
+    pub selected: bool,
+}
+
+/// Interactive handles for the batch shelf-membership manager screen.
+pub struct ShelfBooksUi {
+    pub list: NodeId,
+    pub pager_label: NodeId,
+    pub prev: NodeId,
+    pub next: NodeId,
+    pub alpha_overlay: NodeId,
+    pub alpha_open: bool,
+    /// Book IDs in displayed row order.
+    pub row_ids: Vec<String>,
+    /// Row nodes for visible-page slot tracking.
+    pub rows: Vec<NodeId>,
+    /// `(slot, global_row_index)` pairs currently visible on the active page.
+    visible_slots: std::cell::RefCell<Vec<(usize, usize)>>,
+}
+
+impl ShelfBooksUi {
+    /// Empty placeholder before the first screen build.
+    pub fn empty() -> Self {
+        Self {
+            list: NodeId(0),
+            pager_label: NodeId(0),
+            prev: NodeId(0),
+            next: NodeId(0),
+            alpha_overlay: NodeId(0),
+            alpha_open: false,
+            row_ids: Vec::new(),
+            rows: Vec::new(),
+            visible_slots: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Updates pager labels, arrow colors, and visible slot table after layout.
+    pub fn sync(&self, t: &mut Tree) {
+        let (page, count) = t.page(self.list);
+        let count = count.max(1);
+        t.set_text(self.pager_label, &page_of(page + 1, count));
+        t.set_icon_gray(self.prev, if page == 0 { RULE } else { INK });
+        t.set_icon_gray(self.next, if page + 1 >= count { RULE } else { INK });
+        let mut slots = self.visible_slots.borrow_mut();
+        slots.clear();
+        let modulo = action::PAGE_ACTION_SLOTS as usize;
+        for (global_idx, &row) in self.rows.iter().enumerate() {
+            if !t.rect(row).is_empty() {
+                slots.push((global_idx % modulo, global_idx));
+            }
+        }
+    }
+
+    /// Resolves a bounded `SHELF_BOOKS_TOGGLE_BASE + slot` action on the
+    /// currently visible page to its book id.
+    pub fn book_id_for_action(&self, id: ActionId) -> Option<&str> {
+        let slot = id.checked_sub(action::SHELF_BOOKS_TOGGLE_BASE)?;
+        if slot >= action::PAGE_ACTION_SLOTS {
+            return None;
+        }
+        let slot = slot as usize;
+        let global_idx = self
+            .visible_slots
+            .borrow()
+            .iter()
+            .find_map(|&(s, idx)| (s == slot).then_some(idx))?;
+        self.row_ids.get(global_idx).map(String::as_str)
+    }
+
+    /// Handles in-place paging and A–Z overlay open/close.
+    pub fn handle(&mut self, t: &mut Tree, id: ActionId) -> bool {
+        let (page, _) = t.page(self.list);
+        match id {
+            action::SHELF_BOOKS_PREV => {
+                t.set_page(self.list, page.saturating_sub(1));
+            }
+            action::SHELF_BOOKS_NEXT => {
+                t.set_page(self.list, page + 1);
+            }
+            action::ALPHA_OPEN => {
+                t.set_hidden(self.alpha_overlay, false);
+                self.alpha_open = true;
+            }
+            action::ALPHA_CLOSE => {
+                t.set_hidden(self.alpha_overlay, true);
+                self.alpha_open = false;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Swipe turns pages when the A–Z overlay is closed.
+    pub fn handle_swipe(&mut self, t: &mut Tree, dir: Direction) -> bool {
+        if self.alpha_open {
+            return false;
+        }
+        let (page, _) = t.page(self.list);
+        match dir {
+            Direction::Up | Direction::Left => {
+                t.set_page(self.list, page + 1);
+                true
+            }
+            Direction::Down | Direction::Right => {
+                t.set_page(self.list, page.saturating_sub(1));
+                true
+            }
+        }
+    }
+}
+
+/// Builds the batch book-selection screen for adding/removing books in a custom shelf.
+pub fn build_shelf_books_screen(
+    t: &mut Tree,
+    s: &Styles,
+    shelf_name: &str,
+    choices: &[ShelfBookChoice],
+    alpha_filter: Option<char>,
+    status: &StatusLine,
+) -> (NodeId, ShelfBooksUi) {
+    let bar = status_line(t, s, status);
+    let status_bar = t.pad(Insets::new(0, home_margin(), 0, home_margin()), bar.root);
+
+    let selected_count = choices.iter().filter(|c| c.selected).count();
+    let back = icon_button(t, Icon::ArrowLeft, 44, action::SHELF_BOOKS_BACK);
+    let mut tp = Paragraph::plain(shelf_name, s.headline(), Align::Left);
+    tp.style.max_lines = Some(1);
+    let title = t.text(tp);
+    let sub = t.label(
+        &tf!(Msg::LibraryShelfSelectedCount, count = selected_count),
+        s.small(),
+    );
+    let words = t.add(Node::column(2).flex(1), [title, sub]);
+
+    let alpha_btn = super::search::build_alpha_button(t, s, alpha_filter, action::ALPHA_OPEN);
+
+    let save_lbl = t.label(tr(Msg::LibraryShelfSave), s.font_xs().bold().gray(PAPER));
+    let save_pad = t.pad(Insets::vh(0, 22), save_lbl);
+    let save_btn = t.add(
+        Node::row(0)
+            .bg(INK)
+            .border(0, 0, 18)
+            .cross(Cross::Center)
+            .action(action::SHELF_BOOKS_SAVE)
+            .feedback(Feedback::Invert),
+        [save_pad],
+    );
+    let save_btn = t.fixed(None, Some(68), Some(save_btn));
+
+    let header = t.add(
+        Node::row(12).cross(Cross::Center),
+        [back, words, alpha_btn, save_btn],
+    );
+    let header = t.pad(Insets::new(0, home_margin(), 0, home_margin()), header);
+    let rule = t.rule(2, RULE);
+
+    let present_alphas = super::search::present_alphas(choices.iter().map(|c| c.title.as_str()));
+    let mut row_nodes = Vec::new();
+    let mut row_ids = Vec::new();
+    for choice in choices {
+        if let Some(letter) = alpha_filter {
+            if super::search::alpha_bucket(&choice.title) != letter {
+                continue;
+            }
+        }
+        let idx = row_ids.len();
+        row_ids.push(choice.id.clone());
+
+        let check_box = if choice.selected {
+            let tick = t.icon(Icon::Check, 34, PAPER);
+            let box_ = t.add(
+                Node::new(Kind::Align { x: 0.5, y: 0.5 })
+                    .bg(INK)
+                    .border(2, INK, 12),
+                [tick],
+            );
+            t.fixed(Some(56), Some(56), Some(box_))
+        } else {
+            let box_ = t.add(Node::column(0).bg(PAPER).border(2, INK, 12), []);
+            t.fixed(Some(56), Some(56), Some(box_))
+        };
+
+        let mut btp = Paragraph::plain(
+            &choice.title,
+            s.font_base().bold().line_height(1.25),
+            Align::Left,
+        );
+        btp.style.max_lines = Some(1);
+        let btitle = t.text(btp);
+
+        let sub_text = if choice.author.trim().is_empty() {
+            choice.format.clone()
+        } else {
+            format!("{} · {}", choice.author, choice.format)
+        };
+        let mut bmp = Paragraph::plain(
+            &sub_text,
+            s.font_xs().gray(INK_MID).line_height(1.3),
+            Align::Left,
+        );
+        bmp.style.max_lines = Some(1);
+        let bmeta = t.text(bmp);
+
+        let info = t.add(Node::column(6).cross(Cross::Start).flex(1), [btitle, bmeta]);
+        let row_inner = t.add(Node::row(20).cross(Cross::Center), [check_box, info]);
+        let row_pad = t.pad(Insets::new(16, 20, 16, 20), row_inner);
+        let card = t.add(
+            Node::column(0)
+                .bg(CARD)
+                .border(if choice.selected { 2 } else { 0 }, INK, 20),
+            [row_pad],
+        );
+        let card = t.fixed(None, Some(128), Some(card));
+        let slot = (idx % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+        let row_btn = t.add(
+            Node::new(Kind::MinSize(Size::new(0, MIN_TARGET)))
+                .action(action::SHELF_BOOKS_TOGGLE_BASE + slot)
+                .feedback(Feedback::Invert),
+            [card],
+        );
+        row_nodes.push(row_btn);
+    }
+
+    let mut list_children = Vec::new();
+    if row_nodes.is_empty() {
+        let msg = match alpha_filter {
+            Some(letter) => tf!(Msg::LibraryAlphaEmpty, letter = letter),
+            None => tr(Msg::LibraryNoBooks).to_string(),
+        };
+        let empty = t.text(Paragraph::plain(&msg, s.ui().gray(INK_2), Align::Center));
+        list_children.push(t.pad(Insets::vh(mm(10.0), Space::L), empty));
+    } else {
+        list_children.extend(row_nodes.iter().copied());
+    }
+
+    let pages_node = t.add(pages(16).flex(1), list_children);
+    let list_pad = t.add(
+        Node::new(Kind::Padding(Insets::new(
+            20,
+            home_margin(),
+            0,
+            home_margin(),
+        )))
+        .flex(1),
+        [pages_node],
+    );
+
+    let prev = icon_button(t, Icon::ChevronLeft, 44, action::SHELF_BOOKS_PREV);
+    let next = icon_button(t, Icon::ChevronRight, 44, action::SHELF_BOOKS_NEXT);
+    let pager_label = t.text(Paragraph::plain(
+        page_of(1, 1),
+        s.font_sm().line_height(1.3),
+        Align::Center,
+    ));
+    let center = t.add(Node::column(0).cross(Cross::Center).flex(1), [pager_label]);
+    let pager_row = t.add(Node::row(0).cross(Cross::Center), [prev, center, next]);
+    let pager = t.fixed(None, Some(MIN_TARGET), Some(pager_row));
+    let pager = t.pad(Insets::new(0, home_margin(), 0, home_margin()), pager);
+
+    let base = t.add(Node::column(0), [status_bar, header, rule, list_pad, pager]);
+    let alpha_overlay = super::search::build_alpha_overlay(
+        t,
+        s,
+        &super::search::AlphaOverlayConfig {
+            selected: alpha_filter,
+            present: present_alphas,
+            action_close: action::ALPHA_CLOSE,
+            action_all: action::ALPHA_ALL,
+            action_letter_base: action::ALPHA_BASE,
+        },
+    );
+    let root = t.add(Node::new(Kind::Stack), [base, alpha_overlay]);
+    t.set_root(root);
+
+    let initial_slots = (0..row_ids.len().min(action::PAGE_ACTION_SLOTS as usize))
+        .map(|i| (i, i))
+        .collect();
+    let ui = ShelfBooksUi {
+        list: pages_node,
+        pager_label,
+        prev: t.node(prev).children[0],
+        next: t.node(next).children[0],
+        alpha_overlay,
+        alpha_open: false,
+        row_ids,
+        rows: row_nodes,
+        visible_slots: std::cell::RefCell::new(initial_slots),
+    };
+    (root, ui)
+}
+
+/// Folder, series and custom shelves of a sample library, for the preview.
 pub fn sample_items(books: &[Book], view: View) -> Vec<Item> {
     use std::collections::BTreeMap;
     match view {
         View::Books => books.iter().cloned().map(Item::Book).collect(),
+        View::Shelves => {
+            if books.is_empty() {
+                Vec::new()
+            } else {
+                vec![
+                    Item::Shelf {
+                        id: "sample-favorites".into(),
+                        name: "Favorites".into(),
+                        books: books.len().min(4),
+                        reading: books
+                            .iter()
+                            .take(4)
+                            .filter(|b| b.status == Status::Reading)
+                            .count(),
+                    },
+                    Item::Shelf {
+                        id: "sample-classics".into(),
+                        name: "Classics".into(),
+                        books: books.len().min(3),
+                        reading: books
+                            .iter()
+                            .take(3)
+                            .filter(|b| b.status == Status::Reading)
+                            .count(),
+                    },
+                ]
+            }
+        }
         View::Folders => {
             let mut folders: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
             let mut loose = Vec::new();
@@ -2133,5 +3229,242 @@ mod tests {
                 assert!(weak.iter().all(|image| image.upgrade().is_none()));
             }
         }
+    }
+
+    #[test]
+    fn alpha_filter_filters_local_books_and_toggles_overlay() {
+        let books = sample_books();
+        let items = sample_items(&books, View::Books);
+        let shelf = home(&items, View::Books, Filter::All, CoverMode::Cards);
+        let mut text = TextEngine::new(Fonts::embedded());
+        let styles = Styles::new(FamilyId(0));
+        let (tree, mut lib) = Library::build_shelf_with_options(
+            &mut text,
+            &styles,
+            &shelf,
+            Size::new(SCREEN_WIDTH, SCREEN_HEIGHT),
+            ChannelVisibility::default(),
+            LibraryOptions {
+                alpha_filter: Some('H'),
+            },
+        );
+        let mut ui = Ui::new(tree, text, SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32);
+        ui.layout();
+        // Only "紅樓夢" starts with pinyin initial H in sample_books().
+        assert_eq!(lib.rows.len(), 1);
+        assert!(!lib.alpha_open);
+        assert!(lib.handle(&mut ui.tree, action::ALPHA_OPEN));
+        assert!(lib.alpha_open);
+        assert!(lib.handle(&mut ui.tree, action::ALPHA_CLOSE));
+        assert!(!lib.alpha_open);
+    }
+
+    #[test]
+    fn custom_shelf_view_and_management_screens_layout_cleanly() {
+        let books = sample_books();
+        let items = sample_items(&books, View::Shelves);
+        for layout in [LibraryLayout::List, LibraryLayout::Grid] {
+            let mut shelf = home(&items, View::Shelves, Filter::All, CoverMode::Cards);
+            shelf.layout = layout;
+            let (ui, lib) = ui_for(&shelf);
+            assert_eq!(lib.rows.len(), items.len());
+            assert!(
+                (0..ui.tree.len())
+                    .map(|n| NodeId(n as u32))
+                    .any(|n| ui.tree.node(n).action == Some(action::SHELF_CREATE)),
+                "New shelf button must be present in {layout:?}"
+            );
+        }
+
+        // Inside a custom shelf: Manage books, Rename, Delete + delete confirm overlay.
+        let book_items = sample_items(&books[..3], View::Books);
+        let shelf = Shelf {
+            place: Place::Shelf {
+                id: "s1",
+                name: "历史经典",
+            },
+            ..home(&book_items, View::Shelves, Filter::All, CoverMode::Cards)
+        };
+        let (mut ui, mut lib) = ui_for(&shelf);
+        assert!(lib.delete_shelf_overlay.is_some());
+        assert!(lib.handle(&mut ui.tree, action::SHELF_DELETE));
+        assert!(lib.delete_shelf_open);
+        assert!(lib.handle(&mut ui.tree, action::SHELF_DELETE_CANCEL));
+        assert!(!lib.delete_shelf_open);
+
+        // Shelf name editor & batch book picker screens.
+        let mut t = Tree::new();
+        let styles = Styles::new(FamilyId(0));
+        let editor = ShelfNameEditor {
+            keyboard: crate::keyboard::KeyboardState::new(),
+            editing_shelf_id: None,
+            error: None,
+            attach_book_id: None,
+        };
+        build_shelf_name_screen(&mut t, &styles, &editor, &shelf.status);
+        let mut ui_name = Ui::new(
+            t,
+            TextEngine::new(Fonts::embedded()),
+            SCREEN_WIDTH as u32,
+            SCREEN_HEIGHT as u32,
+        );
+        ui_name.layout();
+
+        let mut t2 = Tree::new();
+        let choices = vec![
+            ShelfBookChoice {
+                id: "1".into(),
+                title: "紅樓夢".into(),
+                author: "曹雪芹".into(),
+                format: "EPUB".into(),
+                selected: true,
+            },
+            ShelfBookChoice {
+                id: "2".into(),
+                title: "Lalka".into(),
+                author: "Bolesław Prus".into(),
+                format: "EPUB".into(),
+                selected: false,
+            },
+        ];
+        let (_root, books_ui) = build_shelf_books_screen(
+            &mut t2,
+            &styles,
+            "历史经典",
+            &choices,
+            Some('H'),
+            &shelf.status,
+        );
+        assert_eq!(books_ui.row_ids, vec!["1"]);
+    }
+
+    #[test]
+    fn paginated_action_ids_never_collide_beyond_50k_items() {
+        // Verify bounded slot math at the old `50_000` (`ITEM_MORE`) collision boundary.
+        let styles = Styles::new(FamilyId(0));
+        let sample = Book::new("Boundary", "Author", 0.25);
+        for row_idx in [49_900usize, 50_000, 50_050] {
+            let slot = (row_idx % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+            let mut t = Tree::new();
+            let (_row, _) = Library::book_row(
+                &mut t,
+                &styles,
+                &sample,
+                CoverMode::None,
+                false,
+                (slot, action::ITEM + slot),
+                None,
+            );
+            let actions: Vec<ActionId> = (0..t.len())
+                .filter_map(|n| t.node(NodeId(n as u32)).action)
+                .collect();
+            assert!(actions.contains(&(action::ITEM + slot)));
+            assert!(actions.contains(&(action::ITEM_MORE + slot)));
+            for &act in &actions {
+                assert!(
+                    (action::ITEM..action::ITEM + action::PAGE_ACTION_SLOTS).contains(&act)
+                        || (action::ITEM_MORE..action::ITEM_MORE + action::PAGE_ACTION_SLOTS)
+                            .contains(&act),
+                    "unexpected action id {act}"
+                );
+            }
+        }
+
+        // End-to-end wrap-around past `2 * PAGE_ACTION_SLOTS` in both List and Grid layouts,
+        // including filtered items where original item index != built row index.
+        let items: Vec<Item> = (0..135)
+            .map(|i| {
+                // First 5 items are Finished so Filter::New shifts row_targets by +5.
+                let progress = if i < 5 { 1.0 } else { 0.0 };
+                Item::Book(Book::new(&format!("Book {i:03}"), "Author", progress))
+            })
+            .collect();
+
+        for layout in [LibraryLayout::List, LibraryLayout::Grid] {
+            let mut shelf = home(&items, View::Books, Filter::New, CoverMode::None);
+            shelf.layout = layout;
+            let (mut ui, lib) = ui_for(&shelf);
+            lib.sync(&mut ui.tree);
+            // Built row 0 corresponds to original item index 5.
+            assert_eq!(lib.item_index(action::ITEM), Some(5));
+            if layout == LibraryLayout::List {
+                assert_eq!(lib.more_index(action::ITEM_MORE), Some(5));
+            }
+
+            let (_, count) = ui.tree.page(lib.list);
+            assert!(count > 1);
+            ui.tree.set_page(lib.list, count - 1);
+            ui.layout();
+            lib.sync(&mut ui.tree);
+
+            // Built row 129 (orig 134) wraps to slot 1 — always on the last page and
+            // must decode to original item 134, never to row 1 (orig 6).
+            let slot_129 = (129 % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+            assert_eq!(lib.item_index(action::ITEM + slot_129), Some(134));
+            if layout == LibraryLayout::List {
+                assert_eq!(lib.more_index(action::ITEM_MORE + slot_129), Some(134));
+            }
+
+            // Built row 128 (orig 133) wraps to slot 0; check whichever page holds it
+            // (last page or penultimate page depending on rows-per-page).
+            if ui.tree.rect(lib.rows[128]).is_empty() {
+                ui.tree.set_page(lib.list, count - 2);
+                ui.layout();
+                lib.sync(&mut ui.tree);
+            }
+            assert!(!ui.tree.rect(lib.rows[128]).is_empty());
+            let slot_128 = (128 % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+            assert_eq!(lib.item_index(action::ITEM + slot_128), Some(133));
+            if layout == LibraryLayout::List {
+                assert_eq!(lib.more_index(action::ITEM_MORE + slot_128), Some(133));
+            }
+        }
+
+        // ShelfBooksUi batch picker wrap-around across pages.
+        let choices: Vec<ShelfBookChoice> = (0..130)
+            .map(|i| ShelfBookChoice {
+                id: format!("book-{i}"),
+                title: format!("Title {i}"),
+                author: "Author".into(),
+                format: "EPUB".into(),
+                selected: false,
+            })
+            .collect();
+        let mut t = Tree::new();
+        let status = StatusLine {
+            clock: "12:00",
+            battery: Some(0.5),
+            charging: false,
+        };
+        let (_root, books_ui) =
+            build_shelf_books_screen(&mut t, &styles, "Shelf", &choices, None, &status);
+        let mut ui = Ui::new(
+            t,
+            TextEngine::new(Fonts::embedded()),
+            SCREEN_WIDTH as u32,
+            SCREEN_HEIGHT as u32,
+        );
+        ui.layout();
+        books_ui.sync(&mut ui.tree);
+        assert_eq!(
+            books_ui.book_id_for_action(action::SHELF_BOOKS_TOGGLE_BASE),
+            Some("book-0")
+        );
+
+        let (_, count) = ui.tree.page(books_ui.list);
+        assert!(count > 1);
+        ui.tree.set_page(books_ui.list, count - 1);
+        ui.layout();
+        books_ui.sync(&mut ui.tree);
+        let slot_128 = (128 % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+        let slot_129 = (129 % action::PAGE_ACTION_SLOTS as usize) as ActionId;
+        assert_eq!(
+            books_ui.book_id_for_action(action::SHELF_BOOKS_TOGGLE_BASE + slot_128),
+            Some("book-128")
+        );
+        assert_eq!(
+            books_ui.book_id_for_action(action::SHELF_BOOKS_TOGGLE_BASE + slot_129),
+            Some("book-129")
+        );
     }
 }

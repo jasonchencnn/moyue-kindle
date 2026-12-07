@@ -772,6 +772,7 @@ impl App {
         if let Screen::Reader(r) = &mut self.screen {
             r.session.prerender();
         }
+        self.page_changed();
         self.restyler.anchor = None;
         self.restyler.applied = settings;
         self.restyler.asked_at = None;

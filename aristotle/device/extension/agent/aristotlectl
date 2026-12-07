@@ -105,10 +105,11 @@ takeover)
     esac
     ;;
 gui-restart)
-    stop lab126_gui > /dev/null 2>&1
-    sleep 3
-    start lab126_gui > /dev/null 2>&1
-    echo "stock GUI restarting (about 2 minutes)"
+    if sh "$S/takeover.sh" owned; then
+        echo "aristotlectl: stop Aristotle before restarting the stock GUI" >&2
+        exit 1
+    fi
+    exec sh "$S/takeover.sh" restart-stock
     ;;
 app)
     case "${2:-status}" in

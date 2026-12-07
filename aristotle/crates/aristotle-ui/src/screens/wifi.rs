@@ -139,16 +139,16 @@ impl WifiUi {
 
         let header = header(&mut t, s, wifi, compact);
         let card = address_card(&mut t, s, wifi, compact);
-        let gap = t.gap(0, if compact { 12 } else { 28 });
+        let gap = t.gap(0, if compact { 12 } else { 16 });
         let steps = steps(&mut t, s, compact);
-        let gap2 = t.gap(0, if compact { 12 } else { 28 });
+        let gap2 = t.gap(0, if compact { 12 } else { 16 });
         let (state, file_name, percent, progress_bar, status_line) =
             state_card(&mut t, s, wifi, compact);
-        let gap3 = t.gap(0, if compact { 12 } else { 28 });
+        let gap3 = t.gap(0, if compact { 12 } else { 16 });
         let received = received(&mut t, s, wifi, compact);
-        let gap4 = t.gap(0, if compact { 10 } else { 16 });
+        let gap4 = t.gap(0, if compact { 10 } else { 12 });
         let formats = formats(&mut t, s, compact);
-        let gap5 = t.gap(0, if compact { 12 } else { 28 });
+        let gap5 = t.gap(0, if compact { 12 } else { 16 });
         let (stop, toggle) = stop_button(&mut t, s, wifi, compact);
 
         let col = t.add(
@@ -254,7 +254,7 @@ fn address_card(t: &mut Tree, s: &Styles, wifi: &Wifi, compact: bool) -> NodeId 
     let top = hint;
 
     let qr_img = if wifi.connected && wifi.running && !wifi.address.is_empty() {
-        render_qr(&wifi.address, if compact { 128 } else { 196 })
+        render_qr(&wifi.address, if compact { 128 } else { 156 })
     } else {
         None
     };

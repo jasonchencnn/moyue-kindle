@@ -4,8 +4,8 @@
 //! It drives Plato's document engine (`plato-core`, AGPL-3.0, by Bastien
 //! Dejean; <https://github.com/baskerville/plato>) without any of Plato's
 //! Kobo UI: Plato's HTML engine lays out EPUB with our font, justification
-//! and Liang hyphenation, and MuPDF (through Plato) handles PDF, MOBI and the
-//! other formats. This crate adds what a reader around it needs:
+//! and Liang hyphenation. MuPDF (through Plato) handles fixed-layout formats.
+//! MOBI and KF8 are converted to EPUB. This crate adds what a reader around it needs:
 //!
 //! - [`style::Style`]: page geometry and Polish-friendly typesetting defaults;
 //! - [`book::Book`]: opening, pagination, chapter titles, page rendering;
@@ -31,6 +31,7 @@ pub mod crengine;
 pub mod fixed;
 pub mod formatting_progress;
 pub mod handoff;
+mod kf8;
 pub mod lang;
 pub mod locator;
 pub mod mobi;

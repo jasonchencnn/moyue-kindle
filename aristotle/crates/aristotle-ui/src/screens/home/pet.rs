@@ -26,8 +26,6 @@ pub const CAT: (i32, i32) = (287, 280);
 /// The size of the fish's picture.
 pub const FISH: (i32, i32) = (79, 150);
 
-/// The width of the screen the prototype was drawn for.
-const REF_WIDTH: i32 = 1264;
 /// The width of the prototype's content area: 1264 less two 88 px margins.
 const REF_CONTENT: i32 = 1088;
 /// The width of the fishing line.
@@ -36,14 +34,17 @@ const LINE_W: i32 = 2;
 const CAT_LEFT: i32 = 835;
 /// The top of the cat's picture, in the content area's pixels.
 const CAT_TOP: i32 = 44;
-/// The left of the fishing line, in the content area's pixels. It hangs
-/// from the tip of the rod, which the picture puts at 285.9 px.
-const LINE_LEFT: i32 = 1120;
+/// The left of the rod's tip inside the cat's picture. The line hangs from
+/// it, not from a fixed margin: on the 10-inch panel the picture keeps its
+/// 287 px width while the content area grows, and a margin-anchored line
+/// left a 156 px gap between the rod and the line.
+const ROD_TIP: i32 = 285;
 /// The top of the fishing line, in the content area's pixels: the tip of
 /// the rod, 9.5 px below the top of the picture.
 const LINE_TOP: i32 = 53;
-/// The left of the fish's picture, in the screen's pixels.
-const FISH_LEFT: i32 = 1169;
+/// The hook's left inside the fish's picture. The line meets the hook when
+/// the picture stands 39 px to the left of the line.
+const HOOK: i32 = 39;
 /// The top of the fish's picture, above the top of the navigation bar.
 const FISH_TOP: i32 = -2;
 
@@ -67,15 +68,17 @@ impl Geometry {
         // the pet stays on the screen when it is narrower.
         let k = content.w as f32 / REF_CONTENT as f32;
         let x = |v: i32| content.x + (v as f32 * k).round() as i32;
-        let cat = Rect::new(x(CAT_LEFT), content.y + CAT_TOP, CAT.0, CAT.1);
+        let cat_x = x(CAT_LEFT);
+        // The line starts at the rod's tip inside the cat's picture and the
+        // fish hangs under the line, so both meet whatever width the panel
+        // has: the 10-inch picture is no wider than the six-inch one. When
+        // the line would push the fish off a narrow panel, the cat steps
+        // left with it instead of breaking the join.
+        let line_left = (cat_x + ROD_TIP).min(screen_wide - FISH.0 + HOOK - LINE_W);
+        let cat = Rect::new(line_left - ROD_TIP, content.y + CAT_TOP, CAT.0, CAT.1);
         let line_top = content.y + LINE_TOP;
-        let line = Rect::new(x(LINE_LEFT), line_top, LINE_W, (nav_top - line_top).max(0));
-        let fish = Rect::new(
-            (FISH_LEFT as f32 * screen_wide as f32 / REF_WIDTH as f32).round() as i32,
-            nav_top + FISH_TOP,
-            FISH.0,
-            FISH.1,
-        );
+        let line = Rect::new(line_left, line_top, LINE_W, (nav_top - line_top).max(0));
+        let fish = Rect::new(line_left - HOOK, nav_top + FISH_TOP, FISH.0, FISH.1);
         Geometry { cat, line, fish }
     }
 
@@ -106,12 +109,16 @@ impl Geometry {
         let cat_x = (rod_x - cat_w).max(card.x);
         let cat_y = card.y + (card.h as f32 * 0.05).round() as i32;
         let line_top = cat_y + (9.5 * scale).round() as i32;
-        let hook_x = (40.2 * scale).round() as i32;
-        let fish_x = (rod_x - hook_x).clamp(0, (screen_wide - fish_w).max(0));
+        // The line hangs from the rod's tip in the scaled picture, and the
+        // fish stands so its hook meets the line.
+        let line_x =
+            (cat_x + (ROD_TIP as f32 * scale).round() as i32).min(screen_wide - line_w - 1);
+        let hook_x = (HOOK as f32 * scale).round() as i32;
+        let fish_x = (line_x - hook_x).clamp(0, (screen_wide - fish_w).max(0));
         let fish_y = nav_top + (FISH_TOP as f32 * scale).round() as i32;
         Geometry {
             cat: Rect::new(cat_x, cat_y, cat_w, cat_h),
-            line: Rect::new(rod_x, line_top, line_w, (nav_top - line_top).max(0)),
+            line: Rect::new(line_x, line_top, line_w, (nav_top - line_top).max(0)),
             fish: Rect::new(fish_x, fish_y, fish_w, fish_h),
         }
     }
@@ -264,6 +271,56 @@ mod tests {
         // The hook is 40.2 px into the fish's picture.
         let hook = g.fish.x + 40;
         assert!(g.line.x <= hook && hook < g.line.right());
+    }
+
+    /// The rod's tip and the line meet on all five panels: the wide picture
+    /// of the 10-inch screen used to keep its 287 px width while the line
+    /// was anchored to the grown content margin, leaving a 156 px gap.
+    #[test]
+    fn the_line_meets_the_rod_and_the_hook_on_every_panel() {
+        let panels = [
+            (600, 800, 167),
+            (758, 1024, 212),
+            (1072, 1448, 300),
+            (1264, 1680, 300),
+            (1860, 2480, 300),
+        ];
+        for (w, h, dpi) in panels {
+            let density = crate::geom::Density::new(dpi).unwrap();
+            let margin = (w as f32 * 0.056).round() as i32;
+            let content = Rect::new(margin, (h as f32 * 0.25) as i32, w - 2 * margin, 0);
+            let card = Rect::new(
+                margin,
+                content.y + 40,
+                w - 2 * margin,
+                (h as f32 * 0.22) as i32,
+            );
+            let nav_top = h - (h as f32 * 0.095) as i32;
+            let g = Geometry::for_card(content, card, w, nav_top, density);
+            let scale = g.cat.w as f32 / CAT.0 as f32;
+            let tip = g.cat.x + (285.0 * scale).round() as i32;
+            assert!(
+                (g.line.x - tip).abs() <= 1,
+                "{w}x{h}: the line starts at {} but the rod tip is at {tip}",
+                g.line.x
+            );
+            let hook_scale = g.fish.w as f32 / FISH.0 as f32;
+            let hook = g.fish.x + (40.0 * hook_scale).round() as i32;
+            assert!(
+                (hook - g.line.x).abs() <= 2,
+                "{w}x{h}: the hook is at {hook} but the line at {}",
+                g.line.x
+            );
+            assert!(
+                g.cat.x >= 0 && g.cat.right() <= w,
+                "{w}x{h}: the cat is off-screen"
+            );
+            assert!(g.line.x + g.line.w <= w, "{w}x{h}: the line is off-screen");
+            assert!(
+                g.fish.x >= 0 && g.fish.right() <= w,
+                "{w}x{h}: the fish is off-screen"
+            );
+        }
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //! - [`stardict`] reads the files, [`fold`] makes lookups accent- and
 //!   case-insensitive through an index built once per dictionary, and
 //!   [`lemma`] guesses base forms when a form is not listed.
+//! - [`import`] finds whole StarDict sets during a local scan and moves or
+//!   copies them into the dictionaries folder, verifying every byte.
 //! - [`Dictionaries`] finds the dictionaries on the device, orders them for
 //!   a word (Greek script goes to Greek dictionaries, Greek-Polish first;
 //!   other words to the book's language, then the other Latin-script
@@ -18,6 +20,7 @@
 //! Ancient Greek to Polish.
 
 pub mod fold;
+pub mod import;
 pub mod lemma;
 pub mod service;
 pub mod stardict;
