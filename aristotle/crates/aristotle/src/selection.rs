@@ -9,10 +9,10 @@
 use aristotle_render::book::{Bounds, Word};
 
 /// How far from a word a finger may land and still pick it, in 300 DPI
-/// reference pixels: 3 mm. Wider than the gap between lines (about 1 mm at
+/// reference pixels: 4 mm. Wider than the gap between lines (about 1 mm at
 /// 10 pt), so the nearest word wins, but not so wide that a press in the
 /// margin selects text.
-pub const SLOP: i32 = 36;
+pub const SLOP: i32 = 48;
 
 /// The word under (or nearest to) a point, within `slop` native pixels:
 /// [`SLOP`] at the screen's density.

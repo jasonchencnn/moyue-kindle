@@ -14,10 +14,14 @@
 //!   builds missing indexes in the background.
 //!
 //! Dictionaries are found as `*.ifo` files (one folder level deep) under
-//! the search folders, by default `/mnt/us/dictionaries` and KOReader's
-//! `/mnt/us/koreader/data/dict`, so dictionaries installed for KOReader
-//! work as they are. The language pair comes from the file name: `grc-pl.ifo` is
-//! Ancient Greek to Polish.
+//! the search folders: the Kindle folders `/mnt/us/dictionaries` and
+//! KOReader's `/mnt/us/koreader/data/dict`, the Kobo folders
+//! `/mnt/onboard/dictionaries` and KOReader's
+//! `/mnt/onboard/.adds/koreader/data/dict` (plus the SD-card copy), and the
+//! `data/dicts` folder bundled with the app, so the built-in dictionaries
+//! and dictionaries installed for KOReader work as they are. The language
+//! pair comes from the file name: `grc-pl.ifo` is Ancient Greek to Polish.
+//! A dictionary whose name has no `xx-yy` pair stays selectable as well.
 
 pub mod fold;
 pub mod import;
@@ -36,7 +40,19 @@ use self::fold::{FoldIndex, SYN};
 use self::stardict::{Data, IdxEntry, Index, Info, Paths};
 
 /// Default dictionary folders on the device.
-pub const SEARCH_DIRS: [&str; 2] = ["/mnt/us/dictionaries", "/mnt/us/koreader/data/dict"];
+///
+/// The Kindle paths and the Kobo paths are both listed: a path that does
+/// not exist on the running device costs one failed `read_dir` and nothing
+/// else, and a dictionary copied for KOReader is then found on either
+/// platform without the reader having to configure it. The SD-card path
+/// covers a Kobo whose books and KOReader data live on the card.
+pub const SEARCH_DIRS: [&str; 5] = [
+    "/mnt/us/dictionaries",
+    "/mnt/us/koreader/data/dict",
+    "/mnt/onboard/dictionaries",
+    "/mnt/onboard/.adds/koreader/data/dict",
+    "/mnt/sd/.adds/koreader/data/dict",
+];
 
 /// At most this many entries in a popup: a word rarely has more meanings
 /// worth a page, and every entry costs a decompression.
@@ -224,29 +240,7 @@ impl Dictionary {
     fn definition(&mut self, e: &IdxEntry) -> io::Result<RichText> {
         let raw = self.data.read(e.offset, e.size)?;
         let seq = self.info.sametypesequence.clone();
-        let (kind, body): (char, &[u8]) = match seq.chars().next() {
-            Some(k) => {
-                // With several types per entry, the first field ends at a
-                // NUL; a single type takes the whole entry.
-                let end = if seq.len() > 1 {
-                    raw.iter().position(|&b| b == 0).unwrap_or(raw.len())
-                } else {
-                    raw.len()
-                };
-                (k, &raw[..end])
-            }
-            None => {
-                let k = raw.first().map(|&b| b as char).unwrap_or('m');
-                let rest = raw.get(1..).unwrap_or(&[]);
-                let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-                (k, &rest[..end])
-            }
-        };
-        let text = String::from_utf8_lossy(body);
-        Ok(match kind {
-            'h' | 'g' | 'x' | 'w' => richtext::from_html(&text),
-            _ => RichText::plain(&text),
-        })
+        Ok(parse_stardict_entry(&raw, &seq))
     }
 
     /// Look `word` up: its folded form, then (if `lang` has rules) guessed
@@ -267,6 +261,36 @@ impl Dictionary {
         let entries = self.find_key(&key, word)?;
         Ok((!entries.is_empty()).then_some(Found {
             entries,
+            approximate: false,
+        }))
+    }
+
+    /// An exact answer without the fold index, while that index is being
+    /// built. The `.idx` file is sorted, so a scan stops at the word or at
+    /// the first headword after it; a case- or accent-insensitive match
+    /// falls back to a full scan. Only the first entry is returned: this is
+    /// the dictionary being usable at once, not the full ranked result the
+    /// fold index gives.
+    pub fn exact_unindexed(&mut self, word: &str) -> io::Result<Option<Found>> {
+        let key = fold::fold(word);
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let mut entry = self.index.find_exact(word)?;
+        if entry.is_none() {
+            entry = self.index.find_first(|w| fold::fold(w) == key)?;
+        }
+        let Some(e) = entry else {
+            return Ok(None);
+        };
+        let definition = self.definition(&e)?;
+        let form = Some(word.to_string()).filter(|w| w.to_lowercase() != e.word.to_lowercase());
+        Ok(Some(Found {
+            entries: vec![Entry {
+                headword: e.word,
+                form,
+                definition,
+            }],
             approximate: false,
         }))
     }
@@ -321,6 +345,217 @@ impl Dictionary {
             .map(|(_, w)| w)
             .collect()
     }
+}
+
+/// Format a raw StarDict phonetic string (`'t'` / `'y'`), preserving IPA
+/// characters and surrounding delimiters (`/.../` or `[...]`).
+pub fn format_phonetic(raw: &str) -> String {
+    let cleaned: String = decode_html_entities_ipa(raw)
+        .chars()
+        .filter(|&c| !c.is_control() || c == ' ')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if (trimmed.starts_with('/') && trimmed.ends_with('/'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+    {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}/")
+    }
+}
+
+/// Decode HTML/XML numeric and named entities commonly used for IPA phonetics
+/// (`&#x2c8;` `ˈ`, `&#601;` `ə`, `&#x2d0;` `ː`, `&apos;`, `&nbsp;`, etc.)
+/// without stripping any IPA Unicode symbols.
+pub fn decode_html_entities_ipa(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push_str(&rest[amp..]);
+            return out;
+        };
+        let entity = &after[..semi];
+        let decoded = if let Some(hex) = entity
+            .strip_prefix("#x")
+            .or_else(|| entity.strip_prefix("#X"))
+        {
+            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+        } else if let Some(dec) = entity.strip_prefix('#') {
+            dec.parse::<u32>().ok().and_then(char::from_u32)
+        } else {
+            match entity {
+                "nbsp" => Some(' '),
+                "apos" => Some('\''),
+                "quot" => Some('"'),
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "ndash" => Some('–'),
+                "mdash" => Some('—'),
+                "hellip" => Some('…'),
+                _ => None,
+            }
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Clean StarDict HTML / Pango / XDXF markup while preserving IPA phonetics
+/// (including XDXF `<tr>...</tr>` phonetic transcription tags).
+pub fn clean_ipa_markup(raw: &str, kind: char) -> String {
+    let mut text = decode_html_entities_ipa(raw);
+    if kind == 'x' {
+        // In XDXF, `<tr>...</tr>` holds the phonetic transcription, not an
+        // HTML table row. Replace it with an explicit `/.../` span so
+        // `richtext::from_html` keeps the phonetic delimiters intact.
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find("<tr") {
+            let after_tr = &rest[start + 3..];
+            let valid_open = after_tr.starts_with('>')
+                || after_tr.starts_with(' ')
+                || after_tr.starts_with('\t');
+            if !valid_open {
+                out.push_str(&rest[..start + 3]);
+                rest = after_tr;
+                continue;
+            }
+            let Some(gt) = after_tr.find('>') else {
+                break;
+            };
+            let content_start = start + 3 + gt + 1;
+            let Some(end_rel) = rest[content_start..].find("</tr>") else {
+                break;
+            };
+            out.push_str(&rest[..start]);
+            let phonetic = format_phonetic(&rest[content_start..content_start + end_rel]);
+            if !phonetic.is_empty() {
+                out.push_str(&phonetic);
+                out.push(' ');
+            }
+            rest = &rest[content_start + end_rel + 5..];
+        }
+        out.push_str(rest);
+        text = out;
+    }
+    text
+}
+
+/// Parse a raw StarDict `.dict` entry according to `sametypesequence` (or
+/// per-entry type prefixes when `sametypesequence` is empty), combining
+/// phonetic fields (`'t'` / `'y'`) and definition fields (`'m'`, `'h'`, `'g'`,
+/// `'x'`, `'w'`).
+pub fn parse_stardict_entry(raw: &[u8], sametypesequence: &str) -> RichText {
+    let mut fields: Vec<(char, &[u8])> = Vec::new();
+    if !sametypesequence.is_empty() {
+        let types: Vec<char> = sametypesequence.chars().collect();
+        let mut pos = 0usize;
+        for (i, &kind) in types.iter().enumerate() {
+            if pos >= raw.len() {
+                break;
+            }
+            let is_last = i + 1 == types.len();
+            if kind.is_ascii_uppercase() {
+                if is_last {
+                    fields.push((kind, &raw[pos..]));
+                    pos = raw.len();
+                } else if pos + 4 <= raw.len() {
+                    let len =
+                        u32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap_or([0; 4])) as usize;
+                    pos += 4;
+                    let end = (pos + len).min(raw.len());
+                    fields.push((kind, &raw[pos..end]));
+                    pos = end;
+                } else {
+                    break;
+                }
+            } else if is_last {
+                fields.push((kind, &raw[pos..]));
+                pos = raw.len();
+            } else {
+                let end = raw[pos..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|rel| pos + rel)
+                    .unwrap_or(raw.len());
+                fields.push((kind, &raw[pos..end]));
+                pos = (end + 1).min(raw.len());
+            }
+        }
+    } else {
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let kind = raw[pos] as char;
+            pos += 1;
+            if kind.is_ascii_uppercase() {
+                if pos + 4 > raw.len() {
+                    break;
+                }
+                let len =
+                    u32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap_or([0; 4])) as usize;
+                pos += 4;
+                let end = (pos + len).min(raw.len());
+                fields.push((kind, &raw[pos..end]));
+                pos = end;
+            } else {
+                let end = raw[pos..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|rel| pos + rel)
+                    .unwrap_or(raw.len());
+                fields.push((kind, &raw[pos..end]));
+                pos = (end + 1).min(raw.len());
+            }
+        }
+    }
+
+    let mut out = RichText::default();
+    for (kind, body) in fields {
+        if kind.is_ascii_uppercase() || kind == 'r' {
+            continue;
+        }
+        let text = String::from_utf8_lossy(body);
+        match kind {
+            't' | 'y' => {
+                let phonetic = format_phonetic(&text);
+                if !phonetic.is_empty() {
+                    out.blocks.push(Block {
+                        runs: vec![Run {
+                            text: phonetic,
+                            italic: false,
+                            bold: false,
+                        }],
+                        heading: false,
+                    });
+                }
+            }
+            'h' | 'g' | 'x' | 'w' => {
+                let cleaned = clean_ipa_markup(&text, kind);
+                let parsed = richtext::from_html(&cleaned);
+                out.blocks.extend(parsed.blocks);
+            }
+            _ => {
+                let decoded = decode_html_entities_ipa(&text);
+                let parsed = RichText::plain(&decoded);
+                out.blocks.extend(parsed.blocks);
+            }
+        }
+    }
+    out
 }
 
 /// Greek oxytone words take a grave accent inside a sentence; dictionaries
@@ -400,6 +635,26 @@ struct Remembered {
     /// Language to the dictionary id last chosen for it.
     #[serde(default)]
     last: BTreeMap<String, String>,
+    /// The dictionary the reader made the default in the dictionary
+    /// manager: an id (`en-zh`) or a label (`en–zh`), so a preference
+    /// written by the settings page is honoured either way.
+    #[serde(default)]
+    default: Option<String>,
+}
+
+/// The app's own settings file next to the dictionary state
+/// (`reader.json` in the library folder). The dictionary module reads only
+/// the one field it needs; the app also passes the value in when it starts
+/// the service, and [`Dictionaries::set_default`] keeps its own copy so a
+/// choice made in the manager survives even if the app does not.
+fn saved_default(library: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(library.join("reader.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("default_dictionary")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// The dictionaries on the device.
@@ -407,6 +662,13 @@ pub struct Dictionaries {
     pub dicts: Vec<Dictionary>,
     remembered: Remembered,
     state_file: Option<PathBuf>,
+    /// The app's `reader.json`, whose `default_dictionary` the settings
+    /// page writes. The value is re-read when that file changes, so a
+    /// choice made on the settings page applies to the next lookup without
+    /// restarting the app or reloading the service.
+    prefs_file: Option<PathBuf>,
+    prefs_checked: Option<Instant>,
+    prefs_modified: Option<std::time::SystemTime>,
 }
 
 impl Dictionaries {
@@ -426,15 +688,92 @@ impl Dictionaries {
                 Err(e) => eprintln!("aristotle: dictionary {}: {e}", ifo.display()),
             }
         }
-        let remembered = state_file
+        let mut remembered = state_file
             .as_ref()
             .and_then(|p| std::fs::read(p).ok())
-            .and_then(|d| serde_json::from_slice(&d).ok())
+            .and_then(|d| serde_json::from_slice::<Remembered>(&d).ok())
             .unwrap_or_default();
+        // A copy in the dictionary state wins: it is the choice the service
+        // itself persisted. Fall back to the app's reader.json so the
+        // default picked before this module kept a default applies at start.
+        if remembered.default.is_none() {
+            remembered.default = state_file
+                .as_deref()
+                .and_then(|p| p.parent())
+                .and_then(saved_default);
+        }
+        let prefs_file = state_file
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|dir| dir.join("reader.json"));
+        let prefs_modified = prefs_file
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
         Dictionaries {
             dicts,
             remembered,
             state_file,
+            prefs_file,
+            prefs_checked: None,
+            prefs_modified,
+        }
+    }
+
+    /// Re-read the default from `reader.json` when the settings page wrote
+    /// it. Checked at most once a second, so a lookup does not stat the
+    /// flash for every word.
+    fn refresh_default(&mut self) {
+        let Some(path) = &self.prefs_file else {
+            return;
+        };
+        let now = Instant::now();
+        if self
+            .prefs_checked
+            .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1))
+        {
+            return;
+        }
+        self.prefs_checked = Some(now);
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        let modified = meta.modified().ok();
+        if modified == self.prefs_modified {
+            return;
+        }
+        self.prefs_modified = modified;
+        if let Some(default) = path.parent().and_then(saved_default) {
+            self.remembered.default = Some(default);
+        }
+    }
+
+    /// Makes `id` (a file stem such as `en-zh`, or a label such as `en–zh`)
+    /// the dictionary looked up first, and persists the choice beside the
+    /// per-language choices.
+    pub fn set_default(&mut self, id: &str) {
+        if self.remembered.default.as_deref() == Some(id) {
+            return;
+        }
+        self.remembered.default = Some(id.to_string());
+        self.save_state();
+    }
+
+    /// The index of the default dictionary, matching an id first and then a
+    /// label, so both the manager's labels and the service's ids work.
+    fn default_index(&self) -> Option<usize> {
+        let wanted = self.remembered.default.as_deref()?;
+        self.dicts
+            .iter()
+            .position(|d| d.id == wanted)
+            .or_else(|| self.dicts.iter().position(|d| d.label() == wanted))
+    }
+
+    fn save_state(&self) {
+        if let Some(p) = &self.state_file {
+            if let Ok(data) = serde_json::to_vec_pretty(&self.remembered) {
+                let _ = aristotle_library::index::write_atomic(p, &data);
+            }
         }
     }
 
@@ -476,28 +815,43 @@ impl Dictionaries {
                 own.insert(0, i);
             }
         }
-        if latin(lang) {
-            // Latin and English phrases turn up in Polish books and the
-            // other way round: the other Latin-script dictionaries follow,
-            // Polish, Latin and English first.
-            let rank = |s: Option<&str>| match s {
-                Some("pl") => 0,
-                Some("la") => 1,
-                Some("en") => 2,
-                Some(_) => 3,
-                None => 4,
-            };
-            let mut rest: Vec<usize> = (0..self.dicts.len())
-                .filter(|&i| !own.contains(&i) && self.dicts[i].source.as_deref().is_none_or(latin))
-                .collect();
-            rest.sort_by_key(|&i| {
-                (
-                    rank(self.dicts[i].source.as_deref()),
-                    pref_target(&self.dicts[i]),
-                    self.dicts[i].id.clone(),
-                )
-            });
-            own.extend(rest);
+        // A Latin-script word may fall back to the other Latin-script
+        // dictionaries (Polish, Latin, English). A Greek, Russian or
+        // Chinese word may not: an English-Chinese dictionary cannot
+        // explain it, and the old tests of the lookup order require Greek
+        // words to stay in Greek dictionaries. A set with no language pair
+        // in its name (source and target both unknown) is still offered
+        // everywhere, so a user-imported dictionary can be switched to.
+        let rank = |s: Option<&str>| match s {
+            Some("pl") => 0,
+            Some("la") => 1,
+            Some("en") => 2,
+            Some(_) => 3,
+            None => 4,
+        };
+        let mut rest: Vec<usize> = (0..self.dicts.len())
+            .filter(|&i| {
+                !own.contains(&i)
+                    && match self.dicts[i].source.as_deref() {
+                        None => true,
+                        Some(source) => latin(lang) && latin(source),
+                    }
+            })
+            .collect();
+        rest.sort_by_key(|&i| {
+            (
+                pref_target(&self.dicts[i]),
+                rank(self.dicts[i].source.as_deref()),
+                self.dicts[i].id.clone(),
+            )
+        });
+        own.extend(rest);
+        // The reader's default dictionary wins over the language and UI
+        // heuristics: it is the one the manager shows with the default
+        // badge, so it must also be the first article the popup opens.
+        if let Some(i) = self.default_index() {
+            own.retain(|&x| x != i);
+            own.insert(0, i);
         }
         own
     }
@@ -505,6 +859,7 @@ impl Dictionaries {
     /// Look `raw` (a word as tapped) up for a book in `book_lang`.
     pub fn lookup(&mut self, raw: &str, book_lang: Option<&str>) -> Lookup {
         let t = Instant::now();
+        self.refresh_default();
         let word = clean_word(raw);
         let lang = script_lang(&word)
             .map(String::from)
@@ -526,11 +881,19 @@ impl Dictionaries {
         // 1. The word or a listed form, in order.
         let mut exact: Option<(usize, Found)> = None;
         for (k, &i) in order.iter().enumerate() {
-            if !self.dicts[i].ready() {
+            let found = if self.dicts[i].ready() {
+                self.dicts[i].exact(&l.word)
+            } else {
+                // The fold index is still being built (the first start
+                // after the dictionaries were installed, or after the
+                // bundle changed). A direct scan of the sorted `.idx`
+                // answers the exact word meanwhile, so the built-in
+                // dictionaries are usable from the first long press
+                // instead of reporting "indexing" for the whole build.
                 l.indexing = true;
-                continue;
-            }
-            match self.dicts[i].exact(&l.word) {
+                self.dicts[i].exact_unindexed(&l.word)
+            };
+            match found {
                 Ok(Some(f)) => {
                     exact = Some((k, f));
                     break;
@@ -606,16 +969,14 @@ impl Dictionaries {
             if l.found.is_none() {
                 l.suggestions = d.suggestions(&l.word, 6);
             }
+        } else if let Ok(f) = d.exact_unindexed(&l.word) {
+            l.found = f;
         }
         l.millis = t.elapsed().as_secs_f64() * 1000.0;
         let id = self.dicts[i].id.clone();
         if self.remembered.last.get(&l.lang) != Some(&id) {
             self.remembered.last.insert(l.lang.clone(), id);
-            if let Some(p) = &self.state_file {
-                if let Ok(data) = serde_json::to_vec_pretty(&self.remembered) {
-                    let _ = aristotle_library::index::write_atomic(p, &data);
-                }
-            }
+            self.save_state();
         }
     }
 }

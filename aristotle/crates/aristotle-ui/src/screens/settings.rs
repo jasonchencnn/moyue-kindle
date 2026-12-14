@@ -68,6 +68,8 @@ pub mod action {
     /// Open Bluetooth page-turner management screen.
     pub const BLUETOOTH_SETTINGS: ActionId = 154;
     pub const TTS_SETTINGS: ActionId = 156;
+    /// Open network proxy & custom Z-Library entry settings screen.
+    pub const PROXY_SETTINGS: ActionId = 160;
     /// Toggle frontlight dimming during flashing refreshes in night mode.
     pub const NIGHT_DIM_REFRESH: ActionId = 159;
     /// Open time & timezone settings screen.
@@ -100,6 +102,12 @@ pub mod action {
     pub const WEREAD_READTIME_RESUME: ActionId = 131;
     pub const WEREAD_NOTES_CLEAR: ActionId = 132;
     pub const ENABLE_READEST: ActionId = 133;
+    /// Upload all local books and their progress automatically.
+    pub const MOYUE_AUTO: ActionId = 69_910;
+    /// Upload reading progress for books from any source automatically.
+    pub const MOYUE_PROGRESS: ActionId = 69_911;
+    /// Open the primary cloud account and library.
+    pub const MOYUE_ACCOUNT: ActionId = 69_912;
     pub const ENABLE_WEREAD: ActionId = 134;
     pub const ENABLE_JIANGUOYUN: ActionId = 135;
     /// The Nutstore account row: opens the account setup.
@@ -167,6 +175,8 @@ pub struct BatteryInfo<'a> {
 /// hardware keys, warmth/rotation, and device management.
 #[derive(Clone, Default)]
 pub struct SettingsExtra<'a> {
+    /// The linked full-sync and progress-only switches, if supported.
+    pub moyue_auto: Option<(bool, bool)>,
     /// Whether the Cloud BookSource channel is shown.
     pub enable_booksource: Option<bool>,
     /// Whether the Z-Library channel is shown, if supported.
@@ -179,6 +189,8 @@ pub struct SettingsExtra<'a> {
     pub bluetooth_settings: Option<&'a str>,
     /// Summary label for Bluetooth AI audiobook (TTS) settings.
     pub tts_settings: Option<&'a str>,
+    /// Summary label for Network Proxy settings ("未开启" / "已开启 · ...").
+    pub proxy_settings: Option<&'a str>,
     /// Summary label for Time & Timezone.
     pub time_settings: Option<&'a str>,
     /// Summary label for Buttons & Touch zones.
@@ -268,12 +280,28 @@ pub fn volts(mv: u32) -> String {
     tf!(Msg::FormatVolts, value = fmt_decimal(mv as f64 / 1000.0, 2))
 }
 
-/// "4.1 GB free of 6.2 GB".
+/// "Used 102 MB / 392 MB free of 494 MB".
+///
+/// The used value is what the user actually cares about; showing only the
+/// free value made a healthy 256 MB Kindle look 100% full when the kernel
+/// does not report `MemAvailable`. The free/total half stays on the
+/// localized `settings.free_of` template.
 pub fn free_of(free: u64, total: u64) -> String {
-    tf!(
-        Msg::SettingsFreeOf,
-        free = fmt_bytes(free),
-        total = fmt_bytes(total)
+    let free = free.min(total);
+    let used = total.saturating_sub(free);
+    let used_label = match aristotle_i18n::language() {
+        "zh" => "已用",
+        "pl" => "W użyciu",
+        _ => "Used",
+    };
+    format!(
+        "{used_label} {} / {}",
+        fmt_bytes(used),
+        tf!(
+            Msg::SettingsFreeOf,
+            free = fmt_bytes(free),
+            total = fmt_bytes(total)
+        )
     )
 }
 
@@ -922,6 +950,16 @@ impl Settings {
             ));
             network_top_items.push(t.gap(0, spec.card_gap));
         }
+        if let Some(proxy_lbl) = v.extra.proxy_settings {
+            network_top_items.push(value_card(
+                &mut t,
+                s,
+                tr(Msg::ProxySettingsTitle),
+                proxy_lbl,
+                action::PROXY_SETTINGS,
+            ));
+            network_top_items.push(t.gap(0, spec.card_gap));
+        }
         network_top_items.extend([
             value_card(
                 &mut t,
@@ -1097,6 +1135,28 @@ impl Settings {
             tr(Msg::SettingsSourcesHeading),
             s.font_sm().bold().line_height(1.2),
         )];
+        let moyue_block = v.extra.moyue_auto.map(|(full, progress)| {
+            use super::moyue;
+            let account = value_card(&mut t, s, moyue::name(), "", action::MOYUE_ACCOUNT);
+            let full = toggle_card(
+                &mut t,
+                s,
+                moyue::text("自动同步至墨阅云", "Sync to Moyue Cloud automatically"),
+                full,
+                action::MOYUE_AUTO,
+            );
+            let progress = toggle_card(
+                &mut t,
+                s,
+                moyue::text(
+                    "任意源书籍进度自动同步至墨阅云",
+                    "Auto-sync progress from any source",
+                ),
+                progress,
+                action::MOYUE_PROGRESS,
+            );
+            t.add(Node::column(spec.card_gap), [account, full, progress])
+        });
         for (label, enabled, id) in [
             (
                 Msg::SettingsEnableReadest,
@@ -1215,10 +1275,10 @@ impl Settings {
                 network_rest_block,
                 device_top_block,
                 device_rest_block,
-                sources_block,
-                jianguoyun_block,
-                weread_block,
-            ],
+            ]
+            .into_iter()
+            .chain(moyue_block)
+            .chain([sources_block, jianguoyun_block, weread_block]),
         );
 
         // Bottom area: Exits + Pager
@@ -1437,12 +1497,21 @@ mod tests {
             assert_eq!(volts(3980), "3,98 V");
             assert_eq!(
                 free_of(4_100_000_000, 6_200_000_000),
-                "4,1 GB wolne z 6,2 GB"
+                "W użyciu 2,1 GB / 4,1 GB wolne z 6,2 GB"
             );
         });
         aristotle_i18n::with_language("en", || {
             assert_eq!(volts(3980), "3.98 V");
-            assert_eq!(free_of(392_000_000, 494_000_000), "392 MB free of 494 MB");
+            assert_eq!(
+                free_of(392_000_000, 494_000_000),
+                "Used 102 MB / 392 MB free of 494 MB"
+            );
+        });
+        aristotle_i18n::with_language("zh", || {
+            assert_eq!(
+                free_of(144_000_000, 256_000_000),
+                "已用 112 MB / 剩余 144 MB，共 256 MB"
+            );
         });
     }
 

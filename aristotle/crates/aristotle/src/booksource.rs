@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Cloud BookSource requests, pairing, and library admission.
+//! Cloud BookSource controller: default source selection, keyword search,
+//! EPUB download + library admission, and QR JSON / URL source import.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,25 +11,27 @@ use std::time::{Duration, Instant};
 
 use aristotle_i18n::{tf, tr, Msg};
 use aristotle_net::booksource::{
-    download_epub_from_task, BookSourceTransport, DownloadedEpub, MAX_DOWNLOAD,
+    download_epub_from_task, download_legado_epub, fetch_legado_sources_from_url,
+    parse_legado_sources, search_legado_source, BookSourceImportPayload, BookSourceImportServer,
+    BookSourceTransport, DownloadedEpub, LocalBookSource, MAX_DOWNLOAD,
 };
 use aristotle_net::store::BookSourceSettings;
-use aristotle_ui::screens::booksource_shelf::{self as ui, action as a, View};
+use aristotle_ui::screens::booksource_shelf::{
+    self as ui, action as a, AddSourceModal, BookSourceTextInput, SourceChoice, TextInputOutcome,
+};
 use inkread_core::booksource::{
-    BookSourceClient, BookSourceConfig, BookSourceError, BookTocResponse, BookUpdateInfo,
-    BuildEpubRequest, BuildTaskStatus, CheckUpdateBook, RegisterDeviceResponse, SearchBook,
-    SearchResponse, SourceSummary,
+    BookSourceClient, BookSourceConfig, BookSourceError, BuildEpubRequest, BuildTaskStatus,
+    SearchBook, SearchResponse, SourceSummary,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::net::{BookSourceDone as Done, Net};
-use crate::{
-    scan_root, App, Direction, Error, Facts, Flow, Refresh, Screen, SearchSource, UiEvent,
-};
+use crate::{scan_root, App, Direction, Error, Facts, Flow, Refresh, Screen, UiEvent};
 
 const FOLDER: &str = "booksource";
 const MAP_FILE: &str = "booksource-channel.json";
-const FILTER_FILE: &str = "booksource-filter.json";
+const SOURCES_FILE: &str = "booksource-sources.json";
+const DEFAULT_SOURCE_FILE: &str = "booksource-default.json";
 const STAGING: &str = ".incoming";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -73,7 +76,6 @@ impl CachedBook {
         let target = self.path(dir).ok_or_else(invalid)?;
         let staged = epub_path(&staging_dir(dir)?, staged).ok_or_else(invalid)?;
         match fs::rename(&staged, &target) {
-            // A previous run may have completed the rename before recording it.
             Err(err)
                 if err.kind() == std::io::ErrorKind::NotFound
                     && aristotle_library::id::partial_md5(&target)
@@ -86,26 +88,11 @@ impl CachedBook {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum BookQuery {
-    Search(String, Vec<String>),
-    Explore(String, String),
-}
-
-enum Request {
-    Sources,
-    Pair,
-    Books(BookQuery, u32),
-    Toc(Box<SearchBook>),
-    Updates(Vec<CheckUpdateBook>),
-}
-
 pub(crate) enum Response {
-    Sources(Vec<SourceSummary>),
-    Registered(RegisterDeviceResponse, bool),
-    Books(BookQuery, u32, SearchResponse),
-    Toc(Box<SearchBook>, BookTocResponse),
-    Updates(Vec<BookUpdateInfo>),
+    RemoteSources(Vec<SourceSummary>),
+    Registered(String),
+    Books(String, SearchResponse),
+    ImportedSources(Result<Vec<LocalBookSource>, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,42 +110,64 @@ struct Transfer {
     replaced_id: Option<String>,
 }
 
-struct Pairing {
-    url: String,
-    code: String,
-    expires_at: i64,
+struct AddSourceState {
+    server: Option<BookSourceImportServer>,
+    url_input: BookSourceTextInput,
+    busy: bool,
+    message: String,
+}
+
+#[derive(Clone)]
+enum SourceRef<'a> {
+    Local(&'a LocalBookSource),
+    Remote(&'a SourceSummary),
+}
+
+impl<'a> SourceRef<'a> {
+    fn url(&self) -> &str {
+        match self {
+            SourceRef::Local(s) => &s.book_source_url,
+            SourceRef::Remote(s) => &s.source_url,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            SourceRef::Local(s) => &s.book_source_name,
+            SourceRef::Remote(s) => &s.source_name,
+        }
+    }
+
+    fn detail(&self) -> String {
+        match self {
+            SourceRef::Local(s) => {
+                let grp = s.book_source_group.as_deref().unwrap_or("本地书源");
+                format!("{grp} · {}", s.book_source_url)
+            }
+            SourceRef::Remote(s) => {
+                let grp = s.source_group.as_deref().unwrap_or("云端书源");
+                format!("{grp} · {}", s.source_url)
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct State {
-    view: View,
     page: usize,
-    sources: Vec<SourceSummary>,
-    selected_sources: BTreeSet<String>,
-    filter_dirty: bool,
+    local_sources: Vec<LocalBookSource>,
+    remote_sources: Vec<SourceSummary>,
+    default_source: Option<String>,
+    show_source_picker: bool,
+    add_source: Option<AddSourceState>,
+    search_input: Option<BookSourceTextInput>,
+    query: String,
     results: Vec<SearchBook>,
-    query: Option<BookQuery>,
-    remote_page: u32,
-    remote_more: bool,
-    toc: Option<(Box<SearchBook>, BookTocResponse)>,
-    pairing: Option<Pairing>,
-    show_pairing: bool,
     busy: bool,
     loaded: bool,
-    message: Option<Msg>,
+    message_text: String,
     cache: BTreeMap<String, CachedBook>,
-    updates: HashSet<String>,
     transfer: Option<Transfer>,
-}
-
-enum Item<'a> {
-    Source(&'a SourceSummary),
-    Explore(
-        &'a SourceSummary,
-        &'a inkread_core::booksource::ExploreCategory,
-    ),
-    Book(&'a SearchBook),
-    Chapter(&'a str),
 }
 
 impl State {
@@ -167,271 +176,109 @@ impl State {
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
-        let selected_sources = fs::read(dir.join(FILTER_FILE))
+        let local_sources: Vec<LocalBookSource> = fs::read(dir.join(SOURCES_FILE))
             .ok()
-            .and_then(|data| serde_json::from_slice::<Vec<String>>(&data).ok())
-            .map(|urls| {
-                urls.into_iter()
-                    .map(|url| url.trim().to_owned())
-                    .filter(|url| !url.is_empty())
-                    .collect()
-            })
+            .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
-        Self {
+        let default_source: Option<String> = fs::read(dir.join(DEFAULT_SOURCE_FILE))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<String>(&data).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut state = Self {
             cache,
-            selected_sources,
+            local_sources,
+            default_source,
             ..Self::default()
-        }
+        };
+        state.ensure_default_source();
+        state
     }
 
-    pub(crate) fn save_filter(&self, dir: &Path) -> Result<(), Error> {
-        let urls: Vec<&str> = self.selected_sources.iter().map(String::as_str).collect();
+    fn save_local_sources(&self, dir: &Path) -> Result<(), Error> {
         aristotle_library::index::write_atomic(
-            &dir.join(FILTER_FILE),
-            &serde_json::to_vec(&urls)?,
+            &dir.join(SOURCES_FILE),
+            &serde_json::to_vec_pretty(&self.local_sources)?,
         )?;
         Ok(())
     }
 
-    pub(crate) fn selected_source_list(&self) -> Vec<String> {
-        self.selected_sources.iter().cloned().collect()
+    fn save_default_source(&self, dir: &Path) -> Result<(), Error> {
+        let val = self.default_source.as_deref().unwrap_or("");
+        aristotle_library::index::write_atomic(
+            &dir.join(DEFAULT_SOURCE_FILE),
+            &serde_json::to_vec(val)?,
+        )?;
+        Ok(())
     }
 
-    pub(crate) fn is_source_selected(&self, source_url: &str) -> bool {
-        self.selected_sources.contains(source_url.trim())
+    fn all_sources(&self) -> Vec<SourceRef<'_>> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for s in &self.local_sources {
+            if s.enabled && seen.insert(s.book_source_url.as_str()) {
+                out.push(SourceRef::Local(s));
+            }
+        }
+        for s in &self.remote_sources {
+            if s.enabled && seen.insert(s.source_url.as_str()) {
+                out.push(SourceRef::Remote(s));
+            }
+        }
+        out
     }
 
-    /// Toggle `source_url` in the active filter set. Returns `true` if now selected.
-    pub(crate) fn toggle_source(&mut self, source_url: &str) -> bool {
-        let trimmed = source_url.trim();
-        if trimmed.is_empty() {
-            return false;
+    fn ensure_default_source(&mut self) {
+        let all = self.all_sources();
+        if all.is_empty() {
+            self.default_source = None;
+            return;
         }
-        let added = if self.selected_sources.remove(trimmed) {
-            false
-        } else {
-            self.selected_sources.insert(trimmed.to_owned())
-        };
-        if matches!(self.query, Some(BookQuery::Search(..))) {
-            self.filter_dirty = true;
+        let valid = self
+            .default_source
+            .as_deref()
+            .is_some_and(|url| all.iter().any(|s| s.url() == url));
+        if !valid {
+            self.default_source = Some(all[0].url().to_string());
         }
+    }
+
+    fn default_source_name(&self) -> String {
+        let all = self.all_sources();
+        self.default_source
+            .as_deref()
+            .and_then(|url| all.iter().find(|s| s.url() == url))
+            .map(|s| s.name().to_string())
+            .unwrap_or_default()
+    }
+
+    fn merge_local_sources(&mut self, incoming: Vec<LocalBookSource>) -> usize {
+        let mut added = 0usize;
+        for src in incoming {
+            if let Some(existing) = self
+                .local_sources
+                .iter_mut()
+                .find(|s| s.book_source_url == src.book_source_url)
+            {
+                *existing = src;
+            } else {
+                self.local_sources.push(src);
+                added += 1;
+            }
+        }
+        self.ensure_default_source();
         added
     }
 
-    /// Clear all selected source filters (reverts to matching all enabled sources).
-    /// Returns `true` if any selection was cleared.
-    pub(crate) fn clear_selected_sources(&mut self) -> bool {
-        if self.selected_sources.is_empty() {
-            return false;
-        }
-        self.selected_sources.clear();
-        if matches!(self.query, Some(BookQuery::Search(..))) {
-            self.filter_dirty = true;
-        }
-        true
-    }
-
-    /// Retain only selected sources that still exist and are enabled in `self.sources`.
-    /// Returns `true` if any stale or disabled entries were removed.
-    pub(crate) fn prune_selected_sources(&mut self) -> bool {
-        let enabled: HashSet<&str> = self
-            .sources
+    fn find_local_source(&self, url: &str) -> Option<LocalBookSource> {
+        self.local_sources
             .iter()
-            .filter(|s| s.enabled)
-            .map(|s| s.source_url.as_str())
-            .collect();
-        let before = self.selected_sources.len();
-        self.selected_sources
-            .retain(|url| enabled.contains(url.as_str()));
-        let changed = self.selected_sources.len() != before;
-        if changed && matches!(self.query, Some(BookQuery::Search(..))) {
-            self.filter_dirty = true;
-        }
-        changed
-    }
-
-    pub(crate) fn filter_summary(&self) -> String {
-        match self.selected_sources.len() {
-            0 => tr(Msg::BooksourceFilterAll).into(),
-            1 => {
-                let url = self
-                    .selected_sources
-                    .iter()
-                    .next()
-                    .expect("selected_sources has exactly one entry");
-                let name = self
-                    .sources
-                    .iter()
-                    .find(|s| s.source_url == *url && !s.source_name.trim().is_empty())
-                    .map(|s| s.source_name.as_str())
-                    .unwrap_or(url.as_str());
-                tf!(Msg::BooksourceFilterSingle, name = name)
-            }
-            count => tf!(Msg::BooksourceFilterCount, count = count),
-        }
-    }
-
-    fn items(&self) -> impl Iterator<Item = Item<'_>> {
-        let sources = self
-            .sources
-            .iter()
-            .filter(|s| s.enabled)
-            .flat_map(|source| {
-                std::iter::once(Item::Source(source)).chain(
-                    source
-                        .explore_categories
-                        .iter()
-                        .map(move |cat| Item::Explore(source, cat)),
-                )
-            });
-        let results = self.results.iter().map(Item::Book);
-        let chapters = self.toc.iter().flat_map(|(_, toc)| {
-            toc.chapters
-                .iter()
-                .map(|chapter| Item::Chapter(&chapter.title))
-        });
-        sources
-            .filter(move |_| self.view == View::Sources)
-            .chain(results.filter(move |_| self.view == View::Results))
-            .chain(chapters.filter(move |_| self.view == View::Toc))
-    }
-
-    fn select_view(&mut self, view: View) {
-        self.view = view;
-        self.page = 0;
-        self.message = None;
-    }
-
-    fn remote_pager(&self) -> bool {
-        self.view == View::Results && (self.remote_page > 1 || self.remote_more)
-    }
-
-    fn pairing_visible(&self) -> bool {
-        self.show_pairing && self.pairing.is_some()
-    }
-
-    fn sources_match_selected(&self, sources: &[String]) -> bool {
-        let normalized: BTreeSet<&str> = sources
-            .iter()
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .collect();
-        normalized.len() == self.selected_sources.len()
-            && normalized
-                .iter()
-                .all(|url| self.selected_sources.contains(*url))
-    }
-
-    fn refresh_request(&self) -> Request {
-        match self.view {
-            View::Sources => Request::Sources,
-            View::Results => match self.query.clone() {
-                Some(BookQuery::Search(text, _)) if self.filter_dirty => {
-                    Request::Books(BookQuery::Search(text, self.selected_source_list()), 1)
-                }
-                Some(query) => Request::Books(query, self.remote_page),
-                None => Request::Sources,
-            },
-            View::Toc => match self.toc.as_ref() {
-                Some((book, _)) => Request::Toc(book.clone()),
-                None => Request::Sources,
-            },
-        }
-    }
-
-    fn research_request(&self) -> Option<Request> {
-        match &self.query {
-            Some(BookQuery::Search(text, _)) => Some(Request::Books(
-                BookQuery::Search(text.clone(), self.selected_source_list()),
-                1,
-            )),
-            _ => None,
-        }
-    }
-
-    fn remote_page_request(&self, next: bool) -> Option<Request> {
-        let query = self.query.clone()?;
-        let can_turn = if next {
-            self.remote_more
-        } else {
-            self.remote_page > 1
-        };
-        if !can_turn {
-            return None;
-        }
-        if self.filter_dirty {
-            if let BookQuery::Search(text, _) = query {
-                return Some(Request::Books(
-                    BookQuery::Search(text, self.selected_source_list()),
-                    1,
-                ));
-            }
-        }
-        let target_page = if next {
-            self.remote_page.saturating_add(1)
-        } else {
-            self.remote_page - 1
-        };
-        Some(Request::Books(query, target_page))
-    }
-
-    fn apply_books_response(&mut self, query: BookQuery, page: u32, result: SearchResponse) {
-        self.select_view(View::Results);
-        match &query {
-            BookQuery::Search(_, sources) => {
-                if self.sources_match_selected(sources) {
-                    self.filter_dirty = false;
-                }
-            }
-            BookQuery::Explore(_, _) => {
-                self.filter_dirty = false;
-            }
-        }
-        self.query = Some(query);
-        self.remote_page = page;
-        self.remote_more = result.has_more;
-        self.results = result.books;
-    }
-
-    fn apply_request_error(&mut self) {
-        self.show_pairing = false;
-        self.message = Some(Msg::BooksourceError);
+            .find(|s| s.book_source_url == url)
+            .cloned()
     }
 }
 
-fn request<T: inkread_core::sync::HttpTransport>(
-    client: &BookSourceClient<T>,
-    operation: Request,
-) -> Result<Response, BookSourceError> {
-    match operation {
-        Request::Sources if client.config().token().is_none() => client
-            .register_device("Moyue Kindle")
-            .map(|reply| Response::Registered(reply, false)),
-        Request::Sources => client
-            .list_sources()
-            .map(|reply| Response::Sources(reply.sources)),
-        Request::Pair => client
-            .register_device("Moyue Kindle")
-            .map(|reply| Response::Registered(reply, true)),
-        Request::Books(query, page) => {
-            let reply = match &query {
-                BookQuery::Search(text, sources) => client.search_in_sources(text, sources, page),
-                BookQuery::Explore(source, category) => client.explore(source, category, page),
-            }?;
-            Ok(Response::Books(query, page, reply))
-        }
-        Request::Toc(book) => {
-            let toc = client.get_book_toc(&book.source_url, &book.book_url)?;
-            Ok(Response::Toc(book, toc))
-        }
-        Request::Updates(books) => client
-            .check_updates(&books)
-            .map(|reply| Response::Updates(reply.updates)),
-    }
-}
-
-fn download(
+fn download_remote(
     config: BookSourceConfig,
     book: SearchBook,
     dir: PathBuf,
@@ -530,28 +377,32 @@ impl App {
             .unwrap_or_else(|| BookSourceConfig::official(id, None))
     }
 
-    fn request_booksource(&mut self, operation: Request) {
+    fn fetch_remote_sources(&mut self) {
         if self.booksource.busy {
             return;
         }
         let config = self.booksource_config();
         if config.token().is_none() && self.net.accounts.save(&self.net.paths.state).is_err() {
-            self.booksource.message = Some(Msg::BooksourceError);
             return;
         }
         self.net
             .reconcile_entries(self.net.accounts.booksource_allow_entries());
-        self.booksource.message = None;
         self.booksource.busy = self
             .net
             .spawn_booksource(move |_| {
                 let client = BookSourceClient::new(config, BookSourceTransport::new(Net::policy()));
-                Done::Request(request(&client, operation))
+                let res = if client.config().token().is_none() {
+                    client
+                        .register_device("Moyue Kindle")
+                        .map(|r| Response::Registered(r.device_token))
+                } else {
+                    client
+                        .list_sources()
+                        .map(|r| Response::RemoteSources(r.sources))
+                };
+                Done::Request(res)
             })
             .is_ok();
-        if !self.booksource.busy {
-            self.booksource.message = Some(Msg::BooksourceError);
-        }
     }
 
     pub(crate) fn open_booksource(&mut self) -> Result<(), Error> {
@@ -564,19 +415,15 @@ impl App {
             _ => {}
         }
         self.restore_booksource_admission();
-        if !self.booksource.loaded {
-            self.request_booksource(Request::Sources);
+        self.booksource.ensure_default_source();
+        if !self.booksource.loaded && self.booksource.local_sources.is_empty() {
+            self.fetch_remote_sources();
         }
         self.show_booksource(Refresh::Full)
     }
 
     fn booksource_page_size(&self) -> usize {
-        ui::rows_per_page(
-            self.ui.bounds().size(),
-            &self.styles,
-            self.booksource.view == View::Toc && self.booksource.toc.is_some(),
-            self.booksource.remote_pager(),
-        )
+        ui::rows_per_page(self.ui.bounds().size(), &self.styles)
     }
 
     fn booksource_local_id(&self, book: &SearchBook) -> Option<&str> {
@@ -601,7 +448,7 @@ impl App {
             .find(|record| record.file.path == relative)
     }
 
-    fn booksource_row(&self, book: &SearchBook, detail: bool) -> ui::Row {
+    fn booksource_row(&self, book: &SearchBook) -> ui::Row {
         let mut buttons = Vec::new();
         let active = self
             .booksource
@@ -614,7 +461,7 @@ impl App {
             } else {
                 buttons.push(ui::RowAction {
                     label: Msg::CommonCancel,
-                    base: if detail { a::DETAIL_CANCEL } else { a::CANCEL },
+                    base: a::CANCEL,
                     active: false,
                 });
                 match job.progress {
@@ -632,24 +479,13 @@ impl App {
             if local {
                 buttons.push(ui::RowAction {
                     label: Msg::BooksourceOpen,
-                    base: if detail { a::DETAIL_OPEN } else { a::OPEN },
-                    active: false,
+                    base: a::OPEN,
+                    active: true,
                 });
-            }
-            if self.booksource.transfer.is_none()
-                && (!local || self.booksource.updates.contains(&book.source_book_key))
-            {
+            } else if self.booksource.transfer.is_none() {
                 buttons.push(ui::RowAction {
-                    label: if local {
-                        Msg::BooksourceUpdate
-                    } else {
-                        Msg::BooksourceDownload
-                    },
-                    base: if detail {
-                        a::DETAIL_DOWNLOAD
-                    } else {
-                        a::DOWNLOAD
-                    },
+                    label: Msg::BooksourceDownload,
+                    base: a::DOWNLOAD,
                     active: false,
                 });
             }
@@ -666,105 +502,83 @@ impl App {
         ui::Row {
             title: book.name.clone(),
             subtitle,
-            selectable: !detail,
             buttons,
         }
     }
 
     pub(crate) fn show_booksource(&mut self, refresh: Refresh) -> Result<(), Error> {
         let per_page = self.booksource_page_size();
-        let pages = self.booksource.items().count().div_ceil(per_page).max(1);
+        let pages = self.booksource.results.len().div_ceil(per_page).max(1);
         self.booksource.page = self.booksource.page.min(pages - 1);
-        let state = &self.booksource;
-        let rows: Vec<_> = state
-            .items()
-            .skip(state.page * per_page)
+
+        let rows: Vec<_> = self
+            .booksource
+            .results
+            .iter()
+            .skip(self.booksource.page * per_page)
             .take(per_page)
-            .map(|item| {
-                let (title, subtitle, selectable) = match item {
-                    Item::Source(source) => {
-                        let selected = state.is_source_selected(&source.source_url);
-                        return ui::Row {
-                            title: source.source_name.clone(),
-                            subtitle: source.source_group.clone().unwrap_or_default(),
-                            selectable: true,
-                            buttons: vec![ui::RowAction {
-                                label: if selected {
-                                    Msg::BooksourceFilterPicked
-                                } else {
-                                    Msg::BooksourceFilterPick
-                                },
-                                base: a::TOGGLE_SOURCE,
-                                active: selected,
-                            }],
-                        };
-                    }
-                    Item::Explore(source, category) => {
-                        (category.title.clone(), source.source_name.clone(), true)
-                    }
-                    Item::Book(book) => return self.booksource_row(book, false),
-                    Item::Chapter(title) => (title.into(), String::new(), false),
-                };
-                ui::Row {
-                    title,
-                    subtitle,
-                    selectable,
-                    buttons: Vec::new(),
-                }
+            .map(|book| self.booksource_row(book))
+            .collect();
+
+        let state = &self.booksource;
+        let all_sources = state.all_sources();
+        let source_details: Vec<(String, String, bool)> = all_sources
+            .iter()
+            .map(|s| {
+                (
+                    s.name().to_string(),
+                    s.detail(),
+                    state.default_source.as_deref() == Some(s.url()),
+                )
             })
             .collect();
-        let filter_summary = state.filter_summary();
-        let filter = ui::FilterBar {
-            summary: &filter_summary,
-            has_selection: !state.selected_sources.is_empty(),
-            show_filter_button: state.view != View::Sources,
-            show_research_button: state.view == View::Results
-                && state.filter_dirty
-                && matches!(state.query, Some(BookQuery::Search(..))),
-        };
-        let detail = state
-            .toc
-            .as_ref()
-            .filter(|_| state.view == View::Toc)
-            .map(|(book, _)| self.booksource_row(book, true));
-        let message = if state.busy {
-            tr(Msg::BooksourceLoading)
-        } else if let Some(message) = state.message {
-            tr(message)
-        } else if rows.is_empty() {
-            tr(match state.view {
-                View::Sources => Msg::BooksourceNoSources,
-                View::Results => Msg::BooksourceNoBooks,
-                View::Toc if detail.is_none() => Msg::BooksourceNoSelection,
-                View::Toc => Msg::BooksourceNoChapters,
+        let source_choices: Vec<SourceChoice<'_>> = source_details
+            .iter()
+            .map(|(name, detail, selected)| SourceChoice {
+                name,
+                detail,
+                selected: *selected,
             })
+            .collect();
+        let default_source_name = state.default_source_name();
+        let add_source = state.add_source.as_ref().map(|add| AddSourceModal {
+            qr_url: add.server.as_ref().map(BookSourceImportServer::url),
+            url_input: &add.url_input,
+            busy: add.busy,
+            message: &add.message,
+        });
+
+        let message = if state.busy {
+            tr(Msg::BooksourceLoading).to_string()
+        } else if !state.message_text.is_empty() {
+            state.message_text.clone()
+        } else if all_sources.is_empty() {
+            "暂无书源，请点击右上角「+ 添加书源」".to_string()
+        } else if rows.is_empty() {
+            if state.query.is_empty() {
+                "输入关键词搜索当前默认书源".to_string()
+            } else {
+                tr(Msg::BooksourceNoBooks).to_string()
+            }
         } else {
-            ""
+            String::new()
         };
+
         let facts = Facts::status(&self.battery);
         let model = ui::Shelf {
             status: facts.status_line(),
             local_count: self.lib.books().len(),
             channels: self.channel_visibility(),
-            view: state.view,
-            filter,
+            default_source_name: &default_source_name,
+            sources: &source_choices,
+            show_source_picker: state.show_source_picker,
+            add_source,
+            query: &state.query,
+            search_input: state.search_input.as_ref(),
             rows: &rows,
-            detail: detail.as_ref(),
-            message,
+            message: &message,
             page: state.page,
             pages,
-            remote_page: state.remote_pager().then_some(state.remote_page),
-            remote_more: state.remote_more,
-            pairing: state
-                .pairing
-                .as_ref()
-                .filter(|_| state.show_pairing)
-                .map(|pair| ui::Pairing {
-                    url: &pair.url,
-                    code: &pair.code,
-                    expires_at: pair.expires_at,
-                    now: crate::system::unix_now(),
-                }),
         };
         let tree = ui::build(&self.styles, self.ui.bounds().size(), &model);
         self.ui.set_tree_with(tree, refresh);
@@ -777,11 +591,94 @@ impl App {
     pub(crate) fn submit_booksource_search(
         &mut self,
         query: String,
-        source_urls: Vec<String>,
+        _source_urls: Vec<String>,
     ) -> Result<(), Error> {
-        self.booksource.select_view(View::Results);
-        self.request_booksource(Request::Books(BookQuery::Search(query, source_urls), 1));
+        self.start_booksource_search(query);
         self.show_booksource(Refresh::Full)
+    }
+
+    fn start_booksource_search(&mut self, query: String) {
+        let query = query.trim().to_string();
+        if query.is_empty() || self.booksource.busy {
+            return;
+        }
+        self.booksource.ensure_default_source();
+        let Some(default_url) = self.booksource.default_source.clone() else {
+            self.booksource.message_text = "请先添加并选择默认书源".into();
+            return;
+        };
+        self.booksource.query = query.clone();
+        self.booksource.search_input = None;
+        self.booksource.message_text.clear();
+        self.booksource.page = 0;
+
+        if let Some(local) = self.booksource.find_local_source(&default_url) {
+            let q = query.clone();
+            self.booksource.busy = self
+                .net
+                .spawn_booksource(move |_| {
+                    let reply = search_legado_source(&local, &q, 1, &Net::policy())
+                        .map(|res| Response::Books(q, res))
+                        .map_err(BookSourceError::Config);
+                    Done::Request(reply)
+                })
+                .is_ok();
+        } else {
+            let config = self.booksource_config();
+            self.net
+                .reconcile_entries(self.net.accounts.booksource_allow_entries());
+            self.booksource.busy = self
+                .net
+                .spawn_booksource(move |_| {
+                    let client =
+                        BookSourceClient::new(config, BookSourceTransport::new(Net::policy()));
+                    let reply = client
+                        .search_in_sources(&query, &[default_url], 1)
+                        .map(|res| Response::Books(query, res));
+                    Done::Request(reply)
+                })
+                .is_ok();
+        }
+    }
+
+    fn start_import_from_url(&mut self, url: String) {
+        let url = url.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        if let Some(add) = &mut self.booksource.add_source {
+            add.busy = true;
+            add.message = "正在获取书源...".into();
+        }
+        self.booksource.busy = self
+            .net
+            .spawn_booksource(move |_| {
+                let res = fetch_legado_sources_from_url(&url, &Net::policy());
+                Done::Request(Ok(Response::ImportedSources(res)))
+            })
+            .is_ok();
+    }
+
+    fn apply_imported_sources(&mut self, res: Result<Vec<LocalBookSource>, String>) {
+        match res {
+            Ok(sources) => {
+                let count = sources.len();
+                self.booksource.merge_local_sources(sources);
+                let dir = self.lib.data_dir().to_path_buf();
+                let _ = self.booksource.save_local_sources(&dir);
+                let _ = self.booksource.save_default_source(&dir);
+                self.booksource.add_source = None;
+                self.booksource.message_text = format!("已导入 {count} 个书源");
+            }
+            Err(err) => {
+                if let Some(add) = &mut self.booksource.add_source {
+                    add.busy = false;
+                    add.message = err;
+                } else {
+                    self.booksource.message_text = err;
+                }
+            }
+        }
     }
 }
 
@@ -793,46 +690,12 @@ fn matches_hash(id: &str, hash: &str) -> bool {
 }
 
 impl App {
-    fn booksource_search(&mut self, source_urls: Vec<String>) -> Result<(), Error> {
-        self.open_search_with(
-            Refresh::Full,
-            Vec::new(),
-            SearchSource::BookSource { source_urls },
-            Some(tr(Msg::BooksourceSearch).into()),
-        )
-    }
-
-    fn booksource_refresh(&mut self) {
-        self.restore_booksource_admission();
-        let operation = self.booksource.refresh_request();
-        self.request_booksource(operation);
-    }
-
-    fn booksource_updates(&mut self) {
-        let books: Vec<_> = self
-            .booksource
-            .cache
-            .values()
-            .filter(|cached| self.booksource_local_id(&cached.book).is_some())
-            .map(|cached| CheckUpdateBook {
-                source_book_key: cached.book.source_book_key.clone(),
-                source_url: cached.book.source_url.clone(),
-                book_url: cached.book.book_url.clone(),
-                cached_chapters: cached.chapters,
-            })
-            .collect();
-        if books.is_empty() {
-            self.booksource.message = Some(Msg::BooksourceNoUpdates);
-        } else {
-            self.request_booksource(Request::Updates(books));
-        }
-    }
-
     fn start_booksource_download(&mut self, book: SearchBook) {
         self.restore_booksource_admission();
         if self.booksource.transfer.is_some() {
             return;
         }
+        let local_source = self.booksource.find_local_source(&book.source_url);
         let config = self.booksource_config();
         let root = scan_root(&self.root);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -849,11 +712,31 @@ impl App {
                     .map_err(|e| e.to_string())
                 })
                 .and_then(|dir| staging_dir(&dir).map_err(|e| e.to_string()))
-                .and_then(|staging| download(config, book, staging, &running, tx));
+                .and_then(|staging| {
+                    if let Some(src) = local_source {
+                        let res = download_legado_epub(
+                            &src,
+                            &book,
+                            &staging,
+                            &Net::policy(),
+                            &running,
+                            &mut |done, total| {
+                                let _ = tx.send(Done::Progress(Progress::Building(done, total)));
+                            },
+                        )?;
+                        if let Err(e) = aristotle_library::epub::extract(&res.0.path, false) {
+                            let _ = fs::remove_file(&res.0.path);
+                            return Err(e.to_string());
+                        }
+                        Ok(res)
+                    } else {
+                        download_remote(config, book, staging, &running, tx)
+                    }
+                });
             Done::Download(result)
         });
         if started.is_ok() {
-            self.booksource.message = None;
+            self.booksource.message_text.clear();
             self.booksource.transfer = Some(Transfer {
                 book: selected,
                 cancel,
@@ -863,27 +746,8 @@ impl App {
                 replaced_id: None,
             });
         } else {
-            self.booksource.message = Some(Msg::BooksourceError);
+            self.booksource.message_text = tr(Msg::BooksourceError).into();
         }
-    }
-
-    fn select_booksource_row(&mut self, slot: usize) -> Result<(), Error> {
-        let index = self.booksource.page * self.booksource_page_size() + slot;
-        let item = self.booksource.items().nth(index);
-        match item {
-            Some(Item::Source(source)) => {
-                return self.booksource_search(vec![source.source_url.clone()])
-            }
-            Some(Item::Explore(source, category)) => {
-                self.request_booksource(Request::Books(
-                    BookQuery::Explore(source.source_url.clone(), category.url.clone()),
-                    1,
-                ));
-            }
-            Some(Item::Book(book)) => self.request_booksource(Request::Toc(Box::new(book.clone()))),
-            Some(Item::Chapter(_)) | None => return Ok(()),
-        }
-        self.show_booksource(Refresh::Auto)
     }
 
     fn booksource_book_action(
@@ -891,11 +755,11 @@ impl App {
         id: aristotle_ui::tree::ActionId,
         book: SearchBook,
     ) -> Result<(), Error> {
-        if id == a::OPEN || id == a::DETAIL_OPEN {
+        if id == a::OPEN {
             if let Some(local) = self.booksource_local_id(&book).map(str::to_owned) {
                 return self.open_book(&local, None);
             }
-        } else if id == a::CANCEL || id == a::DETAIL_CANCEL {
+        } else if id == a::CANCEL {
             if let Some(job) = &self.booksource.transfer {
                 if job.admission.is_none() && job.book.source_book_key == book.source_book_key {
                     job.cancel.store(true, Ordering::Relaxed);
@@ -908,13 +772,13 @@ impl App {
     }
 
     pub(crate) fn turn_booksource_page(&mut self, forward: bool) -> Result<(), Error> {
-        if self.booksource.pairing_visible() {
+        if self.booksource_modal_active() || self.booksource.search_input.is_some() {
             return Ok(());
         }
         let pages = self
             .booksource
-            .items()
-            .count()
+            .results
+            .len()
             .div_ceil(self.booksource_page_size())
             .max(1);
         let page = if forward {
@@ -940,9 +804,85 @@ impl App {
             }
             _ => return Ok(Flow::Continue),
         };
-        if self.booksource.pairing_visible() && !matches!(id, a::MANAGE | a::CLOSE_PAIR) {
+
+        // Add-source modal handles its own actions and keyboard.
+        if let Some(add) = &mut self.booksource.add_source {
+            if id == a::CLOSE_ADD_SOURCE {
+                self.booksource.add_source = None;
+                return self.show_booksource(Refresh::Full).map(|_| Flow::Continue);
+            }
+            if !add.busy {
+                match add
+                    .url_input
+                    .handle_action(id, a::SUBMIT_ADD_URL, a::CLOSE_ADD_SOURCE)
+                {
+                    TextInputOutcome::Changed => {
+                        return self.show_booksource(Refresh::Auto).map(|_| Flow::Continue);
+                    }
+                    TextInputOutcome::Cancel => {
+                        self.booksource.add_source = None;
+                        return self.show_booksource(Refresh::Full).map(|_| Flow::Continue);
+                    }
+                    TextInputOutcome::Submit(url) => {
+                        self.start_import_from_url(url);
+                        return self.show_booksource(Refresh::Auto).map(|_| Flow::Continue);
+                    }
+                    TextInputOutcome::None => {}
+                }
+            }
             return Ok(Flow::Continue);
         }
+
+        // Default source picker modal
+        if self.booksource.show_source_picker {
+            match id {
+                a::CLOSE_SOURCE_PICKER => {
+                    self.booksource.show_source_picker = false;
+                    return self.show_booksource(Refresh::Full).map(|_| Flow::Continue);
+                }
+                a::ADD_SOURCE => {
+                    self.booksource.show_source_picker = false;
+                    self.open_add_booksource();
+                    return self.show_booksource(Refresh::Full).map(|_| Flow::Continue);
+                }
+                id if (a::SELECT_SOURCE_BASE..a::SELECT_SOURCE_BASE + a::MAX_SOURCE_SLOTS)
+                    .contains(&id) =>
+                {
+                    let idx = (id - a::SELECT_SOURCE_BASE) as usize;
+                    if let Some(url) = self
+                        .booksource
+                        .all_sources()
+                        .get(idx)
+                        .map(|s| s.url().to_string())
+                    {
+                        self.booksource.default_source = Some(url);
+                        let _ = self.booksource.save_default_source(self.lib.data_dir());
+                    }
+                    self.booksource.show_source_picker = false;
+                    return self.show_booksource(Refresh::Full).map(|_| Flow::Continue);
+                }
+                _ => return Ok(Flow::Continue),
+            }
+        }
+
+        // Inline search keyboard
+        if let Some(search) = &mut self.booksource.search_input {
+            match search.handle_action(id, a::SUBMIT_SEARCH, a::CLOSE_SEARCH) {
+                TextInputOutcome::Changed => {
+                    return self.show_booksource(Refresh::Auto).map(|_| Flow::Continue);
+                }
+                TextInputOutcome::Cancel => {
+                    self.booksource.search_input = None;
+                    return self.show_booksource(Refresh::Full).map(|_| Flow::Continue);
+                }
+                TextInputOutcome::Submit(query) => {
+                    self.start_booksource_search(query);
+                    return self.show_booksource(Refresh::Full).map(|_| Flow::Continue);
+                }
+                TextInputOutcome::None => return Ok(Flow::Continue),
+            }
+        }
+
         match id {
             a::LOCAL => return self.show_library(Refresh::Clean).map(|_| Flow::Continue),
             a::READEST => return self.open_cloud().map(|_| Flow::Continue),
@@ -953,95 +893,25 @@ impl App {
                     .turn_booksource_page(id == a::NEXT)
                     .map(|_| Flow::Continue)
             }
-            a::CLOSE_PAIR => self.booksource.show_pairing = false,
-            a::SEARCH
-            | a::MANAGE
-            | a::REFRESH
-            | a::CHECK_UPDATES
-            | a::SOURCES
-            | a::RESULTS
-            | a::TOC
-            | a::REMOTE_PREV
-            | a::REMOTE_NEXT
-            | a::FILTER_SOURCES
-            | a::CLEAR_FILTER
-            | a::RESEARCH
-                if self.booksource.busy =>
-            {
-                return Ok(Flow::Continue)
+            a::OPEN_SOURCE_PICKER => {
+                self.booksource.show_source_picker = true;
             }
-            a::SEARCH => {
-                let selected = self.booksource.selected_source_list();
-                return self.booksource_search(selected).map(|_| Flow::Continue);
+            a::ADD_SOURCE => {
+                self.open_add_booksource();
             }
-            a::MANAGE => {
-                self.booksource.show_pairing = true;
-                self.request_booksource(Request::Pair);
-            }
-            a::REFRESH => self.booksource_refresh(),
-            a::CHECK_UPDATES => self.booksource_updates(),
-            a::SOURCES | a::FILTER_SOURCES => self.booksource.select_view(View::Sources),
-            a::RESULTS => self.booksource.select_view(View::Results),
-            a::TOC => self.booksource.select_view(View::Toc),
-            a::CLEAR_FILTER => {
-                if self.booksource.clear_selected_sources() {
-                    let _ = self.booksource.save_filter(self.lib.data_dir());
-                }
-            }
-            a::RESEARCH => {
-                if let Some(operation) = self.booksource.research_request() {
-                    self.request_booksource(operation);
-                }
-            }
-            a::REMOTE_PREV | a::REMOTE_NEXT => {
-                if let Some(operation) = self.booksource.remote_page_request(id == a::REMOTE_NEXT) {
-                    self.request_booksource(operation);
-                }
+            a::OPEN_SEARCH if !self.booksource.busy => {
+                let zh = aristotle_i18n::language() == "zh";
+                let initial = self.booksource.query.clone();
+                self.booksource.search_input = Some(BookSourceTextInput::new(&initial, zh));
             }
             _ => {
-                if let Some(slot) =
-                    a::slot(id, a::TOGGLE_SOURCE).filter(|slot| *slot < self.booksource_page_size())
-                {
-                    if !self.booksource.busy {
-                        let index = self.booksource.page * self.booksource_page_size() + slot;
-                        let url = match self.booksource.items().nth(index) {
-                            Some(Item::Source(source)) => Some(source.source_url.clone()),
-                            _ => None,
-                        };
-                        if let Some(url) = url {
-                            self.booksource.toggle_source(&url);
-                            let _ = self.booksource.save_filter(self.lib.data_dir());
-                            return self.show_booksource(Refresh::Auto).map(|_| Flow::Continue);
-                        }
-                    }
-                    return Ok(Flow::Continue);
-                }
-                if let Some(slot) =
-                    a::slot(id, a::SELECT).filter(|slot| *slot < self.booksource_page_size())
-                {
-                    if !self.booksource.busy {
-                        return self.select_booksource_row(slot).map(|_| Flow::Continue);
-                    }
-                    return Ok(Flow::Continue);
-                }
-                if matches!(id, a::DETAIL_OPEN | a::DETAIL_CANCEL | a::DETAIL_DOWNLOAD)
-                    && self.booksource.view == View::Toc
-                {
-                    if let Some((book, _)) = &self.booksource.toc {
-                        return self
-                            .booksource_book_action(id, *book.clone())
-                            .map(|_| Flow::Continue);
-                    }
-                }
+                let per_page = self.booksource_page_size();
                 for base in [a::OPEN, a::CANCEL, a::DOWNLOAD] {
-                    if let Some(slot) =
-                        a::slot(id, base).filter(|slot| *slot < self.booksource_page_size())
-                    {
-                        let index = self.booksource.page * self.booksource_page_size() + slot;
-                        let item = self.booksource.items().nth(index);
-                        if let Some(Item::Book(book)) = item {
+                    if let Some(slot) = a::slot(id, base).filter(|slot| *slot < per_page) {
+                        let index = self.booksource.page * per_page + slot;
+                        if let Some(book) = self.booksource.results.get(index).cloned() {
                             return self
-                                .booksource_book_action(base, book.clone())
+                                .booksource_book_action(base, book)
                                 .map(|_| Flow::Continue);
                         }
                     }
@@ -1049,98 +919,61 @@ impl App {
                 return Ok(Flow::Continue);
             }
         }
-        self.show_booksource(Refresh::Auto)?;
+        self.show_booksource(Refresh::Full)?;
         Ok(Flow::Continue)
     }
 
+    fn open_add_booksource(&mut self) {
+        let server = BookSourceImportServer::start().ok();
+        let message = if server.is_none() {
+            "局域网服务未启动，请直接填写在线书源地址".to_string()
+        } else {
+            String::new()
+        };
+        self.booksource.add_source = Some(AddSourceState {
+            server,
+            url_input: BookSourceTextInput::new("", false),
+            busy: false,
+            message,
+        });
+    }
+
     pub(crate) fn booksource_modal_active(&self) -> bool {
-        matches!(self.screen, Screen::BookSource) && self.booksource.pairing_visible()
+        matches!(self.screen, Screen::BookSource)
+            && (self.booksource.show_source_picker || self.booksource.add_source.is_some())
     }
 
     fn apply_booksource_reply(&mut self, reply: Response) {
         match reply {
-            Response::Registered(reply, manage) => {
-                let config = self.booksource_config();
-                let url = config.resolve_download_url(&reply.manage_url);
-                if reply.device_id != config.device_id || reply.device_token.trim().is_empty() {
-                    self.booksource.message = Some(Msg::BooksourceError);
-                    self.booksource.show_pairing = false;
-                    return;
-                }
+            Response::Registered(token) => {
                 let mut accounts = self.net.accounts.clone();
                 let settings = accounts
                     .booksource
                     .get_or_insert_with(|| BookSourceSettings::official(""));
-                settings.device_token = reply.device_token;
-                if accounts.save(&self.net.paths.state).is_err() {
-                    self.booksource.message = Some(Msg::BooksourceError);
-                    self.booksource.show_pairing = false;
-                    return;
-                }
-                self.net.accounts = accounts;
-                if manage {
-                    match url {
-                        Ok(url) => {
-                            self.booksource.pairing = Some(Pairing {
-                                url,
-                                code: reply.pair_code,
-                                expires_at: reply.pair_expires_at,
-                            })
-                        }
-                        Err(_) => {
-                            self.booksource.show_pairing = false;
-                            self.booksource.message = Some(Msg::BooksourceError);
-                        }
-                    }
-                } else {
-                    self.request_booksource(Request::Sources);
+                settings.device_token = token;
+                if accounts.save(&self.net.paths.state).is_ok() {
+                    self.net.accounts = accounts;
+                    self.fetch_remote_sources();
                 }
             }
-            Response::Sources(sources) => {
+            Response::RemoteSources(sources) => {
                 self.booksource.loaded = true;
-                self.booksource.sources = sources;
-                if self.booksource.prune_selected_sources() {
-                    let _ = self.booksource.save_filter(self.lib.data_dir());
-                }
+                self.booksource.remote_sources = sources;
+                self.booksource.ensure_default_source();
             }
-            Response::Books(query, page, result) => {
-                self.booksource.apply_books_response(query, page, result);
-            }
-            Response::Toc(book, toc) => {
-                self.booksource.select_view(View::Toc);
-                self.booksource.toc = Some((book, toc));
-            }
-            Response::Updates(updates) => {
-                self.booksource.updates = updates
-                    .into_iter()
-                    .filter(|update| {
-                        update.new_chapters > 0
-                            && self
-                                .booksource
-                                .cache
-                                .get(&update.source_book_key)
-                                .is_some_and(|cached| update.total_chapters > cached.chapters)
-                    })
-                    .map(|u| u.source_book_key)
-                    .collect();
-                if self.booksource.updates.is_empty() {
-                    self.booksource.message = Some(Msg::BooksourceNoUpdates);
+            Response::Books(query, result) => {
+                self.booksource.query = query;
+                self.booksource.page = 0;
+                self.booksource.results = result.books;
+                if self.booksource.results.is_empty() {
+                    self.booksource.message_text = tr(Msg::BooksourceNoBooks).into();
                 } else {
-                    let books = self
-                        .booksource
-                        .cache
-                        .iter()
-                        .filter(|(key, _)| self.booksource.updates.contains(*key))
-                        .map(|(_, cached)| cached.book.clone())
-                        .collect();
-                    self.booksource.select_view(View::Results);
-                    self.booksource.filter_dirty = false;
-                    self.booksource.query = None;
-                    self.booksource.remote_page = 0;
-                    self.booksource.remote_more = false;
-                    self.booksource.results = books;
-                    self.booksource.message = Some(Msg::BooksourceUpdates);
+                    self.booksource.message_text =
+                        format!("共找到 {} 本", self.booksource.results.len());
                 }
+            }
+            Response::ImportedSources(res) => {
+                self.apply_imported_sources(res);
             }
         }
     }
@@ -1207,7 +1040,6 @@ impl App {
             chapters,
             staged: Some(staged.to_owned()),
         };
-        // Journal the staged file before replacing the old EPUB or starting admission.
         self.save_booksource_entry(entry.clone())?;
         Ok(entry)
     }
@@ -1253,7 +1085,7 @@ impl App {
         if let Some((file, chapters)) = transfer.downloaded.take() {
             if transfer.cancel.load(Ordering::Relaxed) {
                 let _ = fs::remove_file(&file.path);
-                self.booksource.message = Some(Msg::BooksourceCancelled);
+                self.booksource.message_text = tr(Msg::BooksourceCancelled).into();
                 return true;
             }
             transfer.replaced_id = self.booksource_local_id(&transfer.book).map(str::to_owned);
@@ -1264,12 +1096,11 @@ impl App {
                 }
                 Err(_) => {
                     let _ = fs::remove_file(&file.path);
-                    self.booksource.message = Some(Msg::BooksourceError);
+                    self.booksource.message_text = tr(Msg::BooksourceError).into();
                     return true;
                 }
             }
         }
-        // Keep the previous edition available to any reader already using it.
         if transfer
             .replaced_id
             .as_deref()
@@ -1282,13 +1113,13 @@ impl App {
             let dir = self.booksource_dir();
             if let Some(path) = entry.path(&dir) {
                 if entry.publish(&dir).is_err() {
-                    self.booksource.message = Some(Msg::BooksourceError);
+                    self.booksource.message_text = tr(Msg::BooksourceError).into();
                     return true;
                 }
                 self.admit_explicit_file(&path);
             }
             if self.scan_task.is_none() {
-                self.booksource.message = Some(Msg::BooksourceError);
+                self.booksource.message_text = tr(Msg::BooksourceError).into();
                 return true;
             }
         }
@@ -1333,37 +1164,12 @@ impl App {
         else {
             return Ok(());
         };
-        if let Some(new_id) = self.booksource_local_id(&entry.book).map(str::to_owned) {
-            self.booksource.updates.remove(&entry.book.source_book_key);
+        if self.booksource_local_id(&entry.book).is_some() {
             if entry.staged.take().is_some() && self.save_booksource_entry(entry).is_err() {
-                self.booksource.message = Some(Msg::BooksourceError);
-            }
-            if let Some(old_id) = self
-                .booksource
-                .transfer
-                .as_ref()
-                .and_then(|t| t.replaced_id.as_ref())
-            {
-                let shelves: Vec<_> = self
-                    .lib
-                    .shelves_for_book(old_id)
-                    .into_iter()
-                    .map(|shelf| {
-                        let mut ids = shelf.book_ids.clone();
-                        for id in &mut ids {
-                            if id == old_id {
-                                id.clone_from(&new_id);
-                            }
-                        }
-                        (shelf.id.clone(), ids)
-                    })
-                    .collect();
-                for (id, books) in shelves {
-                    self.lib.set_shelf_books(&id, books);
-                }
+                self.booksource.message_text = tr(Msg::BooksourceError).into();
             }
         } else {
-            self.booksource.message = Some(Msg::BooksourceError);
+            self.booksource.message_text = tr(Msg::BooksourceError).into();
         }
         self.booksource.transfer = None;
         if self.asleep.is_none()
@@ -1376,15 +1182,39 @@ impl App {
     }
 
     pub(crate) fn poll_booksource(&mut self) -> Result<(), Error> {
+        let mut changed = false;
+
+        // Poll LAN QR import server if Add Source modal is open.
+        let payload = self
+            .booksource
+            .add_source
+            .as_ref()
+            .and_then(|add| add.server.as_ref())
+            .and_then(BookSourceImportServer::try_recv);
+        if let Some(payload) = payload {
+            changed = true;
+            match payload {
+                BookSourceImportPayload::Json(json) => {
+                    let parsed = parse_legado_sources(&json);
+                    self.apply_imported_sources(parsed);
+                }
+                BookSourceImportPayload::Url(url) => {
+                    self.start_import_from_url(url);
+                }
+            }
+        }
+
         let done = self.net.poll_booksource();
-        let mut changed = !done.is_empty();
+        changed |= !done.is_empty();
         for event in done {
             match event {
                 Done::Request(reply) => {
                     self.booksource.busy = false;
                     match reply {
                         Ok(reply) => self.apply_booksource_reply(reply),
-                        Err(_) => self.booksource.apply_request_error(),
+                        Err(err) => {
+                            self.booksource.message_text = err.to_string();
+                        }
                     }
                 }
                 Done::Progress(progress) => {
@@ -1396,13 +1226,13 @@ impl App {
                     if let Some(transfer) = &mut self.booksource.transfer {
                         match result {
                             Ok(file) => transfer.downloaded = Some(file),
-                            Err(_) => {
-                                self.booksource.message =
-                                    Some(if transfer.cancel.load(Ordering::Relaxed) {
-                                        Msg::BooksourceCancelled
+                            Err(err) => {
+                                self.booksource.message_text =
+                                    if transfer.cancel.load(Ordering::Relaxed) {
+                                        tr(Msg::BooksourceCancelled).into()
                                     } else {
-                                        Msg::BooksourceError
-                                    });
+                                        err
+                                    };
                                 self.booksource.transfer = None;
                             }
                         }
@@ -1410,7 +1240,6 @@ impl App {
                 }
             }
         }
-        // Explicit admission uses the userstore, so wait for wake after USB/sleep.
         if self.asleep.is_none() {
             changed |= self.advance_booksource_admission();
             if changed
@@ -1421,474 +1250,5 @@ impl App {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use inkread_core::sync::{HttpRequest, HttpResponse, HttpTransport, TransportError};
-
-    use super::*;
-
-    struct MockTransport {
-        responses: Mutex<VecDeque<Result<HttpResponse, TransportError>>>,
-        requests: Mutex<Vec<HttpRequest>>,
-    }
-
-    impl MockTransport {
-        fn new(responses: Vec<Result<HttpResponse, TransportError>>) -> Self {
-            Self {
-                responses: Mutex::new(responses.into()),
-                requests: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn recorded(&self) -> Vec<HttpRequest> {
-            self.requests.lock().unwrap().clone()
-        }
-    }
-
-    impl HttpTransport for MockTransport {
-        fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
-            self.requests.lock().unwrap().push(req);
-            self.responses
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("unexpected extra request")
-        }
-    }
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "moyue-booksource-test-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn sample_source(url: &str, name: &str, enabled: bool) -> SourceSummary {
-        SourceSummary {
-            source_url: url.into(),
-            source_name: name.into(),
-            source_group: Some("精选".into()),
-            enabled,
-            has_explore: false,
-            explore_categories: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn filter_state_persists_and_reloads_atomically() {
-        let dir = temp_dir("persist");
-        let mut state = State::load(&dir);
-        assert!(state.selected_source_list().is_empty());
-
-        assert!(state.toggle_source("https://a.example"));
-        assert!(state.toggle_source("https://b.example"));
-        assert!(state.is_source_selected("https://a.example"));
-        assert!(state.is_source_selected("https://b.example"));
-        state.save_filter(&dir).unwrap();
-
-        let reloaded = State::load(&dir);
-        assert_eq!(
-            reloaded.selected_source_list(),
-            vec![
-                "https://a.example".to_string(),
-                "https://b.example".to_string()
-            ]
-        );
-
-        assert!(!state.toggle_source("https://a.example"));
-        state.save_filter(&dir).unwrap();
-        let reloaded = State::load(&dir);
-        assert_eq!(
-            reloaded.selected_source_list(),
-            vec!["https://b.example".to_string()]
-        );
-
-        assert!(state.clear_selected_sources());
-        assert!(!state.clear_selected_sources());
-        state.save_filter(&dir).unwrap();
-        let reloaded = State::load(&dir);
-        assert!(reloaded.selected_source_list().is_empty());
-
-        // Corrupt filter file falls back cleanly to empty selection.
-        fs::write(dir.join(FILTER_FILE), b"{not-json").unwrap();
-        let fallback = State::load(&dir);
-        assert!(fallback.selected_source_list().is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn prune_selected_sources_removes_missing_and_disabled_entries() {
-        let mut state = State::default();
-        state.toggle_source("https://keep.example");
-        state.toggle_source("https://disabled.example");
-        state.toggle_source("https://removed.example");
-        state.query = Some(BookQuery::Search("三体".into(), vec![]));
-        state.filter_dirty = false;
-
-        state.sources = vec![
-            sample_source("https://keep.example", "保留源", true),
-            sample_source("https://disabled.example", "禁用源", false),
-        ];
-
-        assert!(state.prune_selected_sources());
-        assert_eq!(
-            state.selected_source_list(),
-            vec!["https://keep.example".to_string()]
-        );
-        assert!(state.filter_dirty);
-        assert!(!state.prune_selected_sources());
-    }
-
-    #[test]
-    fn filter_summary_reflects_empty_single_and_multiple_selections() {
-        let mut state = State {
-            sources: vec![
-                sample_source("https://a.example", "笔趣阁", true),
-                sample_source("https://b.example", "起点源", true),
-            ],
-            ..State::default()
-        };
-
-        assert_eq!(state.filter_summary(), tr(Msg::BooksourceFilterAll));
-
-        state.toggle_source("https://a.example");
-        assert_eq!(
-            state.filter_summary(),
-            tf!(Msg::BooksourceFilterSingle, name = "笔趣阁")
-        );
-
-        state.toggle_source("https://b.example");
-        assert_eq!(
-            state.filter_summary(),
-            tf!(Msg::BooksourceFilterCount, count = 2)
-        );
-
-        state.clear_selected_sources();
-        state.toggle_source("https://unknown.example");
-        assert_eq!(
-            state.filter_summary(),
-            tf!(
-                Msg::BooksourceFilterSingle,
-                name = "https://unknown.example"
-            )
-        );
-    }
-
-    #[test]
-    fn search_request_routes_all_single_and_multi_sources() {
-        let body = br#"{"ok":true,"query":"\u4e09\u4f53","page":1,"has_more":false,"books":[]}"#;
-        let client = BookSourceClient::new(
-            BookSourceConfig::new(
-                "https://me.chen-cn.top:8443/moyue/sources",
-                "0123456789ABCDEF0123456789ABCDEF",
-                Some("tok_test".into()),
-            ),
-            MockTransport::new(vec![
-                Ok(HttpResponse::new(200, body.as_slice())),
-                Ok(HttpResponse::new(200, body.as_slice())),
-                Ok(HttpResponse::new(200, body.as_slice())),
-            ]),
-        );
-
-        let mut state = State::default();
-        let all_reply = request(
-            &client,
-            Request::Books(
-                BookQuery::Search("三体".into(), state.selected_source_list()),
-                1,
-            ),
-        )
-        .unwrap();
-        assert!(
-            matches!(all_reply, Response::Books(BookQuery::Search(_, ref s), 1, _) if s.is_empty())
-        );
-
-        state.toggle_source("https://a.example");
-        let single_reply = request(
-            &client,
-            Request::Books(
-                BookQuery::Search("三体".into(), state.selected_source_list()),
-                1,
-            ),
-        )
-        .unwrap();
-        assert!(matches!(
-            single_reply,
-            Response::Books(BookQuery::Search(_, ref s), 1, _) if s == &vec!["https://a.example".to_string()]
-        ));
-
-        state.toggle_source("https://b.example");
-        let multi_reply = request(
-            &client,
-            Request::Books(
-                BookQuery::Search("三体".into(), state.selected_source_list()),
-                2,
-            ),
-        )
-        .unwrap();
-        assert!(matches!(
-            multi_reply,
-            Response::Books(BookQuery::Search(_, ref s), 2, _)
-                if s == &vec!["https://a.example".to_string(), "https://b.example".to_string()]
-        ));
-
-        let reqs = client.transport().recorded();
-        assert_eq!(reqs.len(), 3);
-        assert_eq!(
-            reqs[0].url,
-            "https://me.chen-cn.top:8443/moyue/sources/api/v1/search?q=%E4%B8%89%E4%BD%93&page=1"
-        );
-        assert_eq!(
-            reqs[1].url,
-            "https://me.chen-cn.top:8443/moyue/sources/api/v1/search?q=%E4%B8%89%E4%BD%93&source_url=https%3A%2F%2Fa.example&page=1"
-        );
-        assert_eq!(
-            reqs[2].url,
-            "https://me.chen-cn.top:8443/moyue/sources/api/v1/search?q=%E4%B8%89%E4%BD%93&source_url=https%3A%2F%2Fa.example&source_url=https%3A%2F%2Fb.example&page=2"
-        );
-    }
-
-    #[test]
-    fn filter_dirty_only_marks_active_search_queries() {
-        let mut state = State::default();
-        state.toggle_source("https://a.example");
-        assert!(!state.filter_dirty);
-
-        state.query = Some(BookQuery::Explore(
-            "https://a.example".into(),
-            "https://a.example/top".into(),
-        ));
-        state.toggle_source("https://b.example");
-        assert!(!state.filter_dirty);
-
-        state.query = Some(BookQuery::Search("三体".into(), vec![]));
-        state.toggle_source("https://b.example");
-        assert!(state.filter_dirty);
-    }
-
-    fn empty_search_response(page: u32, has_more: bool) -> SearchResponse {
-        SearchResponse {
-            ok: true,
-            query: Some("三体".into()),
-            page,
-            has_more,
-            books: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn research_failure_preserves_filter_dirty_and_refresh_retries_new_filter() {
-        let ok_body = br#"{"ok":true,"query":"\u4e09\u4f53","page":1,"has_more":false,"books":[]}"#;
-        let client = BookSourceClient::new(
-            BookSourceConfig::new(
-                "https://me.chen-cn.top:8443/moyue/sources",
-                "0123456789ABCDEF0123456789ABCDEF",
-                Some("tok_test".into()),
-            ),
-            MockTransport::new(vec![
-                Err(TransportError::Timeout),
-                Ok(HttpResponse::new(200, ok_body.as_slice())),
-            ]),
-        );
-
-        let mut state = State::default();
-        state.select_view(View::Results);
-        state.toggle_source("https://a.example");
-        state.query = Some(BookQuery::Search(
-            "三体".into(),
-            vec!["https://a.example".into()],
-        ));
-        state.remote_page = 2;
-        state.remote_more = true;
-        state.filter_dirty = false;
-
-        // Change filter: marks dirty.
-        assert!(state.toggle_source("https://b.example"));
-        assert!(state.filter_dirty);
-
-        // Issuing research must NOT prematurely clear filter_dirty.
-        let research_op = state.research_request().expect("research request");
-        assert!(state.filter_dirty);
-        assert!(matches!(
-            &research_op,
-            Request::Books(BookQuery::Search(q, sources), 1)
-                if q == "三体"
-                    && sources
-                        == &vec![
-                            "https://a.example".to_string(),
-                            "https://b.example".to_string()
-                        ]
-        ));
-
-        // Simulate transport failure.
-        assert!(request(&client, research_op).is_err());
-        state.apply_request_error();
-        assert_eq!(state.message, Some(Msg::BooksourceError));
-        assert!(state.filter_dirty);
-        assert_eq!(
-            state.query,
-            Some(BookQuery::Search(
-                "三体".into(),
-                vec!["https://a.example".into()]
-            ))
-        );
-
-        // Refreshing after failure must still retry with the new filter from page 1.
-        let refresh_op = state.refresh_request();
-        assert!(state.filter_dirty);
-        assert!(matches!(
-            &refresh_op,
-            Request::Books(BookQuery::Search(q, sources), 1)
-                if q == "三体"
-                    && sources
-                        == &vec![
-                            "https://a.example".to_string(),
-                            "https://b.example".to_string()
-                        ]
-        ));
-
-        // Succeeding with the new filter clears filter_dirty.
-        let reply = request(&client, refresh_op).unwrap();
-        let Response::Books(query, page, result) = reply else {
-            panic!("expected Books response");
-        };
-        state.apply_books_response(query, page, result);
-        assert!(!state.filter_dirty);
-        assert_eq!(state.remote_page, 1);
-        assert_eq!(
-            state.query,
-            Some(BookQuery::Search(
-                "三体".into(),
-                vec![
-                    "https://a.example".to_string(),
-                    "https://b.example".to_string()
-                ]
-            ))
-        );
-    }
-
-    #[test]
-    fn books_response_clears_filter_dirty_only_when_sources_match_selection() {
-        let mut state = State::default();
-        state.select_view(View::Results);
-        state.toggle_source("https://a.example");
-        state.query = Some(BookQuery::Search(
-            "三体".into(),
-            vec!["https://a.example".into()],
-        ));
-        state.remote_page = 1;
-        state.filter_dirty = false;
-
-        // Change filter so current selection is [a, b].
-        assert!(state.toggle_source("https://b.example"));
-        assert!(state.filter_dirty);
-
-        // Response carrying old filter [a] must NOT clear filter_dirty.
-        state.apply_books_response(
-            BookQuery::Search("三体".into(), vec!["https://a.example".into()]),
-            2,
-            empty_search_response(2, false),
-        );
-        assert!(state.filter_dirty);
-        assert_eq!(state.remote_page, 2);
-
-        // Response carrying empty filter [] (mismatch) must NOT clear filter_dirty.
-        state.apply_books_response(
-            BookQuery::Search("三体".into(), Vec::new()),
-            1,
-            empty_search_response(1, false),
-        );
-        assert!(state.filter_dirty);
-
-        // Response carrying current filter [a, b] clears filter_dirty.
-        state.apply_books_response(
-            BookQuery::Search(
-                "三体".into(),
-                vec!["https://a.example".into(), "https://b.example".into()],
-            ),
-            1,
-            empty_search_response(1, true),
-        );
-        assert!(!state.filter_dirty);
-        assert_eq!(state.remote_page, 1);
-
-        // Clearing selection marks filter_dirty again; only an all-sources response clears it.
-        assert!(state.clear_selected_sources());
-        assert!(state.filter_dirty);
-        state.apply_books_response(
-            BookQuery::Search("三体".into(), vec!["https://a.example".into()]),
-            1,
-            empty_search_response(1, false),
-        );
-        assert!(state.filter_dirty);
-        state.apply_books_response(
-            BookQuery::Search("三体".into(), Vec::new()),
-            1,
-            empty_search_response(1, false),
-        );
-        assert!(!state.filter_dirty);
-    }
-
-    #[test]
-    fn remote_paging_with_dirty_filter_researches_from_page_one_with_new_sources() {
-        let mut state = State::default();
-        state.select_view(View::Results);
-        state.toggle_source("https://a.example");
-        state.query = Some(BookQuery::Search(
-            "三体".into(),
-            vec!["https://a.example".into()],
-        ));
-        state.remote_page = 2;
-        state.remote_more = true;
-        state.filter_dirty = false;
-
-        // Clean filter: normal prev/next paging keeps the active query.
-        assert!(matches!(
-            state.remote_page_request(false),
-            Some(Request::Books(BookQuery::Search(ref q, ref s), 1))
-                if q == "三体" && s == &vec!["https://a.example".to_string()]
-        ));
-        assert!(matches!(
-            state.remote_page_request(true),
-            Some(Request::Books(BookQuery::Search(ref q, ref s), 3))
-                if q == "三体" && s == &vec!["https://a.example".to_string()]
-        ));
-
-        // Dirty filter: both prev and next re-search from page 1 with the latest selection
-        // and leave filter_dirty true until the new response succeeds.
-        assert!(state.toggle_source("https://b.example"));
-        assert!(state.filter_dirty);
-        for next in [false, true] {
-            assert!(matches!(
-                state.remote_page_request(next),
-                Some(Request::Books(BookQuery::Search(ref q, ref s), 1))
-                    if q == "三体"
-                        && s == &vec![
-                            "https://a.example".to_string(),
-                            "https://b.example".to_string()
-                        ]
-            ));
-            assert!(state.filter_dirty);
-        }
-
-        // Respect page boundaries when paging is unavailable.
-        state.remote_page = 1;
-        state.remote_more = false;
-        assert!(state.remote_page_request(false).is_none());
-        assert!(state.remote_page_request(true).is_none());
     }
 }

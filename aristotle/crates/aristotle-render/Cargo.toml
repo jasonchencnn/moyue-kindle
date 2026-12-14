@@ -17,7 +17,9 @@ default = ["hal"]
 # own HTML engine. Off by default: crengine-ng's sources live in the readest
 # repository's engine/vendor, and Aristotle's Plato fork stays the default
 # engine until the device build picks crengine up.
-crengine = ["dep:inkread-engine", "dep:inkread-platform"]
+crengine = ["dep:inkread-engine", "inkread-engine/crengine", "dep:inkread-platform"]
+# Pure Rust layout for the Kindle book formats.
+moyue-engine = ["dep:moyue-engine", "dep:inkread-engine", "dep:inkread-platform"]
 # The device screen helper (aristotle-hal). The HAL drives the PW4's
 # framebuffer and input, so it only builds on the device; host builds (the
 # `render` command, the tests) turn it off with --no-default-features.
@@ -29,8 +31,9 @@ aristotle-hal = { path = "../aristotle-hal", optional = true }
 aristotle-library = { path = "../aristotle-library" }
 # The readest engine crate, in this repository (engine/, platform/). The
 # engine lays the book out with crengine-ng and hands back the pages.
-inkread-engine = { path = "../../../engine", optional = true, features = ["crengine"] }
+inkread-engine = { path = "../../../engine", optional = true, default-features = false }
 inkread-platform = { path = "../../../platform", optional = true }
+moyue-engine = { path = "../../../moyue-engine", optional = true }
 libc = "0.2"
 # Same version as plato-core, to decode spine hrefs exactly as it does.
 percent-encoding = "2.3.2"
@@ -47,4 +50,5 @@ plato-core = { path = "../../third_party/plato/crates/core" }
 zip = { version = "9.0.3", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
+aristotle-ui = { path = "../aristotle-ui", default-features = false }
 png = "0.18"

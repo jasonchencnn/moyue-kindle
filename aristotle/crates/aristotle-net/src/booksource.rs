@@ -558,6 +558,1103 @@ fn download_epub_at_url(
     result
 }
 
+// ---------------------------------------------------------------------------
+// Local Legado BookSource parser, search, EPUB builder & LAN QR import server
+// ---------------------------------------------------------------------------
+
+fn default_true() -> bool {
+    true
+}
+
+/// Search rules in a Legado-compatible JSON book source.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LegadoSearchRule {
+    pub book_list: String,
+    pub name: String,
+    pub author: String,
+    pub book_url: String,
+    pub cover_url: String,
+    pub last_chapter: String,
+}
+
+/// Book detail rules in a Legado-compatible JSON book source.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LegadoBookInfoRule {
+    pub name: String,
+    pub author: String,
+    pub toc_url: String,
+}
+
+/// Table-of-contents rules in a Legado-compatible JSON book source.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LegadoTocRule {
+    pub chapter_list: String,
+    pub chapter_name: String,
+    pub chapter_url: String,
+}
+
+/// Chapter content rules in a Legado-compatible JSON book source.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LegadoContentRule {
+    pub content: String,
+}
+
+/// A Legado-compatible book source stored locally on the device.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalBookSource {
+    pub book_source_url: String,
+    pub book_source_name: String,
+    pub book_source_group: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub search_url: String,
+    pub rule_search: LegadoSearchRule,
+    pub rule_book_info: LegadoBookInfoRule,
+    pub rule_toc: LegadoTocRule,
+    pub rule_content: LegadoContentRule,
+}
+
+/// Parse one or an array of Legado JSON book sources.
+pub fn parse_legado_sources(raw: &str) -> Result<Vec<LocalBookSource>, String> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err("书源 JSON 内容为空".into());
+    }
+    let parsed: Vec<LocalBookSource> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).map_err(|e| format!("书源 JSON 解析失败: {e}"))?
+    } else if trimmed.starts_with('{') {
+        let single: LocalBookSource =
+            serde_json::from_str(trimmed).map_err(|e| format!("书源 JSON 解析失败: {e}"))?;
+        vec![single]
+    } else {
+        return Err("书源格式无效，请提供 JSON 对象或数组".into());
+    };
+    let valid: Vec<LocalBookSource> = parsed
+        .into_iter()
+        .filter(|s| {
+            s.enabled
+                && !s.book_source_url.trim().is_empty()
+                && !s.book_source_name.trim().is_empty()
+        })
+        .map(|mut s| {
+            s.book_source_url = s.book_source_url.trim().trim_end_matches('/').to_string();
+            s.book_source_name = s.book_source_name.trim().to_string();
+            s
+        })
+        .collect();
+    if valid.is_empty() {
+        return Err("未找到有效且启用的书源".into());
+    }
+    Ok(valid)
+}
+
+/// Fetch and parse Legado JSON book sources from an HTTP(S) URL.
+pub fn fetch_legado_sources_from_url(
+    raw_url: &str,
+    policy: &Policy,
+) -> Result<Vec<LocalBookSource>, String> {
+    let trimmed = raw_url.trim();
+    let url = Url::parse(trimmed).map_err(|e| format!("书源地址无效: {e}"))?;
+    if !crate::endpoint::is_allowed(&url) {
+        return Err("仅支持 HTTPS 或局域网 HTTP 书源地址".into());
+    }
+    let client = Client::shared(
+        policy.clone(),
+        Timeouts {
+            connect: Duration::from_secs(CONNECT_TIMEOUT_SECS),
+            response: Duration::from_secs(RESPONSE_TIMEOUT_SECS),
+            body: Duration::from_secs(BODY_TIMEOUT_SECS),
+        },
+    );
+    let req = Request::get(url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/json, text/plain, */*");
+    let resp = client
+        .send_with_endpoint_policy(&req, MAX_BOOKSOURCE_BODY_BYTES, crate::endpoint::is_allowed)
+        .map_err(|e| format!("获取书源失败: {e}"))?;
+    if resp.status != 200 {
+        return Err(format!("获取书源失败: HTTP {}", resp.status));
+    }
+    let text =
+        String::from_utf8(resp.body).map_err(|_| "书源响应不是有效的 UTF-8 文本".to_string())?;
+    parse_legado_sources(&text)
+}
+
+fn resolve_source_url(base: &str, rel: &str) -> Result<Url, String> {
+    let rel = rel.trim();
+    if rel.starts_with("http://") || rel.starts_with("https://") {
+        return Url::parse(rel).map_err(|e| format!("无效 URL: {e}"));
+    }
+    let base_url = Url::parse(base).map_err(|e| format!("无效书源基址: {e}"))?;
+    let scheme = if base_url.https() { "https" } else { "http" };
+    if rel.starts_with("//") {
+        return Url::parse(&format!("{scheme}:{rel}")).map_err(|e| format!("无效 URL: {e}"));
+    }
+    if rel.starts_with('/') {
+        let mut origin = format!("{scheme}://{}", base_url.host_port());
+        origin.push_str(rel);
+        return Url::parse(&origin).map_err(|e| format!("无效 URL: {e}"));
+    }
+    let base_trimmed = base.trim_end_matches('/');
+    Url::parse(&format!("{base_trimmed}/{rel}")).map_err(|e| format!("无效 URL: {e}"))
+}
+
+fn send_legado_request(
+    base_url: &str,
+    spec: &str,
+    query: Option<&str>,
+    page: u32,
+    policy: &Policy,
+) -> Result<(String, Url), String> {
+    let encoded_query = query
+        .map(inkread_core::cloud::url_encode)
+        .unwrap_or_default();
+    let page_str = page.max(1).to_string();
+    let substituted = spec
+        .replace("{{key}}", &encoded_query)
+        .replace("{{page}}", &page_str);
+
+    let (url_part, opt_part) = if let Some(idx) = substituted.find(",{") {
+        (&substituted[..idx], Some(&substituted[idx + 1..]))
+    } else {
+        (substituted.as_str(), None)
+    };
+    let url = resolve_source_url(base_url, url_part)?;
+    if !crate::endpoint::is_allowed(&url) {
+        return Err("请求地址不被安全策略允许".into());
+    }
+
+    let mut method = Method::Get;
+    let mut body_bytes: Option<Vec<u8>> = None;
+    let mut content_type = "application/x-www-form-urlencoded";
+    if let Some(opt) = opt_part {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(opt) {
+            if v.get("method")
+                .and_then(|m| m.as_str())
+                .is_some_and(|m| m.eq_ignore_ascii_case("POST"))
+            {
+                method = Method::Post;
+            }
+            if let Some(body) = v.get("body").and_then(|b| b.as_str()) {
+                let body = body
+                    .replace("{{key}}", &encoded_query)
+                    .replace("{{page}}", &page_str);
+                if body.trim_start().starts_with('{') {
+                    content_type = "application/json";
+                }
+                body_bytes = Some(body.into_bytes());
+            }
+        }
+    }
+
+    let client = Client::shared(
+        policy.clone(),
+        Timeouts {
+            connect: Duration::from_secs(CONNECT_TIMEOUT_SECS),
+            response: Duration::from_secs(RESPONSE_TIMEOUT_SECS),
+            body: Duration::from_secs(BODY_TIMEOUT_SECS),
+        },
+    );
+    let mut req = Request {
+        method,
+        url: url.clone(),
+        headers: vec![
+            ("User-Agent".into(), USER_AGENT.into()),
+            ("Accept".into(), "text/html, application/json, */*".into()),
+        ],
+        body: body_bytes,
+        credentials: None,
+    };
+    if method == Method::Post {
+        req.headers
+            .push(("Content-Type".into(), content_type.into()));
+    }
+    let resp = client
+        .send_with_endpoint_policy(&req, MAX_BOOKSOURCE_BODY_BYTES, crate::endpoint::is_allowed)
+        .map_err(|e| format!("网络请求失败: {e}"))?;
+    if resp.status >= 400 {
+        return Err(format!("服务器返回 HTTP {}", resp.status));
+    }
+    Ok((String::from_utf8_lossy(&resp.body).into_owned(), url))
+}
+
+fn eval_json_path<'a>(root: &'a serde_json::Value, path: &str) -> Vec<&'a serde_json::Value> {
+    let mut path = path.trim();
+    if path.is_empty() {
+        return vec![root];
+    }
+    if let Some(stripped) = path.strip_prefix("$.") {
+        path = stripped;
+    } else if let Some(stripped) = path.strip_prefix('$') {
+        path = stripped.trim_start_matches('.');
+    }
+    let mut current = vec![root];
+    for seg in path.split('.').filter(|s| !s.is_empty()) {
+        let (key, idx) = if let Some(bracket) = seg.find('[') {
+            let k = &seg[..bracket];
+            let inner = seg[bracket + 1..].trim_end_matches(']');
+            let idx = if inner == "*" {
+                Some(None)
+            } else if let Ok(n) = inner.parse::<usize>() {
+                Some(Some(n))
+            } else {
+                None
+            };
+            (k, idx)
+        } else {
+            (seg, None)
+        };
+        let mut next = Vec::new();
+        for val in current {
+            let target = if key.is_empty() {
+                Some(val)
+            } else {
+                val.get(key)
+            };
+            if let Some(t) = target {
+                match (t, idx) {
+                    (serde_json::Value::Array(arr), Some(None)) => next.extend(arr.iter()),
+                    (serde_json::Value::Array(arr), Some(Some(i))) => {
+                        if let Some(item) = arr.get(i) {
+                            next.push(item);
+                        }
+                    }
+                    (serde_json::Value::Array(arr), None) => next.extend(arr.iter()),
+                    (other, None) => next.push(other),
+                    _ => {}
+                }
+            }
+        }
+        current = next;
+    }
+    current
+}
+
+fn json_val_to_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn strip_html_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut lower_buf = String::new();
+    let mut skip_block: Option<&str> = None;
+    let chars: Vec<char> = html.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '<' {
+            in_tag = true;
+            lower_buf.clear();
+            i += 1;
+            continue;
+        }
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                let tag = lower_buf.trim().to_ascii_lowercase();
+                if skip_block.is_none() {
+                    if tag.starts_with("script") {
+                        skip_block = Some("/script");
+                    } else if tag.starts_with("style") {
+                        skip_block = Some("/style");
+                    } else if (tag == "br"
+                        || tag == "br/"
+                        || tag == "br /"
+                        || tag == "/p"
+                        || tag == "/div"
+                        || tag == "/li")
+                        && !out.ends_with('\n')
+                    {
+                        out.push('\n');
+                    }
+                } else if let Some(end_tag) = skip_block {
+                    if tag.starts_with(end_tag) {
+                        skip_block = None;
+                    }
+                }
+            } else if lower_buf.len() < 32 {
+                lower_buf.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if skip_block.is_none() {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .trim()
+        .to_string()
+}
+
+fn find_matching_tag_blocks<'a>(
+    html: &'a str,
+    tag: &str,
+    attr_key: Option<&str>,
+    attr_val: Option<&str>,
+) -> Vec<&'a str> {
+    let lower = html.to_ascii_lowercase();
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}>");
+    let mut blocks = Vec::new();
+    let mut pos = 0;
+    while let Some(rel_start) = lower[pos..].find(&open_pat) {
+        let start = pos + rel_start;
+        let after_tag = start + open_pat.len();
+        let next_ch = lower.as_bytes().get(after_tag).copied();
+        if !matches!(next_ch, Some(b' ' | b'>' | b'\t' | b'\n' | b'\r' | b'/')) {
+            pos = after_tag;
+            continue;
+        }
+        let Some(rel_gt) = lower[start..].find('>') else {
+            break;
+        };
+        let open_end = start + rel_gt + 1;
+        let open_slice = &html[start..open_end];
+        let attr_match = match (attr_key, attr_val) {
+            (Some(k), Some(v)) => {
+                let open_l = open_slice.to_ascii_lowercase();
+                let k_l = k.to_ascii_lowercase();
+                let v_l = v.to_ascii_lowercase();
+                open_l.contains(&format!("{k_l}=\"{v_l}\""))
+                    || open_l.contains(&format!("{k_l}='{v_l}'"))
+                    || (k_l == "class" && open_l.contains(&v_l))
+            }
+            _ => true,
+        };
+        if !attr_match {
+            pos = open_end;
+            continue;
+        }
+        if open_slice.ends_with("/>") || matches!(tag, "img" | "meta" | "link" | "input") {
+            blocks.push(open_slice);
+            pos = open_end;
+            continue;
+        }
+        // Find matching close tag with nesting depth
+        let mut depth = 1usize;
+        let mut scan = open_end;
+        let mut end = html.len();
+        while scan < lower.len() {
+            let next_open = lower[scan..].find(&open_pat).map(|o| scan + o);
+            let next_close = lower[scan..].find(&close_pat).map(|c| scan + c);
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    let after = o + open_pat.len();
+                    if matches!(
+                        lower.as_bytes().get(after).copied(),
+                        Some(b' ' | b'>' | b'\t' | b'\n' | b'\r')
+                    ) {
+                        depth += 1;
+                    }
+                    scan = after;
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = c + close_pat.len();
+                        break;
+                    }
+                    scan = c + close_pat.len();
+                }
+                _ => break,
+            }
+        }
+        blocks.push(&html[start..end]);
+        pos = end;
+    }
+    blocks
+}
+
+fn extract_attr(open_tag: &str, attr: &str) -> Option<String> {
+    let lower = open_tag.to_ascii_lowercase();
+    let pat_dq = format!("{attr}=\"");
+    if let Some(i) = lower.find(&pat_dq) {
+        let rest = &open_tag[i + pat_dq.len()..];
+        if let Some(end) = rest.find('"') {
+            return Some(rest[..end].trim().to_string());
+        }
+    }
+    let pat_sq = format!("{attr}='");
+    if let Some(i) = lower.find(&pat_sq) {
+        let rest = &open_tag[i + pat_sq.len()..];
+        if let Some(end) = rest.find('\'') {
+            return Some(rest[..end].trim().to_string());
+        }
+    }
+    None
+}
+
+fn eval_html_elements<'a>(html: &'a str, rule: &str) -> Vec<&'a str> {
+    let mut current = vec![html];
+    let rule = rule.split("##").next().unwrap_or(rule).trim();
+    for step in rule.split('@').map(str::trim).filter(|s| !s.is_empty()) {
+        if matches!(step, "text" | "textNodes" | "ownText" | "html" | "all")
+            || step.starts_with("href")
+            || step.starts_with("src")
+            || step.starts_with("data-")
+        {
+            continue;
+        }
+        let mut parts = step.split('.');
+        let head = parts.next().unwrap_or("");
+        let (tag, attr_k, attr_v, idx_str) = match head {
+            "class" => ("div", Some("class"), parts.next(), parts.next()),
+            "id" => ("div", Some("id"), parts.next(), parts.next()),
+            "tag" => (parts.next().unwrap_or("div"), None, None, parts.next()),
+            other => {
+                // CSS shorthand like `div.book` or `div.book.0` or `a.0` or `li`
+                let second = parts.next();
+                let third = parts.next();
+                match (second, third) {
+                    (Some(s), t) if s.parse::<isize>().is_ok() => {
+                        (other, None, None, Some(s).or(t))
+                    }
+                    (Some(cls), t) => (
+                        if other.is_empty() { "div" } else { other },
+                        Some("class"),
+                        Some(cls),
+                        t,
+                    ),
+                    (None, _) => (other, None, None, None),
+                }
+            }
+        };
+        let mut next = Vec::new();
+        for block in current {
+            let mut found = find_matching_tag_blocks(block, tag, attr_k, attr_v);
+            if found.is_empty() && attr_k.is_some() && tag == "div" {
+                // Legado `class.foo` can match any tag, fallback to common containers.
+                for fallback_tag in [
+                    "ul", "ol", "li", "tr", "p", "span", "a", "dd", "dt", "section", "article",
+                    "table", "tbody",
+                ] {
+                    found = find_matching_tag_blocks(block, fallback_tag, attr_k, attr_v);
+                    if !found.is_empty() {
+                        break;
+                    }
+                }
+            }
+            if let Some(idx_s) = idx_str {
+                if let Ok(idx) = idx_s.parse::<isize>() {
+                    let resolved = if idx < 0 {
+                        found.len().checked_sub(idx.unsigned_abs())
+                    } else {
+                        Some(idx as usize)
+                    };
+                    if let Some(item) = resolved.and_then(|i| found.get(i)) {
+                        next.push(*item);
+                    }
+                } else {
+                    next.extend(found);
+                }
+            } else {
+                next.extend(found);
+            }
+        }
+        current = next;
+    }
+    current
+}
+
+fn eval_html_value(html: &str, rule: &str) -> String {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let clean_rule = trimmed.split("##").next().unwrap_or(trimmed).trim();
+    let last_step = clean_rule.rsplit('@').next().unwrap_or("text").trim();
+    let elems = eval_html_elements(html, clean_rule);
+    let Some(first) = elems.first() else {
+        return String::new();
+    };
+    match last_step {
+        "html" | "all" => (*first).to_string(),
+        "href" | "src" | "content" => extract_attr(first, last_step).unwrap_or_default(),
+        s if s.starts_with("data-") => extract_attr(first, s).unwrap_or_default(),
+        _ => strip_html_tags(first),
+    }
+}
+
+/// Search a local Legado book source with `query`.
+pub fn search_legado_source(
+    source: &LocalBookSource,
+    query: &str,
+    page: u32,
+    policy: &Policy,
+) -> Result<inkread_core::booksource::SearchResponse, String> {
+    if source.search_url.trim().is_empty() {
+        return Err(format!("书源「{}」未配置搜索地址", source.book_source_name));
+    }
+    let (body, _) = send_legado_request(
+        &source.book_source_url,
+        &source.search_url,
+        Some(query),
+        page,
+        policy,
+    )?;
+    let trimmed = body.trim();
+    let mut books = Vec::new();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    {
+        let root: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
+        let items = eval_json_path(&root, &source.rule_search.book_list);
+        for item in items {
+            let name = eval_json_path(item, &source.rule_search.name)
+                .first()
+                .map(|v| json_val_to_string(v))
+                .unwrap_or_default();
+            let raw_url = eval_json_path(item, &source.rule_search.book_url)
+                .first()
+                .map(|v| json_val_to_string(v))
+                .unwrap_or_default();
+            if name.is_empty() || raw_url.is_empty() {
+                continue;
+            }
+            let book_url = resolve_source_url(&source.book_source_url, &raw_url)
+                .map(|u| u.to_string())
+                .unwrap_or(raw_url);
+            let author = eval_json_path(item, &source.rule_search.author)
+                .first()
+                .map(|v| json_val_to_string(v))
+                .unwrap_or_default();
+            let latest = eval_json_path(item, &source.rule_search.last_chapter)
+                .first()
+                .map(|v| json_val_to_string(v))
+                .filter(|s| !s.is_empty());
+            books.push(inkread_core::booksource::SearchBook {
+                source_book_key: format!("{}|{}", source.book_source_url, book_url),
+                source_url: source.book_source_url.clone(),
+                source_name: source.book_source_name.clone(),
+                book_url,
+                name,
+                author,
+                cover_url: None,
+                intro: None,
+                latest_chapter: latest,
+                kind: None,
+                word_count: None,
+            });
+        }
+    } else {
+        let blocks = eval_html_elements(&body, &source.rule_search.book_list);
+        for block in blocks {
+            let name = eval_html_value(block, &source.rule_search.name);
+            let raw_url = eval_html_value(block, &source.rule_search.book_url);
+            if name.is_empty() || raw_url.is_empty() {
+                continue;
+            }
+            let book_url = resolve_source_url(&source.book_source_url, &raw_url)
+                .map(|u| u.to_string())
+                .unwrap_or(raw_url);
+            let author = eval_html_value(block, &source.rule_search.author);
+            let latest = {
+                let s = eval_html_value(block, &source.rule_search.last_chapter);
+                (!s.is_empty()).then_some(s)
+            };
+            books.push(inkread_core::booksource::SearchBook {
+                source_book_key: format!("{}|{}", source.book_source_url, book_url),
+                source_url: source.book_source_url.clone(),
+                source_name: source.book_source_name.clone(),
+                book_url,
+                name,
+                author,
+                cover_url: None,
+                intro: None,
+                latest_chapter: latest,
+                kind: None,
+                word_count: None,
+            });
+        }
+    }
+    Ok(inkread_core::booksource::SearchResponse {
+        ok: true,
+        query: Some(query.to_string()),
+        page,
+        has_more: false,
+        books,
+    })
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn write_stored_zip(entries: &[(&str, &[u8])], out: &mut File) -> std::io::Result<()> {
+    let mut central = Vec::new();
+    let mut offset = 0u32;
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+        let name_len = name_bytes.len() as u16;
+        // Local file header
+        let mut local = Vec::with_capacity(30 + name_bytes.len());
+        local.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        local.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        local.extend_from_slice(&0u16.to_le_bytes()); // flags
+        local.extend_from_slice(&0u16.to_le_bytes()); // method 0 = stored
+        local.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        local.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        local.extend_from_slice(&crc.to_le_bytes());
+        local.extend_from_slice(&size.to_le_bytes());
+        local.extend_from_slice(&size.to_le_bytes());
+        local.extend_from_slice(&name_len.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        local.extend_from_slice(name_bytes);
+        out.write_all(&local)?;
+        out.write_all(data)?;
+
+        // Central directory header
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&0u16.to_le_bytes()); // method stored
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+
+        offset = offset
+            .saturating_add(local.len() as u32)
+            .saturating_add(size);
+    }
+    let central_size = central.len() as u32;
+    let count = entries.len() as u16;
+    out.write_all(&central)?;
+    // End of central directory
+    let mut eocd = Vec::with_capacity(22);
+    eocd.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&count.to_le_bytes());
+    eocd.extend_from_slice(&count.to_le_bytes());
+    eocd.extend_from_slice(&central_size.to_le_bytes());
+    eocd.extend_from_slice(&offset.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    out.write_all(&eocd)?;
+    Ok(())
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Download chapters from a local Legado book source and package them into an EPUB file.
+pub fn download_legado_epub(
+    source: &LocalBookSource,
+    book: &inkread_core::booksource::SearchBook,
+    dir: &Path,
+    policy: &Policy,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(DownloadedEpub, usize), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let (info_body, _) =
+        send_legado_request(&source.book_source_url, &book.book_url, None, 1, policy)?;
+    let toc_body = if !source.rule_book_info.toc_url.trim().is_empty() {
+        let toc_url = if info_body.trim_start().starts_with('{') {
+            serde_json::from_str::<serde_json::Value>(&info_body)
+                .ok()
+                .and_then(|v| {
+                    eval_json_path(&v, &source.rule_book_info.toc_url)
+                        .first()
+                        .map(|n| json_val_to_string(n))
+                })
+                .unwrap_or_default()
+        } else {
+            eval_html_value(&info_body, &source.rule_book_info.toc_url)
+        };
+        if !toc_url.is_empty() && toc_url != book.book_url {
+            send_legado_request(&source.book_source_url, &toc_url, None, 1, policy)?.0
+        } else {
+            info_body
+        }
+    } else {
+        info_body
+    };
+
+    let mut chapters: Vec<(String, String)> = Vec::new();
+    if toc_body.trim_start().starts_with('{') || toc_body.trim_start().starts_with('[') {
+        if let Ok(root) = serde_json::from_str::<serde_json::Value>(&toc_body) {
+            for item in eval_json_path(&root, &source.rule_toc.chapter_list) {
+                let title = eval_json_path(item, &source.rule_toc.chapter_name)
+                    .first()
+                    .map(|v| json_val_to_string(v))
+                    .unwrap_or_default();
+                let url = eval_json_path(item, &source.rule_toc.chapter_url)
+                    .first()
+                    .map(|v| json_val_to_string(v))
+                    .unwrap_or_default();
+                if !title.is_empty() && !url.is_empty() {
+                    chapters.push((title, url));
+                }
+            }
+        }
+    } else {
+        for block in eval_html_elements(&toc_body, &source.rule_toc.chapter_list) {
+            let title = eval_html_value(block, &source.rule_toc.chapter_name);
+            let url = eval_html_value(block, &source.rule_toc.chapter_url);
+            if !title.is_empty() && !url.is_empty() {
+                chapters.push((title, url));
+            }
+        }
+    }
+    if chapters.is_empty() {
+        return Err("未解析到章节目录".into());
+    }
+    let total = chapters.len().min(200);
+    let mut rendered_chapters: Vec<(String, String)> = Vec::with_capacity(total);
+    for (idx, (ch_title, ch_url)) in chapters.into_iter().take(total).enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        progress(idx, total);
+        let (ch_body, _) = send_legado_request(&source.book_source_url, &ch_url, None, 1, policy)?;
+        let content_text = if ch_body.trim_start().starts_with('{') {
+            serde_json::from_str::<serde_json::Value>(&ch_body)
+                .ok()
+                .and_then(|v| {
+                    eval_json_path(&v, &source.rule_content.content)
+                        .first()
+                        .map(|n| strip_html_tags(&json_val_to_string(n)))
+                })
+                .unwrap_or_default()
+        } else {
+            eval_html_value(&ch_body, &source.rule_content.content)
+        };
+        let paragraphs: String = content_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| format!("<p>{}</p>", xml_escape(l)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let xhtml = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+             <!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.1//EN\" \"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd\">\n\
+             <html xmlns=\"http://www.w3.org/1999/xhtml\">\n\
+             <head><title>{}</title></head>\n\
+             <body><h1>{}</h1>\n{}\n</body></html>",
+            xml_escape(&ch_title),
+            xml_escape(&ch_title),
+            paragraphs
+        );
+        rendered_chapters.push((ch_title, xhtml));
+    }
+    progress(total, total);
+
+    let container_xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+        <container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">\n\
+        <rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles>\n\
+        </container>";
+    let mut manifest = String::new();
+    let mut spine = String::new();
+    let mut nav_points = String::new();
+    for (i, (title, _)) in rendered_chapters.iter().enumerate() {
+        let id = format!("ch{:04}", i + 1);
+        let href = format!("{id}.xhtml");
+        manifest.push_str(&format!(
+            "<item id=\"{id}\" href=\"{href}\" media-type=\"application/xhtml+xml\"/>\n"
+        ));
+        spine.push_str(&format!("<itemref idref=\"{id}\"/>\n"));
+        nav_points.push_str(&format!(
+            "<navPoint id=\"nav-{}\" playOrder=\"{}\"><navLabel><text>{}</text></navLabel><content src=\"{href}\"/></navPoint>\n",
+            i + 1,
+            i + 1,
+            xml_escape(title)
+        ));
+    }
+    let opf = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <package xmlns=\"http://www.idpf.org/2007/opf\" unique-identifier=\"bookid\" version=\"2.0\">\n\
+         <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n\
+         <dc:title>{}</dc:title>\n\
+         <dc:creator>{}</dc:creator>\n\
+         <dc:language>zh</dc:language>\n\
+         <dc:identifier id=\"bookid\">moyue-booksource</dc:identifier>\n\
+         </metadata>\n\
+         <manifest>\n<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>\n{manifest}</manifest>\n\
+         <spine toc=\"ncx\">\n{spine}</spine>\n</package>",
+        xml_escape(&book.name),
+        xml_escape(&book.author)
+    );
+    let ncx = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\">\n\
+         <head><meta name=\"dtb:uid\" content=\"moyue-booksource\"/></head>\n\
+         <docTitle><text>{}</text></docTitle>\n\
+         <navMap>\n{nav_points}</navMap>\n</ncx>",
+        xml_escape(&book.name)
+    );
+
+    let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(rendered_chapters.len() + 4);
+    owned_entries.push(("mimetype".into(), b"application/epub+zip".to_vec()));
+    owned_entries.push(("META-INF/container.xml".into(), container_xml.to_vec()));
+    owned_entries.push(("OEBPS/content.opf".into(), opf.into_bytes()));
+    owned_entries.push(("OEBPS/toc.ncx".into(), ncx.into_bytes()));
+    for (i, (_, xhtml)) in rendered_chapters.into_iter().enumerate() {
+        owned_entries.push((format!("OEBPS/ch{:04}.xhtml", i + 1), xhtml.into_bytes()));
+    }
+    let refs: Vec<(&str, &[u8])> = owned_entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+
+    let (part, mut file) = create_part(dir).map_err(|e| e.to_string())?;
+    let res = (|| -> Result<DownloadedEpub, String> {
+        write_stored_zip(&refs, &mut file).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+        file.rewind().map_err(|e| e.to_string())?;
+        let book_hash = partial_md5(&mut file).map_err(|e| e.to_string())?;
+        drop(file);
+        let stem = safe_name(&book.name, 120, "booksource-book");
+        let path = publish_epub(&part, dir, &stem, cancel).map_err(|e| e.to_string())?;
+        Ok(DownloadedEpub {
+            path,
+            book_hash,
+            bytes,
+        })
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    res.map(|ep| (ep, total))
+}
+
+/// Payload delivered by the LAN QR BookSource import page.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "lowercase")]
+pub enum BookSourceImportPayload {
+    Json(String),
+    Url(String),
+}
+
+/// Ephemeral LAN HTTP server for scanning a QR code and dragging/dropping a book source JSON or URL.
+pub struct BookSourceImportServer {
+    url: String,
+    rx: std::sync::mpsc::Receiver<BookSourceImportPayload>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    _firewall: crate::transfer::firewall::Firewall,
+}
+
+impl BookSourceImportServer {
+    /// Start listening on the device's Wi-Fi interface (or loopback if unavailable).
+    pub fn start() -> Result<Self, String> {
+        use std::net::{Shutdown, TcpListener};
+        let ip = crate::transfer::local::address_of(crate::transfer::local::WLAN)
+            .unwrap_or(std::net::Ipv4Addr::LOCALHOST);
+        let listener = TcpListener::bind((ip, 8089))
+            .or_else(|_| TcpListener::bind((ip, 0)))
+            .map_err(|e| format!("无法启动局域网导入服务: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("无法获取端口: {e}"))?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("无法设置非阻塞模式: {e}"))?;
+        let mut firewall =
+            crate::transfer::firewall::Firewall::new(port, crate::transfer::local::WLAN);
+        let _ = firewall.open();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let addr_str = format!("http://{ip}:{port}");
+        let handle = std::thread::Builder::new()
+            .name("booksource-import".into())
+            .spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            handle_import_conn(&mut stream, &tx);
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(80));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("无法启动导入线程: {e}"))?;
+        Ok(Self {
+            url: addr_str,
+            rx,
+            stop,
+            handle: Some(handle),
+            _firewall: firewall,
+        })
+    }
+
+    /// URL encoded into the QR code on the Kindle screen.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Non-blocking poll for any submitted JSON or URL payload.
+    pub fn try_recv(&self) -> Option<BookSourceImportPayload> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for BookSourceImportServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn handle_import_conn(
+    stream: &mut std::net::TcpStream,
+    tx: &std::sync::mpsc::Sender<BookSourceImportPayload>,
+) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+                if buf.len() > 16 * 1024 {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let first_line = head.lines().next().unwrap_or("");
+    let is_post = first_line.starts_with("POST ");
+    if !is_post {
+        let html = BOOKSOURCE_IMPORT_HTML;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+    let content_len: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap_or(0)
+        .min(4 * 1024 * 1024);
+    while buf.len() - header_end < content_len {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let body = &buf[header_end..buf.len().min(header_end + content_len)];
+    let (status, msg) = match serde_json::from_slice::<BookSourceImportPayload>(body) {
+        Ok(payload) => {
+            let _ = tx.send(payload);
+            ("200 OK", "已发送到墨阅 Kindle，请查看设备屏幕")
+        }
+        Err(_) => ("400 Bad Request", "无效的提交格式"),
+    };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        msg.len(),
+        msg
+    );
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+const BOOKSOURCE_IMPORT_HTML: &str = r#"<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>墨阅云书源导入</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:520px;margin:24px auto;padding:0 16px;color:#111}
+h2{margin:0 0 12px}
+#drop{border:2px dashed #444;border-radius:12px;padding:28px 16px;text-align:center;margin-bottom:16px;cursor:pointer}
+textarea,input[type=url]{width:100%;box-sizing:border-box;padding:10px;border:1px solid #888;border-radius:8px;font-size:14px;margin:6px 0 12px}
+button{width:100%;padding:12px;background:#111;color:#fff;border:0;border-radius:10px;font-size:16px;cursor:pointer}
+#msg{margin-top:12px;font-weight:600}
+</style></head><body>
+<h2>墨阅云书源导入</h2>
+<div id="drop">拖入书源 .json 文件，或点击选择文件<input id="file" type="file" accept=".json,application/json" style="display:none"></div>
+<label>或粘贴书源 JSON：</label>
+<textarea id="json" rows="6" placeholder='[{"bookSourceName":"...","bookSourceUrl":"https://..."}]'></textarea>
+<button onclick="send('json',document.getElementById('json').value)">导入 JSON 书源</button>
+<hr style="margin:18px 0">
+<label>或填写在线书源地址 (URL)：</label>
+<input id="url" type="url" placeholder="https://example.com/booksource.json">
+<button onclick="send('url',document.getElementById('url').value)">导入在线书源</button>
+<div id="msg"></div>
+<script>
+const d=document.getElementById('drop'),f=document.getElementById('file'),m=document.getElementById('msg');
+d.onclick=()=>f.click();
+d.ondragover=e=>{e.preventDefault();d.style.background='#eee'};
+d.ondragleave=()=>{d.style.background=''};
+d.ondrop=e=>{e.preventDefault();d.style.background='';if(e.dataTransfer.files[0])readFile(e.dataTransfer.files[0])};
+f.onchange=()=>{if(f.files[0])readFile(f.files[0])};
+function readFile(file){const r=new FileReader();r.onload=()=>{document.getElementById('json').value=r.result;send('json',r.result)};r.readAsText(file)}
+async function send(kind,value){if(!value.trim()){m.textContent='内容不能为空';return}const res=await fetch('/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind,value})});m.textContent=await res.text()}
+</script></body></html>"#;
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -1224,6 +2321,131 @@ mod tests {
         assert_eq!(
             map_http_error(HttpError::Cancelled),
             TransportError::Other("cancelled".into())
+        );
+    }
+
+    #[test]
+    fn legado_parse_search_and_epub_download_roundtrip() {
+        let server = Server::start(|req| {
+            match req.path.as_str() {
+            "/search?q=%E4%B8%89%E4%BD%93&p=1" => Reply::typed(
+                200,
+                "text/html; charset=utf-8",
+                r#"<html><body>
+                    <div class="book">
+                        <a class="name" href="/book/1">三体</a>
+                        <span class="author">刘慈欣</span>
+                        <span class="last">第一章</span>
+                    </div>
+                </body></html>"#
+                    .as_bytes(),
+            ),
+            "/book/1" => Reply::typed(
+                200,
+                "text/html; charset=utf-8",
+                r#"<html><body>
+                    <ul id="toc">
+                        <li><a href="/ch/1">第一章 科学边界</a></li>
+                        <li><a href="/ch/2">第二章 台球</a></li>
+                    </ul>
+                </body></html>"#
+                    .as_bytes(),
+            ),
+            "/ch/1" => Reply::typed(
+                200,
+                "text/html; charset=utf-8",
+                r#"<html><body><div id="content"><p>第一段内容</p><p>第二段内容</p></div></body></html>"#
+                    .as_bytes(),
+            ),
+            "/ch/2" => Reply::typed(
+                200,
+                "text/html; charset=utf-8",
+                r#"<html><body><div id="content"><p>第二章正文</p></div></body></html>"#
+                    .as_bytes(),
+            ),
+            _ => Reply::text(404, "not found"),
+        }
+        });
+
+        let base = server
+            .url("/")
+            .to_string()
+            .trim_end_matches('/')
+            .to_string();
+        let json = format!(
+            r#"[{{
+                "bookSourceName": "测试书源",
+                "bookSourceUrl": "{base}",
+                "bookSourceGroup": "小说",
+                "enabled": true,
+                "searchUrl": "/search?q={{{{key}}}}&p={{{{page}}}}",
+                "ruleSearch": {{
+                    "bookList": "div.book",
+                    "name": "a.name@text",
+                    "author": "span.author@text",
+                    "bookUrl": "a.name@href",
+                    "lastChapter": "span.last@text"
+                }},
+                "ruleToc": {{
+                    "chapterList": "id.toc@tag.li",
+                    "chapterName": "tag.a@text",
+                    "chapterUrl": "tag.a@href"
+                }},
+                "ruleContent": {{
+                    "content": "id.content@html"
+                }}
+            }}]"#
+        );
+        let sources = parse_legado_sources(&json).unwrap();
+        assert_eq!(sources.len(), 1);
+        let src = &sources[0];
+
+        let res = search_legado_source(src, "三体", 1, &Policy::open()).unwrap();
+        assert_eq!(res.books.len(), 1);
+        assert_eq!(res.books[0].name, "三体");
+        assert_eq!(res.books[0].author, "刘慈欣");
+        assert_eq!(res.books[0].latest_chapter.as_deref(), Some("第一章"));
+
+        let dir = testdir("legado-epub");
+        let cancel = AtomicBool::new(false);
+        let (ep, chapters) = download_legado_epub(
+            src,
+            &res.books[0],
+            &dir,
+            &Policy::open(),
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(chapters, 2);
+        assert!(ep.path.is_file());
+        assert!(ep.bytes > 100);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_server_receives_posted_json() {
+        let srv = BookSourceImportServer::start().unwrap();
+        let url = Url::parse(&format!("{}/import", srv.url())).unwrap();
+        let client = Client::shared(
+            Policy::open(),
+            Timeouts {
+                connect: Duration::from_secs(2),
+                response: Duration::from_secs(2),
+                body: Duration::from_secs(2),
+            },
+        );
+        let payload = br#"{"kind":"url","value":"https://example.com/sources.json"}"#;
+        let req = Request::post(url, payload.to_vec()).header("Content-Type", "application/json");
+        let resp = client
+            .send_with_endpoint_policy(&req, 4096, crate::endpoint::is_allowed)
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            srv.try_recv(),
+            Some(BookSourceImportPayload::Url(
+                "https://example.com/sources.json".into()
+            ))
         );
     }
 }

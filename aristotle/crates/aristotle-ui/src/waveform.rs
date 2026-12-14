@@ -72,6 +72,25 @@ impl Waveform {
             self
         }
     }
+
+    /// Whether this waveform flashes the panel (full black/white inversion).
+    pub fn is_flashing(self) -> bool {
+        matches!(self, Waveform::GC16)
+    }
+
+    /// Whether this waveform is a fast non-flashing partial update (`A2` or `DU`).
+    pub fn is_partial_fast(self) -> bool {
+        matches!(self, Waveform::A2 | Waveform::DU)
+    }
+
+    /// Non-flashing partial waveform for IME local updates (input box / candidate bar).
+    pub fn for_ime_partial(bilevel: bool) -> Self {
+        if bilevel {
+            Waveform::DU
+        } else {
+            Waveform::GL16
+        }
+    }
 }
 
 #[cfg(test)]

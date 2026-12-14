@@ -38,8 +38,13 @@ const SLEEP_WAIT: Duration = Duration::from_secs(5);
 const PING_TOUCHED: Duration = Duration::from_secs(60);
 /// ... and at least this often while awake (T1 is 600 s on our unit).
 const PING_ALWAYS: Duration = Duration::from_secs(300);
-/// How often the framework's KAF source is checked (FIX-108).
-const KAF_CHECK: Duration = Duration::from_secs(2);
+/// How often the framework's KAF source is checked during startup takeover (FIX-108).
+const KAF_CHECK_STARTUP: Duration = Duration::from_secs(2);
+/// After the startup takeover window (or once the shim has taken over),
+/// check at this steady interval while awake (aligned with `PING_ALWAYS`).
+const KAF_CHECK_STEADY: Duration = Duration::from_secs(300);
+/// Startup window during which the stock framework may still be shutting down.
+const KAF_STARTUP_WINDOW: Duration = Duration::from_secs(30);
 
 /// The next check for the framework's KAF source.
 ///
@@ -48,26 +53,50 @@ const KAF_CHECK: Duration = Duration::from_secs(2);
 /// kills it ten to thirteen seconds after the app starts, and then nothing
 /// answers any more, so powerd ignores the button (FIX-108). The check
 /// starts the shim that takes the answer over.
+///
+/// To avoid waking the CPU every 2 seconds for the entire reading session,
+/// the check backs off to [`KAF_CHECK_STEADY`] once the shim has taken over
+/// or after [`KAF_STARTUP_WINDOW`] elapses.
 #[derive(Debug)]
 struct KafCheck {
+    /// When the check was initialized.
+    started_at: Instant,
+    /// Whether the KAF shim has already taken over.
+    taken_over: bool,
     /// When the next check is due.
     at: Instant,
 }
 
 impl KafCheck {
-    /// The first check is due one interval from now.
+    /// The first check is due one startup interval from now.
     fn new(now: Instant) -> Self {
         Self {
-            at: now + KAF_CHECK,
+            started_at: now,
+            taken_over: false,
+            at: now + KAF_CHECK_STARTUP,
         }
     }
 
-    /// Whether the check is due now, and when the next one is.
+    fn interval(&self, now: Instant) -> Duration {
+        if self.taken_over || now.duration_since(self.started_at) >= KAF_STARTUP_WINDOW {
+            KAF_CHECK_STEADY
+        } else {
+            KAF_CHECK_STARTUP
+        }
+    }
+
+    /// Record that the KAF shim took over and switch to the steady interval.
+    fn mark_taken_over(&mut self, now: Instant) {
+        self.taken_over = true;
+        self.at = now + KAF_CHECK_STEADY;
+    }
+
+    /// Whether the check is due now, and advance the next deadline.
     fn due(&mut self, now: Instant) -> bool {
         if now < self.at {
             return false;
         }
-        self.at = now + KAF_CHECK;
+        self.at = now + self.interval(now);
         true
     }
 }
@@ -249,6 +278,11 @@ impl Sleep {
         self.resync_sent = false;
         self.powerd_asleep = by_powerd;
         self.asked_at = None;
+        // Ensure the KAF shim is alive once before suspend so the power button
+        // wakes the device cleanly without periodic timer wakeups while asleep.
+        if self.managed() {
+            self.ensure_kaf(Instant::now());
+        }
     }
 
     /// powerd went to its screensaver over one of ours: it may suspend now.
@@ -307,13 +341,13 @@ impl Sleep {
             return Action::None;
         }
         // The framework's KAF source: without it powerd ignores the power
-        // button (FIX-108). The check runs while the app sleeps too: the
-        // source has to be there when the device comes back.
-        if self.kaf.due(now) {
-            self.ensure_kaf();
-        }
+        // button (FIX-108). While asleep we do not wake on a timer; `asleep()`
+        // ensures KAF once before suspend.
         if asleep {
             return Action::None;
+        }
+        if self.kaf.due(now) {
+            self.ensure_kaf(now);
         }
         if self
             .asked_at
@@ -344,15 +378,10 @@ impl Sleep {
 
     /// The next time [`tick`](Self::tick) has work.
     pub fn deadline(&self, asleep: bool) -> Option<Instant> {
-        if !self.managed() {
+        if !self.managed() || asleep {
             return None;
         }
-        // The KAF source is checked while the app sleeps too: the power button
-        // has to work when the device comes back.
         let kaf = self.kaf.at;
-        if asleep {
-            return Some(kaf);
-        }
         let ping = self.last_ping
             + if self.touched {
                 PING_TOUCHED
@@ -375,12 +404,15 @@ impl Sleep {
     /// The original framework answers until it stops, a few seconds after a
     /// takeover; the shim takes the answer over then, and takes it back if
     /// it dies (FIX-108).
-    fn ensure_kaf(&mut self) {
+    fn ensure_kaf(&mut self, now: Instant) {
         let Some(screensaver) = self.screensaver.as_mut() else {
             return;
         };
         match screensaver.ensure_framework() {
-            Ok(true) => perf!("sleep: the KAF shim took over for the framework"),
+            Ok(true) => {
+                self.kaf.mark_taken_over(now);
+                perf!("sleep: the KAF shim took over for the framework");
+            }
             Ok(false) => {}
             Err(error) => eprintln!("aristotle: the KAF shim: {error}"),
         }
@@ -419,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn the_kaf_check_waits_two_seconds() {
+    fn the_kaf_check_waits_two_seconds_then_backs_off() {
         let start = Instant::now();
         let mut check = KafCheck::new(start);
         assert!(!check.due(start));
@@ -428,5 +460,20 @@ mod tests {
         // Not again right away: the loop does not wake up for it more often.
         assert!(!check.due(start + Duration::from_secs(2)));
         assert!(check.due(start + Duration::from_secs(4)));
+        // Once the shim takes over, it backs off to the steady 5-minute interval.
+        check.mark_taken_over(start + Duration::from_secs(4));
+        assert!(!check.due(start + Duration::from_secs(60)));
+        assert!(check.due(start + Duration::from_secs(304)));
+    }
+
+    #[test]
+    fn kaf_check_backs_off_after_startup_window_even_without_takeover() {
+        let start = Instant::now();
+        let mut check = KafCheck::new(start);
+        let after_window = start + KAF_STARTUP_WINDOW;
+        assert!(check.due(after_window));
+        // Next check should be KAF_CHECK_STEADY (300s) later, not 2s.
+        assert!(!check.due(after_window + Duration::from_secs(60)));
+        assert!(check.due(after_window + KAF_CHECK_STEADY));
     }
 }

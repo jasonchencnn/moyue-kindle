@@ -603,7 +603,7 @@ impl ScanUi {
         // as the populated library shelf so a new or wiped device can directly
         // enter Readest, WeRead or Nutstore without first scanning local files.
         let mut parts = vec![status, header];
-        if matches!(screen.state, ScanState::Empty) && channels.count() > 0 {
+        if matches!(screen.state, ScanState::Empty) && (channels.count() > 0 || channels.moyue()) {
             let seg_box = segment_control_channels(
                 &mut t,
                 s,

@@ -25,7 +25,7 @@ use std::path::Path;
 use percent_encoding::percent_decode_str;
 use plato_core::anyhow::{format_err, Context, Error};
 use plato_core::document::html::xml::XmlParser;
-use plato_core::helpers::decode_entities;
+use plato_core::helpers::{decode_entities, Normalize};
 use zip::ZipArchive;
 
 /// The sizes of an EPUB's spine items, in the order and with the sizes
@@ -78,10 +78,11 @@ impl Spine {
             };
             let href = decode_entities(href);
             let href = percent_decode_str(&href).decode_utf8_lossy();
-            let path = parent.join::<&str>(href.as_ref());
+            let path = parent.join::<&str>(href.as_ref()).normalize();
             let Some(name) = path.to_str() else {
                 continue;
             };
+            let name = name.trim_start_matches("./");
             if let Some(size) = zip.by_name(name).ok().map(|f| f.size() as usize) {
                 sizes.push(size);
                 paths.push(name.to_string());

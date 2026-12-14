@@ -1150,6 +1150,11 @@ impl Tree {
                 return;
             };
             p.clip = clip;
+        } else if matches!(n.kind, Kind::Pages { .. }) {
+            let Some(clip) = p.clip.intersect(&r) else {
+                return;
+            };
+            p.clip = clip;
         }
         let radius = n.border.map_or(0.0, |b| b.radius as f32);
         let top_only = n.border.is_some_and(|b| b.top_only);

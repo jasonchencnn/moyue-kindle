@@ -130,7 +130,7 @@ pub fn validate_page_size(size: (u32, u32)) -> Result<()> {
 }
 
 /// 页面四边的页边距，单位是设备像素。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Margins {
     /// 左边距。
     pub left: u32,
@@ -162,7 +162,7 @@ impl Margins {
 }
 
 /// 排版参数。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LayoutSettings {
     /// 正文字号，单位是设备像素。
     pub font_size_px: u32,
@@ -224,6 +224,10 @@ pub struct LayoutSettings {
     pub dpi: u32,
     /// 用户自定义样式或额外 CSS 规则（注入在默认样式之后）。
     pub user_css: Option<String>,
+    /// 黑白强化模式：开启后所有文本字形忽略浅色/彩色 CSS 颜色，统一强制以纯黑高对比度渲染，
+    /// 解决彩色电子书浅色字在墨水屏发虚的问题。默认关闭（`false`）。
+    #[serde(default)]
+    pub force_bw_text: bool,
 }
 
 impl Default for LayoutSettings {
@@ -241,6 +245,7 @@ impl Default for LayoutSettings {
             font_weight: DEFAULT_FONT_WEIGHT,
             dpi: DEFAULT_DPI,
             user_css: None,
+            force_bw_text: false,
         }
     }
 }
@@ -482,5 +487,17 @@ mod tests {
         };
         let err = invalid.validate().unwrap_err();
         assert!(err.to_string().contains("NUL"));
+    }
+
+    #[test]
+    fn force_bw_text_defaults_to_false_and_validates() {
+        let default = LayoutSettings::default();
+        assert!(!default.force_bw_text);
+        let enabled = LayoutSettings {
+            force_bw_text: true,
+            ..LayoutSettings::default()
+        };
+        assert!(enabled.force_bw_text);
+        assert!(enabled.validate().is_ok());
     }
 }

@@ -1,0 +1,19 @@
+[package]
+name = "moyue-engine-compare"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace]
+resolver = "2"
+
+[features]
+default = ["rust"]
+rust = ["dep:moyue-engine"]
+crengine = ["inkread-engine/crengine"]
+
+[dependencies]
+inkread-engine = { path = "../../engine", default-features = false }
+inkread-platform = { path = "../../platform" }
+moyue-engine = { path = "..", optional = true }

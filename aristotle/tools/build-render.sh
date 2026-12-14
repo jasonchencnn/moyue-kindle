@@ -19,10 +19,8 @@
 #   device  armv7-unknown-linux-musleabihf, for the PW4 (default)
 #   host    x86_64-unknown-linux-musl, for preview PNGs on the PC
 #
-# The engine the EPUBs are laid out with: ENGINE=crengine (the device
-# build's default) links crengine-ng and its libraries statically into the
-# binaries; ENGINE=plato leaves them out. The reader picks the engine at
-# runtime (ARISTOTLE_EPUB_ENGINE=plato), so both are in the package.
+# ENGINE=moyue-engine (default) uses the Rust book engine. Legacy builds
+# can explicitly select ENGINE=crengine or ENGINE=plato.
 #
 # Needs the static C libraries of a tools/build-plato.sh run for the same
 # target: PLATO_BUILD (default $ARISTOTLE_CACHE/plato-build/main for device,
@@ -44,17 +42,10 @@ case $WHAT in
     host) TARGET=x86_64-unknown-linux-musl PFX=x86_64 DEFAULT_BUILD=host-x86_64 ;;
     *) echo "usage: $0 [device|host]" >&2; exit 1 ;;
 esac
-# The engine: Plato's own, or crengine-ng (ADR-011). The device package
-# ships crengine-ng; the host build cannot link it yet, it would need an
-# x86_64-musl sysroot of its own (docs/tasks/BUILD-002/notes.md).
-ENGINE=${ENGINE-}
-case $WHAT in
-    device) ENGINE=${ENGINE:-crengine} ;;
-    host) ENGINE=${ENGINE:-plato} ;;
-esac
+ENGINE=${ENGINE:-moyue-engine}
 case $ENGINE in
-    plato|crengine) ;;
-    *) echo "ENGINE must be plato or crengine" >&2; exit 1 ;;
+    plato|crengine|moyue-engine) ;;
+    *) echo "ENGINE must be plato, crengine or moyue-engine" >&2; exit 1 ;;
 esac
 ENGINE_ROOT=$(cd "$REPO/.." && pwd)
 # The reader app opens the book on a worker thread, so the engine's
@@ -75,8 +66,8 @@ if [ -z "$APP_ENGINE" ]; then
     fi
 fi
 case $APP_ENGINE in
-    plato|crengine) ;;
-    *) echo "APP_ENGINE must be plato or crengine" >&2; exit 1 ;;
+    plato|crengine|moyue-engine) ;;
+    *) echo "APP_ENGINE must be plato, crengine or moyue-engine" >&2; exit 1 ;;
 esac
 B=${PLATO_BUILD:-$ARISTOTLE_CACHE/plato-build/$DEFAULT_BUILD}
 OUT=${OUT:-$ARISTOTLE_CACHE/render/$WHAT}
@@ -105,9 +96,9 @@ fi
 # so the sysroot is built once, not once per script.
 ENGINE_SRC=""
 CRENGINE_DIR=""
-if [ "$ENGINE" = crengine ]; then
+if [ "$ENGINE" = crengine ] || [ "$APP_ENGINE" = crengine ]; then
     if [ "$WHAT" != device ]; then
-        echo "ENGINE=crengine needs the armv7 cross sysroot; the $WHAT build has none" >&2
+        echo "crengine needs the armv7 cross sysroot; the $WHAT build has none" >&2
         echo "see docs/tasks/BUILD-002/notes.md" >&2
         exit 1
     fi
@@ -152,11 +143,17 @@ APP_FEATURES=${APP_FEATURES-tls}
 # lays the EPUBs out with crengine-ng instead of Plato's engine; it comes
 # with the engine's own C libraries, which the sysroot above provides.
 RENDER_FEATURES=${RENDER_FEATURES-}
-[ "$ENGINE" = crengine ] && RENDER_FEATURES="crengine${RENDER_FEATURES:+,$RENDER_FEATURES}"
+case $ENGINE in
+    crengine) RENDER_FEATURES="crengine${RENDER_FEATURES:+,$RENDER_FEATURES}" ;;
+    moyue-engine) RENDER_FEATURES="moyue-engine${RENDER_FEATURES:+,$RENDER_FEATURES}" ;;
+esac
 # The app's own features: the crengine feature of the app crate turns the
 # renderer's on as well.
 APP_FEATURE_LIST=$APP_FEATURES
-[ "$APP_ENGINE" = crengine ] && APP_FEATURE_LIST="crengine${APP_FEATURE_LIST:+,$APP_FEATURE_LIST}"
+case $APP_ENGINE in
+    crengine) APP_FEATURE_LIST="crengine${APP_FEATURE_LIST:+,$APP_FEATURE_LIST}" ;;
+    moyue-engine) APP_FEATURE_LIST="moyue-engine${APP_FEATURE_LIST:+,$APP_FEATURE_LIST}" ;;
+esac
 
 # cargo PACKAGES FEATURES: one build of the given packages with the given
 # features. The features are pkg/feature, one list for both crates.
@@ -377,7 +374,7 @@ DJVU_LINKED=0
 # The engine's libraries (crengine-ng and the four it needs) only have
 # notices when the build links them; ENGINE_SRC and CRENGINE_DIR are empty
 # otherwise.
-PYTHONPATH="$DL/$FONTTOOLS" APP_FEATURES="$APP_FEATURES" python3 "$REPO/tools/bundle-licenses.py" \
+PYTHONPATH="$DL/$FONTTOOLS" CARGO_FEATURES="${render_feats}${render_feats:+${app_feats:+,}}${app_feats}" python3 "$REPO/tools/bundle-licenses.py" \
     "$OUT" "$REPO" "$B/plato" "$TARGET" "$TOOLS/zig" "$DL/$HYPH_DL" "$DJVU_LINKED" \
     "$ENGINE_SRC" "$CRENGINE_DIR"
 
@@ -407,13 +404,16 @@ bundle_tar() {
 #   ssh kindle 'tar -xzf - -C /mnt/us' < "$ARISTOTLE_CACHE/render/aristotle-device.tar.gz"
 if [ "$WHAT" = device ]; then
     BUNDLE=${BUNDLE:-$ARISTOTLE_CACHE/render/aristotle-render-device.tar.gz}
+    mkdir -p "$(dirname "$BUNDLE")"
     bundle_tar "$BUNDLE.part" ./aristotle-render ./data ./licenses ./SOURCE.txt
     mv -f "$BUNDLE.part" "$BUNDLE"
     APP_BUNDLE=${APP_BUNDLE:-$ARISTOTLE_CACHE/render/aristotle-device.tar.gz}
+    mkdir -p "$(dirname "$APP_BUNDLE")"
+    printf '%s\n' "$APP_ENGINE" > "$OUT/RENDER-ENGINE"
     cp "$REPO/device/app/run-aristotle.sh" "$REPO/device/app/takeover.sh" "$REPO/device/app/open-kual.sh" \
         "$REPO/device/extension/guard.sh" "$OUT/"
     bundle_tar "$APP_BUNDLE.part" ./aristotle ./data ./run-aristotle.sh ./takeover.sh \
-        ./open-kual.sh ./guard.sh ./licenses ./SOURCE.txt
+        ./open-kual.sh ./guard.sh ./licenses ./SOURCE.txt ./RENDER-ENGINE
     mv -f "$APP_BUNDLE.part" "$APP_BUNDLE"
     ls -l "$BUNDLE" "$APP_BUNDLE"
 fi

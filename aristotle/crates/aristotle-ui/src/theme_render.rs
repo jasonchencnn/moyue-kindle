@@ -510,6 +510,7 @@ impl PreparedTheme {
                     stats: None,
                     quote: home::quotes::QUOTES.first(),
                     pet: false,
+                    pet_kind: home::pet::PetKind::FishingCat,
                 };
                 let (tree, _) = home::HomeUi::build_with_theme(
                     text,
@@ -1716,6 +1717,7 @@ mod tests {
             stats: None,
             quote: None,
             pet: false,
+            pet_kind: home::pet::PetKind::FishingCat,
         };
         let size = crate::geom::Size::new(600, 800);
         let (mut native, _) = home::HomeUi::build_for_size(&mut text, &styles, &view, size);

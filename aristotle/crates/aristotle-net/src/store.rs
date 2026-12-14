@@ -33,6 +33,7 @@ use crate::url::Url;
 pub const FILE: &str = "accounts.json";
 /// Allowlist tags (`# aristotle:<feature>`).
 pub const SYNC_FEATURE: &str = "sync";
+const MOYUE_FEATURE: &str = "moyue-cloud";
 pub const READEST_FEATURE: &str = "readest";
 pub const OPDS_FEATURE: &str = "opds";
 pub const JIANGUOYUN_FEATURE: &str = "jianguoyun";
@@ -475,6 +476,9 @@ pub struct Accounts {
     pub sync: Option<SyncSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readest: Option<ReadestSettings>,
+    /// The independent Moyue Cloud account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moyue_cloud: Option<ReadestSettings>,
     /// The Jianguoyun (Nutstore) account, when the reader set one up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jianguoyun: Option<JianguoyunSettings>,
@@ -801,6 +805,9 @@ impl Accounts {
         // The Nutstore endpoint is registered only once the reader set the
         // account up; the login page asks for `jianguoyun_allow_entries`
         // before that, so a fresh `scoped` device can reach the official host.
+        if self.moyue_cloud.is_some() {
+            out.extend(Self::moyue_allow_entries());
+        }
         if self.jianguoyun.is_some() {
             out.extend(self.jianguoyun_allow_entries());
         }
@@ -813,6 +820,34 @@ impl Accounts {
             }
         }
         out
+    }
+
+    /// The Moyue Cloud host, also allowed immediately before account login.
+    pub fn moyue_allow_entries() -> BTreeSet<(String, &'static str)> {
+        Url::parse(&crate::moyue::origin())
+            .ok()
+            .filter(crate::endpoint::is_allowed)
+            .and_then(|url| entry_for(&url))
+            .map(|entry| (entry, MOYUE_FEATURE))
+            .into_iter()
+            .collect()
+    }
+
+    /// Sign the reader out of Moyue Cloud.
+    ///
+    /// The account goes — its email, refresh token, access token, sync
+    /// cursors and pending pushes — and so does the session every request
+    /// shares, so a request in flight cannot keep using the old token. The
+    /// caller saves the settings ([`Accounts::save`]); a saved file with no
+    /// `moyue_cloud` holds no credential of that account.
+    ///
+    /// Only the primary account is touched: the Readest and Nutstore
+    /// accounts, the endpoints and the device ID stay as they are.
+    ///
+    /// Returns `true` when an account was signed in.
+    pub fn sign_out_moyue(&mut self, session: &inkread_core::sync::SessionStore) -> bool {
+        session.set_session(None);
+        self.moyue_cloud.take().is_some()
     }
 
     /// The allowlist entries Readest needs: the configured endpoints, or the
@@ -1334,6 +1369,78 @@ mod tests {
         assert!(a
             .allow_entries()
             .contains(&("192.168.15.201:17200".to_string(), SYNC_FEATURE)));
+    }
+
+    /// Signing out of Moyue Cloud forgets the account's email and refresh
+    /// token in memory and on disk, clears the shared session, and leaves
+    /// the other accounts alone.
+    #[test]
+    fn signing_out_of_moyue_cloud_clears_the_credentials_and_the_session() {
+        let dir = testdir("moyue-sign-out");
+        let readest_session = inkread_core::sync::Session::new(
+            "readest-access",
+            "readest-refresh",
+            1_900_000_000_000,
+        );
+        let moyue_session =
+            inkread_core::sync::Session::new("moyue-access", "moyue-refresh", 1_900_000_000_000);
+        let mut a = Accounts {
+            readest: Some(ReadestSettings::after_login(
+                "readest@example.com",
+                &readest_session,
+                None,
+            )),
+            moyue_cloud: Some(ReadestSettings::after_login(
+                "reader@example.com",
+                &moyue_session,
+                None,
+            )),
+            ..Accounts::default()
+        };
+        a.save(&dir).unwrap();
+        let raw = fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(raw.contains("moyue-refresh"), "the account was not saved");
+
+        let store = inkread_core::sync::SessionStore::with_session(Some(moyue_session.clone()));
+        assert_eq!(
+            store.current().map(|s| s.access_token),
+            Some("moyue-access".into())
+        );
+        assert!(a.sign_out_moyue(&store), "an account was signed in");
+
+        // The session is gone: no request can borrow the old token.
+        assert!(store.current().is_none(), "the session token survived");
+        assert!(matches!(
+            store.access_token(0, 0, &mut |_| unreachable!("nothing to refresh")),
+            Err(inkread_core::sync::TokenError::NotAuthenticated)
+        ));
+        assert!(a.moyue_cloud.is_none());
+        assert!(!a
+            .allow_entries()
+            .iter()
+            .any(|(_, feature)| *feature == MOYUE_FEATURE));
+
+        a.save(&dir).unwrap();
+        let reloaded = Accounts::load(&dir);
+        assert!(
+            reloaded.moyue_cloud.is_none(),
+            "the account came back from disk"
+        );
+        assert!(
+            reloaded.readest.is_some(),
+            "signing out of Moyue Cloud signed Readest out too"
+        );
+        let raw = fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(!raw.contains("moyue-refresh"), "the token stayed on disk");
+        assert!(!raw.contains("moyue-access"), "the token stayed on disk");
+        assert!(
+            !raw.contains("reader@example.com"),
+            "the email stayed on disk"
+        );
+        assert!(raw.contains("readest-refresh"));
+
+        // There is nothing left to sign out of.
+        assert!(!a.sign_out_moyue(&store));
     }
 
     #[test]

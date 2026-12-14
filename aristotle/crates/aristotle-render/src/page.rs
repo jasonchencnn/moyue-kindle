@@ -19,6 +19,29 @@ use crate::style::Style;
 /// (`aristotle-observe bench pageturn`), where it was legible on the panel.
 pub const BW_THRESHOLD: u8 = 160;
 
+/// Map one 8-bit grayscale pixel through the high-contrast B&W enhancement
+/// curve for e-ink readability:
+/// - Faint tinted/colored paper backgrounds (`>= 224`) become pure white (`255`).
+/// - Colored, faint, or medium-gray text strokes (`<= 165`) become pure black (`0`).
+/// - Anti-aliased glyph edges (`166..=223`) stretch cleanly across `0..=255`.
+#[inline]
+pub fn bw_enhance_pixel(p: u8) -> u8 {
+    if p <= 165 {
+        0
+    } else if p >= 224 {
+        255
+    } else {
+        (((u32::from(p) - 165) * 255) / 59) as u8
+    }
+}
+
+/// Apply [`bw_enhance_pixel`] in-place to a raw grayscale buffer.
+pub fn apply_bw_enhance_slice(pixels: &mut [u8]) {
+    for p in pixels {
+        *p = bw_enhance_pixel(*p);
+    }
+}
+
 /// A full-screen page: `height` rows of `stride` bytes, the first `width`
 /// of each visible. 0 is black, 255 white, like the PW4 framebuffer.
 #[derive(Clone)]
@@ -85,8 +108,8 @@ impl Page {
 
     /// Copy a grayscale buffer (one byte per pixel, no padding) with its
     /// top-left corner at (`x`, `y`), clipped to the page. One memcpy per
-    /// row. This is what crengine-ng's pages come in as.
-    #[cfg(feature = "crengine")]
+    /// row.
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
     pub fn blit_gray_buffer(&mut self, buffer: &inkread_platform::GrayBuffer, x: i32, y: i32) {
         let src_w = buffer.width() as i32;
         let src_h = buffer.height() as i32;
@@ -105,6 +128,16 @@ impl Page {
             let dst = dy as usize * self.stride + x0 as usize;
             let len = (x1 - x0) as usize;
             self.data[dst..dst + len].copy_from_slice(&pixels[src..src + len]);
+        }
+    }
+
+    /// Apply high-contrast B&W text enhancement to the visible pixels of this
+    /// page (used when [`Style::bw_enhance`] is enabled).
+    pub fn apply_bw_enhance(&mut self) {
+        let w = (self.width as usize).min(self.stride);
+        for y in 0..self.height as usize {
+            let row = y * self.stride;
+            apply_bw_enhance_slice(&mut self.data[row..row + w]);
         }
     }
 
@@ -1008,5 +1041,15 @@ mod tests {
             planned.width,
             before_w + density.px(24) + planned.after_pad + after_w
         );
+    }
+
+    #[test]
+    fn bw_enhance_snaps_paper_faint_and_black() {
+        assert_eq!(bw_enhance_pixel(0), 0);
+        assert_eq!(bw_enhance_pixel(120), 0);
+        assert_eq!(bw_enhance_pixel(180), 64);
+        assert_eq!(bw_enhance_pixel(224), 255);
+        assert_eq!(bw_enhance_pixel(255), 255);
+        assert!(bw_enhance_pixel(200) > bw_enhance_pixel(180));
     }
 }

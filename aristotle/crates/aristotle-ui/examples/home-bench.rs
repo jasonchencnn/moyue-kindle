@@ -93,6 +93,7 @@ fn main() {
             stats: Some(stats),
             quote: Some(quote),
             pet: true,
+            pet_kind: home_screen::pet::PetKind::FishingCat,
         };
         home_screen::HomeUi::build(&mut text, &styles(), &home, 1264)
     });
@@ -108,6 +109,7 @@ fn main() {
             stats: Some(stats),
             quote: Some(quote),
             pet: true,
+            pet_kind: home_screen::pet::PetKind::FishingCat,
         };
         let (tree, _view) = home_screen::HomeUi::build(&mut text, &styles(), &home, 1264);
         let mut ui = Ui::new(tree, text, SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32);

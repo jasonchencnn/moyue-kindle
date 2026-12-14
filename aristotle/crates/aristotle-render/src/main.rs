@@ -17,6 +17,9 @@
 //!                      default: cache/ next to the binary
 //!   --no-convert       read MOBI with MuPDF instead of converting it
 //!   --font-size PT     body size in points (default 10)
+//!   --font-family NAME     Latin body family
+//!   --cjk-font-family NAME CJK body family
+//!   --no-embedded-fonts    use the selected reading fonts without publisher fonts
 //!   --line-height EM   (default 1.3)
 //!   --margin MM        whole millimetres (default 5)
 //!   --lang TAG         hyphenate EPUB text in this language (default: the
@@ -77,6 +80,9 @@ fn parse_args() -> Result<Args, Error> {
             "--cache" => cache = Some(PathBuf::from(value("--cache")?)),
             "--no-convert" => no_convert = true,
             "--font-size" => style.font_size = value("--font-size")?.parse()?,
+            "--font-family" => style.font_family = value("--font-family")?,
+            "--cjk-font-family" => style.cjk_font_family = value("--cjk-font-family")?,
+            "--no-embedded-fonts" => style.embedded_fonts = false,
             "--line-height" => style.line_height = value("--line-height")?.parse()?,
             "--margin" => style.margin_mm = value("--margin")?.parse()?,
             "--lang" => style.language = Some(value("--lang")?),
@@ -122,6 +128,7 @@ fn turn_strategy(args: &Args) -> TurnStrategy {
 
 fn usage() -> &'static str {
     "usage: aristotle-render [--data DIR] [--font-size PT] [--line-height EM] [--margin MM] [--lang TAG]\n\
+     \x20                       [--font-family NAME] [--cjk-font-family NAME] [--no-embedded-fonts]\n\
      \x20                       [--cache DIR] [--no-convert] [--percent] [--bw] [--force] [--a2-preview] [--turn-mode N] COMMAND\n\
      commands:\n\
      \x20 info   BOOK\n\
@@ -382,7 +389,9 @@ fn info(args: &Args, path: &Path) -> Result<(), Error> {
 fn render(args: &Args, path: &Path, cwd: &Path) -> Result<(), Error> {
     let index = page_index(arg(args, 1, "PAGE")?)?;
     let out = cwd.join(arg::<String>(args, 2, "OUT.raw")?);
-    let (mut book, mut chrome) = open(args, path)?;
+    let (opened, t_open) = timed(|| open(args, path));
+    let (mut book, mut chrome) = opened?;
+    let engine = book.engine();
     if !args.percent {
         book.paginate();
     }
@@ -391,16 +400,24 @@ fn render(args: &Args, path: &Path, cwd: &Path) -> Result<(), Error> {
     let page = if args.bw { page.threshold() } else { page };
     page.write_raw(&out)
         .with_context(|| format!("can't write {}", out.display()))?;
+    let pages = match book.known_page_count() {
+        Some(count) => count.to_string(),
+        None if engine == aristotle_render::book::Engine::Moyue => {
+            format!("~{}", book.len())
+        }
+        None => "?".to_string(),
+    };
     println!(
-        "page {} of {} -> {} ({}x{}, stride {}) in {:.1} ms",
+        "page {} of {} -> {} ({}x{}, stride {}) in {:.1} ms; engine {:?}, open {:.1} ms",
         index + 1,
-        book.known_page_count()
-            .map_or("?".to_string(), |n| n.to_string()),
+        pages,
         out.display(),
         page.width,
         page.height,
         page.stride,
-        ms(t)
+        ms(t),
+        engine,
+        ms(t_open)
     );
     Ok(())
 }

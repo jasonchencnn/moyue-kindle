@@ -37,6 +37,8 @@ pub enum Request {
     },
     /// Show the lookup from another dictionary (index into the labels).
     Switch { lookup: Lookup, dict: usize },
+    /// Make the dictionary with this id (or label) the first one tried.
+    SetDefault(String),
     /// A word-by-word gloss of a phrase.
     Gloss {
         words: Vec<String>,
@@ -63,7 +65,22 @@ impl Service {
     /// Find the dictionaries (cheap: a few file opens) and start the
     /// lookup thread and, if needed, the index builder.
     pub fn start(dirs: Vec<PathBuf>, cache: PathBuf, state: PathBuf) -> Service {
+        Self::start_with_default(dirs, cache, state, None)
+    }
+
+    /// [`Service::start`], with the reader's default dictionary (an id or a
+    /// label) tried first. `None` keeps the order the language and the
+    /// remembered choices give.
+    pub fn start_with_default(
+        dirs: Vec<PathBuf>,
+        cache: PathBuf,
+        state: PathBuf,
+        default: Option<&str>,
+    ) -> Service {
         let mut d = Dictionaries::discover(&dirs, &cache, Some(state));
+        if let Some(default) = default {
+            d.set_default(default);
+        }
         let dicts = d
             .dicts
             .iter()
@@ -99,6 +116,10 @@ impl Service {
                     Request::Switch { mut lookup, dict } => {
                         d.switch(&mut lookup, dict);
                         Reply::Lookup(lookup)
+                    }
+                    Request::SetDefault(id) => {
+                        d.set_default(&id);
+                        continue;
                     }
                     Request::Gloss { words, book_lang } => Reply::Gloss(
                         words
@@ -150,6 +171,13 @@ impl Service {
         // Drop answers nobody waited for.
         while self.rx.try_recv().is_ok() {}
         let _ = self.tx.send(r);
+    }
+
+    /// Makes the dictionary with this id (or label) the default for the
+    /// lookups that follow. The lookup thread applies it in order, so a
+    /// lookup already waiting is answered with the old order.
+    pub fn set_default(&self, id: &str) {
+        let _ = self.tx.send(Request::SetDefault(id.to_string()));
     }
 
     /// The answer, if it comes within `timeout`.

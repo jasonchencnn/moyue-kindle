@@ -160,6 +160,14 @@ pub struct SyncState {
     pub checking: bool,
 }
 
+/// Normalize a remote XPointer string, stripping whitespace and an optional
+/// `xpointer:` prefix.
+fn normalize_xpointer(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let body = trimmed.strip_prefix("xpointer:").unwrap_or(trimmed).trim();
+    (body.starts_with('/') && body.len() > 1).then(|| body.to_string())
+}
+
 /// Whether a pulled position is worth a question: another device's, and
 /// somewhere else. Timestamps are not compared: the server stamps with its
 /// clock and the device's own may be off. They need not be: a book that
@@ -170,8 +178,17 @@ pub fn worth_asking(remote: &Position, device_id: &str, local: Option<&Progress>
         return false;
     }
     match local {
-        Some(l) => (remote.percentage - l.fraction as f64).abs() >= 0.001,
-        None => remote.percentage > 0.0,
+        Some(l) => {
+            if let (Locator::XPointer { xpointer: local_xp }, Some(remote_xp)) =
+                (&l.locator, normalize_xpointer(&remote.progress))
+            {
+                if let Some(local_norm) = normalize_xpointer(local_xp) {
+                    return local_norm != remote_xp;
+                }
+            }
+            (remote.percentage - l.fraction as f64).abs() >= 0.001
+        }
+        None => remote.percentage > 0.0 || normalize_xpointer(&remote.progress).is_some(),
     }
 }
 
@@ -502,28 +519,32 @@ impl App {
         let fraction = remote.percentage as f32;
         let current = r.session.current;
         let book_ref = r.session.book();
-        let location = match target {
-            Remote::Chapter(item) => {
-                let start = book_ref.location_of(&BookPosition::Spine { item, offset: 0 });
-                let end = book_ref
-                    .location_of(&BookPosition::Spine {
-                        item: item + 1,
-                        offset: 0,
+        let location = normalize_xpointer(&remote.progress)
+            .and_then(|xpointer| book_ref.location_of(&BookPosition::XPointer { xpointer }))
+            .or_else(|| match target {
+                Remote::Chapter(item) => {
+                    let start = book_ref.location_of(&BookPosition::Spine { item, offset: 0 });
+                    let end = book_ref
+                        .location_of(&BookPosition::Spine {
+                            item: item + 1,
+                            offset: 0,
+                        })
+                        .unwrap_or(book_ref.len());
+                    start.map(|s| {
+                        within_chapter(
+                            s,
+                            end,
+                            book_ref.fraction(s),
+                            book_ref.fraction(end),
+                            fraction,
+                        )
                     })
-                    .unwrap_or(book_ref.len());
-                start.map(|s| {
-                    within_chapter(
-                        s,
-                        end,
-                        book_ref.fraction(s),
-                        book_ref.fraction(end),
-                        fraction,
-                    )
-                })
-            }
-            Remote::Page(i) => book_ref.location_of(&BookPosition::Page(i)),
-            Remote::Fraction => book_ref.location_of(&BookPosition::Fraction(fraction.min(0.9999))),
-        };
+                }
+                Remote::Page(i) => book_ref.location_of(&BookPosition::Page(i)),
+                Remote::Fraction => {
+                    book_ref.location_of(&BookPosition::Fraction(fraction.min(0.9999)))
+                }
+            });
         let Some(page) = location.and_then(|l| book_ref.page_start(l)) else {
             return Ok(());
         };
@@ -963,7 +984,27 @@ mod tests {
         ));
         // Never read here: anything past the start.
         assert!(worth_asking(&remote("Kobo", "X", 0.3, Some(1)), me, None));
-        assert!(!worth_asking(&remote("Kobo", "X", 0.0, Some(1)), me, None));
+        let mut at_start = remote("Kobo", "X", 0.0, Some(1));
+        at_start.progress.clear();
+        assert!(!worth_asking(&at_start, me, None));
+        // Exact XPointer comparison catches sub-0.1% moves and avoids false
+        // prompts when different screen sizes produce different percentages
+        // for the same anchor.
+        let local_xp = Progress {
+            fraction: 0.4000,
+            locator: Locator::XPointer {
+                xpointer: "/body/DocFragment[3]/body/p[1]/text().0".into(),
+            },
+            updated: 100,
+            source: None,
+            page: None,
+        };
+        let mut same_xp_diff_pct = remote("Kobo", "X", 0.4150, Some(200));
+        same_xp_diff_pct.progress = "/body/DocFragment[3]/body/p[1]/text().0".into();
+        assert!(!worth_asking(&same_xp_diff_pct, me, Some(&local_xp)));
+        let mut diff_xp_same_pct = remote("Kobo", "X", 0.4001, Some(200));
+        diff_xp_same_pct.progress = "/body/DocFragment[3]/body/p[2]/text().12".into();
+        assert!(worth_asking(&diff_xp_same_pct, me, Some(&local_xp)));
     }
 
     #[test]

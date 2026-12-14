@@ -1320,14 +1320,16 @@ impl App {
         };
         let width = self.ui.bounds().w;
         let channels = self.channel_visibility();
-        let (tree, shelf) = ui_shelf::WereadShelfView::build_for_width_with_options(
-            &mut self.ui.text,
-            &self.styles,
-            &view,
-            width,
-            channels,
-            self.weread.alpha_filter,
-        );
+        let (tree, shelf) = aristotle_ui::screens::library::with_moyue_channel(|| {
+            ui_shelf::WereadShelfView::build_for_width_with_options(
+                &mut self.ui.text,
+                &self.styles,
+                &view,
+                width,
+                channels,
+                self.weread.alpha_filter,
+            )
+        });
         self.ui.set_tree_with(tree, refresh);
         self.ui.layout();
         shelf.sync(&mut self.ui.tree);

@@ -21,31 +21,34 @@
 #                                        and takeover.sh)
 #   zip     The same tree as one zip that users unpack to the root of the
 #           drive; the app is required. Default FILE:
-#           $ARISTOTLE_CACHE/dist/$PRODUCT-$VERSION.zip
+#           $PACKAGE_DIR/$PRODUCT-$VERSION.zip
 #   ota     The same tree as one gzipped tar for the KUAL OTA updater; the app
 #           is required. Kindle BusyBox has tar but not necessarily unzip, so
 #           OTA uses this format while USB installation keeps the zip. Default
-#           FILE: $ARISTOTLE_CACHE/dist/$PRODUCT-$VERSION-ota.tar.gz
+#           FILE: $PACKAGE_DIR/$PRODUCT-$VERSION-ota.tar.gz
 #   source  The corresponding source of a release: the files of HEAD,
 #           third_party/plato at the commit HEAD records, the reading
 #           engine (when this tree has one: the engine crate, crengine-ng's
 #           sources and its C library dependencies), and REVISION,
 #           C-SOURCES.txt and ENGINE-SOURCES.txt at the top. Default FILE:
-#           $ARISTOTLE_CACHE/dist/$PRODUCT-$VERSION-source.tar.gz
+#           $PACKAGE_DIR/$PRODUCT-$VERSION-source.tar.gz
 #           SOURCE_WORKTREE=1 packages the current build source, including
 #           nonignored untracked files and the patched engine dependencies.
 #   version Prints VERSION.
 #
 # VERSION is workspace.package.version in Cargo.toml. PRODUCT is the release
 # file name stem (default moyue-preview, override with PRODUCT=). APP_BUNDLE
-# defaults to $ARISTOTLE_CACHE/render/aristotle-device.tar.gz. File times in
+# defaults to $ARISTOTLE_CACHE/render/aristotle-device.tar.gz (built with
+# moyue-engine). Default archives go in PACKAGE_DIR, or dist/YYYY-MM-DD. File times in
 # the zip and the tarball are the commit's (or SOURCE_DATE_EPOCH), so the same
 # inputs give the same bytes.
 set -eu
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 . "$REPO/tools/env.sh"
+DEFAULT_BUNDLE=${APP_BUNDLE:+no}
 APP_BUNDLE=${APP_BUNDLE:-$ARISTOTLE_CACHE/render/aristotle-device.tar.gz}
+PACKAGE_DIR=${PACKAGE_DIR:-$ARISTOTLE_CACHE/dist/$(date +%F)}
 PRODUCT=${PRODUCT:-moyue-preview}
 VERSION=$(python3 -c 'import sys, tomllib
 print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' "$REPO/Cargo.toml")
@@ -65,6 +68,11 @@ lay_out() {
         for f in aristotle run-aristotle.sh open-kual.sh SOURCE.txt licenses/README.txt; do
             [ -e "$1/aristotle/$f" ] || { echo "$APP_BUNDLE has no aristotle/$f" >&2; exit 1; }
         done
+        if [ "$DEFAULT_BUNDLE" != no ] &&
+            [ "$(cat "$1/aristotle/RENDER-ENGINE" 2>/dev/null || true)" != moyue-engine ]; then
+            echo "default app bundle needs moyue-engine; rebuild with tools/build-render.sh device" >&2
+            exit 1
+        fi
         echo "app: $APP_BUNDLE"
     elif [ "${2:-}" = app-required ]; then
         echo "no app bundle at $APP_BUNDLE; run tools/build-render.sh device or set APP_BUNDLE" >&2
@@ -129,7 +137,7 @@ case ${1:-} in
         ;;
     zip)
         [ $# -le 2 ] || usage
-        OUT=${2:-$ARISTOTLE_CACHE/dist/$PRODUCT-$VERSION.zip}
+        OUT=${2:-$PACKAGE_DIR/$PRODUCT-$VERSION.zip}
         mkdir -p "$(dirname "$OUT")"
         work
         lay_out "$WORK/root" app-required
@@ -161,7 +169,7 @@ EOF
         ;;
     ota)
         [ $# -le 2 ] || usage
-        OUT=${2:-$ARISTOTLE_CACHE/dist/$PRODUCT-$VERSION-ota.tar.gz}
+        OUT=${2:-$PACKAGE_DIR/$PRODUCT-$VERSION-ota.tar.gz}
         mkdir -p "$(dirname "$OUT")"
         work
         lay_out "$WORK/root" app-required
@@ -205,7 +213,7 @@ EOF
         ;;
     source)
         [ $# -le 2 ] || usage
-        OUT=${2:-$ARISTOTLE_CACHE/dist/$PRODUCT-$VERSION-source.tar.gz}
+        OUT=${2:-$PACKAGE_DIR/$PRODUCT-$VERSION-source.tar.gz}
         mkdir -p "$(dirname "$OUT")"
         P=$PRODUCT-$VERSION
         SOURCE_WORKTREE=${SOURCE_WORKTREE:-0}
@@ -262,11 +270,11 @@ EOF
             PLATO_SRC=$SRC/$TREE/third_party/plato
             if [ "$SOURCE_WORKTREE" = 1 ]; then
                 copy_worktree "$TOP" "$SRC" Cargo.toml Cargo.lock \
-                    core eink engine platform simulator "$TREE" licenses
+                    core eink engine platform simulator moyue-engine "$TREE" licenses
             else
                 git -C "$TOP" archive --format=tar HEAD -- \
                     Cargo.toml Cargo.lock \
-                    core eink engine platform simulator \
+                    core eink engine platform simulator moyue-engine \
                     "$TREE" licenses |
                     tar -x -C "$SRC"
             fi

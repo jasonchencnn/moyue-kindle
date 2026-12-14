@@ -41,13 +41,18 @@ pub mod action {
     pub const OPEN_KUAL: ActionId = 10;
     /// The software update.
     pub const ENTRY_OTA: ActionId = 11;
+    /// The account card's "sign out", shown only while signed in.
+    pub const SIGN_OUT: ActionId = 12;
 }
 
 /// The account card: who the reader is.
 pub enum Account {
     /// Nobody is signed in: the card offers to sign in.
     Guest,
-    /// Signed in as `name`; `last_sync` says when the last sync was.
+    /// Entry to the primary account while it is signed out.
+    MoyueGuest,
+    /// Signed in as `name`; `last_sync` says when the last sync was, and the
+    /// card carries the sign-out button beside the sync one.
     SignedIn { name: String, last_sync: String },
 }
 
@@ -289,16 +294,24 @@ fn account_card(t: &mut Tree, s: &Styles, account: &Account, spec: &MineSpec) ->
         [glyph],
     );
 
-    let (name, line, button) = match account {
+    let (name, line, button, signed_in) = match account {
+        Account::MoyueGuest => (
+            super::moyue::name().into(),
+            super::moyue::text("主书源", "Primary library").into(),
+            tr(Msg::MineAccountLogin).into(),
+            false,
+        ),
         Account::Guest => (
             tr(Msg::MineAccountGuest).to_string(),
             tr(Msg::MineAccountGuestHint).to_string(),
             tr(Msg::MineAccountLogin).to_string(),
+            false,
         ),
         Account::SignedIn { name, last_sync } => (
             name.clone(),
             aristotle_i18n::tf!(Msg::MineAccountSignedIn, time = last_sync),
             tr(Msg::MineAccountSync).to_string(),
+            true,
         ),
     };
     let name_node = one_line(t, &name, s.font_base().bold().line_height(1.2));
@@ -308,7 +321,10 @@ fn account_card(t: &mut Tree, s: &Styles, account: &Account, spec: &MineSpec) ->
     let glyph = t.icon(Icon::Sync, 30, PAPER);
     let label = t.label(&button, s.font_link().bold().gray(PAPER));
     let content = t.add(Node::row(10).cross(Cross::Center), [glyph, label]);
-    let content = t.pad(Insets::new(0, 28, 0, 28), content);
+    // The sign-out button shares the row with this one, so both give up the
+    // padding the pair no longer has room for on a six-inch panel.
+    let pad = if signed_in { 20 } else { 28 };
+    let content = t.pad(Insets::new(0, pad, 0, pad), content);
     let sync = t.add(
         Node::new(Kind::MinSize(Size::new(0, spec.account_btn_h)))
             .bg(INK)
@@ -316,8 +332,25 @@ fn account_card(t: &mut Tree, s: &Styles, account: &Account, spec: &MineSpec) ->
             .action(action::ACCOUNT),
         [content],
     );
+    // Only a signed-in account can be signed out: the guest card keeps the
+    // single "sign in" button.
+    let buttons = if signed_in {
+        let label = t.label(tr(Msg::MineAccountSignOut), s.font_xs().bold().gray(INK));
+        let content = t.pad(Insets::vh(0, 20), label);
+        let sign_out = t.add(
+            Node::new(Kind::MinSize(Size::new(0, spec.account_btn_h)))
+                .bg(PAPER)
+                .border(2, INK, 20)
+                .action(action::SIGN_OUT)
+                .feedback(Feedback::Invert),
+            [content],
+        );
+        t.add(Node::row(12).cross(Cross::Center), [sync, sign_out])
+    } else {
+        sync
+    };
 
-    let row = t.add(Node::row(24).cross(Cross::Center), [avatar, words, sync]);
+    let row = t.add(Node::row(24).cross(Cross::Center), [avatar, words, buttons]);
     let pad_y = ((spec.account_h - 88) / 2).max(8);
     t.add(
         Node::new(Kind::Padding(Insets::new(pad_y, 32, pad_y, 32)))
@@ -767,6 +800,138 @@ mod tests {
     /// The screen of the prototype: a Kindle Oasis 2 at 300 DPI.
     fn oasis() -> aristotle_screen::Screen {
         aristotle_screen::Screen::new(1264, 1680, 300).unwrap()
+    }
+
+    fn signed_in() -> Mine<'static> {
+        let mut mine = mine();
+        mine.account = Account::SignedIn {
+            name: format!("{} · reader@example.com", super::super::moyue::name()),
+            last_sync: "12:00".into(),
+        };
+        mine
+    }
+
+    fn nodes_with(t: &Tree, action: ActionId) -> Vec<NodeId> {
+        (0..t.len())
+            .map(|i| NodeId(i as u32))
+            .filter(|&id| t.node(id).action == Some(action))
+            .collect()
+    }
+
+    fn find_text(t: &Tree, id: NodeId, needle: &str) -> bool {
+        match &t.node(id).kind {
+            Kind::Text { para, .. } => para.spans.iter().any(|span| span.text == needle),
+            _ => t.node(id).children.iter().any(|&c| find_text(t, c, needle)),
+        }
+    }
+
+    /// A signed-in card carries a "Sign out" button beside the sync one, and
+    /// the button is a real touch target: on the screen, tall enough, and the
+    /// node a tap in its middle hits.
+    #[test]
+    fn the_signed_in_account_card_offers_a_clickable_sign_out() {
+        let screen = aristotle_screen::Screen::new(1072, 1448, 300).unwrap();
+        let min_h = screen.density.px(64);
+        let s = Styles::new(crate::text::FamilyId(0)).with_density(screen.density);
+        let mut text = TextEngine::new(Fonts::embedded());
+        let (tree, _view) = MineUi::build_for_size(
+            &mut text,
+            &s,
+            &signed_in(),
+            Size::new(screen.width as i32, screen.height as i32),
+        );
+        let mut ui = crate::ui::Ui::with_screen(tree, text, screen);
+        ui.layout();
+
+        let sign_out = nodes_with(&ui.tree, action::SIGN_OUT);
+        assert_eq!(
+            sign_out.len(),
+            1,
+            "one sign-out button on the signed-in card"
+        );
+        let sign_out = sign_out[0];
+        assert!(
+            find_text(&ui.tree, sign_out, tr(Msg::MineAccountSignOut)),
+            "the button is labelled {:?}",
+            tr(Msg::MineAccountSignOut)
+        );
+        let r = ui.tree.rect(sign_out);
+        assert!(r.w > 0 && r.h > 0, "the button has no area: {r:?}");
+        assert!(
+            ui.bounds().contains_rect(&r),
+            "the button is off the screen: {r:?}"
+        );
+        assert!(r.h >= min_h, "the button is too short to hit: {r:?}");
+        let hit = ui.tree.hit(crate::geom::Point {
+            x: r.x + r.w / 2,
+            y: r.y + r.h / 2,
+        });
+        assert!(
+            matches!(hit, crate::tree::Hit::Target(id) if id == sign_out),
+            "a tap in the middle hits {hit:?} instead of the sign-out button"
+        );
+        // Signing in keeps the way to the cloud panel.
+        assert_eq!(nodes_with(&ui.tree, action::ACCOUNT).len(), 1);
+    }
+
+    /// Nobody is signed in: no sign-out button, so a tap cannot sign out an
+    /// account that is not there.
+    #[test]
+    fn a_signed_out_account_card_has_no_sign_out() {
+        for account in [Account::Guest, Account::MoyueGuest] {
+            let mut mine = mine();
+            mine.account = account;
+            let mut text = TextEngine::new(Fonts::embedded());
+            let s = Styles::new(crate::text::FamilyId(0));
+            let (tree, _view) = MineUi::build(&mut text, &s, &mine);
+            assert!(
+                nodes_with(&tree, action::SIGN_OUT).is_empty(),
+                "a signed-out card showed a sign-out button"
+            );
+            assert_eq!(
+                nodes_with(&tree, action::ACCOUNT).len(),
+                1,
+                "a signed-out card keeps its sign-in button"
+            );
+        }
+    }
+
+    /// The pair of account buttons fits every panel, the six-inch one
+    /// included, and both stay tappable.
+    #[test]
+    fn both_account_buttons_stay_reachable_on_every_panel() {
+        for (w, h, dpi) in [
+            (600u32, 800u32, 167u16),
+            (1072, 1448, 300),
+            (1264, 1680, 300),
+        ] {
+            let screen = aristotle_screen::Screen::new(w, h, dpi).unwrap();
+            let s = Styles::new(crate::text::FamilyId(0)).with_density(screen.density);
+            let mut text = TextEngine::new(Fonts::embedded());
+            let (tree, _view) =
+                MineUi::build_for_size(&mut text, &s, &signed_in(), Size::new(w as i32, h as i32));
+            let mut ui = crate::ui::Ui::with_screen(tree, text, screen);
+            ui.layout();
+            for action in [action::ACCOUNT, action::SIGN_OUT] {
+                let id = nodes_with(&ui.tree, action)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| panic!("{w}x{h}: action {action} is missing"));
+                let r = ui.tree.rect(id);
+                assert!(
+                    !r.is_empty() && ui.bounds().contains_rect(&r),
+                    "{w}x{h}: action {action} is off the screen: {r:?}"
+                );
+                let hit = ui.tree.hit(crate::geom::Point {
+                    x: r.x + r.w / 2,
+                    y: r.y + r.h / 2,
+                });
+                assert!(
+                    matches!(hit, crate::tree::Hit::Target(hit) if hit == id),
+                    "{w}x{h}: action {action} is covered: {hit:?}"
+                );
+            }
+        }
     }
 
     #[test]

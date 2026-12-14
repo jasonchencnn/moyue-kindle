@@ -1821,14 +1821,16 @@ impl App {
             entries: &entries,
         };
         let width = self.ui.bounds().w;
-        let (tree, shelf) = ui_shelf::JianguoyunShelfView::build_for_width_with_options(
-            &mut self.ui.text,
-            &self.styles,
-            &view,
-            width,
-            channels,
-            self.jianguoyun.alpha_filter,
-        );
+        let (tree, shelf) = aristotle_ui::screens::library::with_moyue_channel(|| {
+            ui_shelf::JianguoyunShelfView::build_for_width_with_options(
+                &mut self.ui.text,
+                &self.styles,
+                &view,
+                width,
+                channels,
+                self.jianguoyun.alpha_filter,
+            )
+        });
         self.ui.set_tree_with(tree, refresh);
         self.ui.layout();
         if page > 0 {

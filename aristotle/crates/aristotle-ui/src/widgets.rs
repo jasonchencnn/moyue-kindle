@@ -7,6 +7,7 @@
 
 use crate::canvas::{Painter, BLACK, WHITE};
 use crate::geom::{Point, Rect, Size};
+use crate::icons::{self, Icon};
 use crate::text::{
     layout_paragraph, Align, FamilyId, NoHyphenation, Paragraph, ParagraphLayout, ParagraphStyle,
     Span, TextEngine, TextStyle,
@@ -377,6 +378,59 @@ fn strip_type(w: f32) -> StripType {
 /// and the author in small capitals, with "Volume 3" above the title for a
 /// series; small ones a monogram, since the title is printed next to them,
 /// and the series number in a corner.
+/// Whether a book has been pushed to the reader's cloud, drawn as a small
+/// icon on the cover's top-left corner (no text; the 3-column shelf has no
+/// room for a button per book).
+///
+/// The four states are the ones a unified Moyue Cloud shelf needs: a book
+/// that is on the device and on the cloud (a tick), a book that still waits
+/// for its upload (two arrows), a book that only exists in the cloud (a
+/// download arrow: tapping it fetches the file), and a local book the cloud
+/// never saw (a quiet gray pair of arrows).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CoverSyncState {
+    /// Not synced (or unknown): a quiet sync mark.
+    #[default]
+    Unsaved,
+    /// The book file is on the cloud.
+    Synced,
+    /// On the device, waiting for its upload.
+    Pending,
+    /// On the cloud only: the file is not on the device yet.
+    CloudOnly,
+}
+
+impl CoverSyncState {
+    /// The icon of the corner badge.
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Synced => Icon::SquareCheck,
+            Self::Pending => Icon::Sync,
+            Self::CloudOnly => Icon::Download,
+            Self::Unsaved => Icon::Sync,
+        }
+    }
+
+    /// The ink of the corner badge: black for a state worth reading, mid
+    /// gray for a quiet one.
+    pub fn gray(self) -> u8 {
+        match self {
+            Self::Unsaved => 0x66,
+            _ => BLACK,
+        }
+    }
+
+    /// The state's short label, for the list rows and the tests.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Synced => crate::screens::moyue::text("已同步", "Synced"),
+            Self::Pending => crate::screens::moyue::text("待同步", "Pending upload"),
+            Self::CloudOnly => crate::screens::moyue::text("仅云端", "Cloud only"),
+            Self::Unsaved => crate::screens::moyue::text("未同步", "Not synced"),
+        }
+    }
+}
+
 pub struct Cover {
     pub title: String,
     pub author: String,
@@ -388,6 +442,8 @@ pub struct Cover {
     /// Optional channel badge drawn at the bottom-left corner of the cover
     /// (e.g. "本地", "Readest", "WeRead").
     pub source_tag: Option<String>,
+    /// Cloud sync state drawn at the top-left corner.
+    pub sync: Option<CoverSyncState>,
     size: Size,
     scaled: Option<GrayImage>,
     title_layout: Option<ParagraphLayout>,
@@ -410,6 +466,7 @@ impl Cover {
             binding: None,
             image: None,
             source_tag: None,
+            sync: None,
             size: Size::default(),
             scaled: None,
             title_layout: None,
@@ -448,6 +505,12 @@ impl Cover {
 
     pub fn with_mark(mut self, mark: CoverMark) -> Self {
         self.mark = mark;
+        self
+    }
+
+    /// Draw the cloud-sync state in the cover's top-left corner.
+    pub fn with_sync(mut self, sync: Option<CoverSyncState>) -> Self {
+        self.sync = sync;
         self
     }
 
@@ -550,7 +613,20 @@ impl Widget for Cover {
                         let author_style = TextStyle::new(self.family, author_font_size).gray(ink);
                         let mut ap = Paragraph::plain(&self.author, author_style, Align::Left);
                         ap.style.max_lines = Some(1);
-                        let al = layout_paragraph(text, &ap, w * 0.8, &NoHyphenation);
+                        let source_reserve = self.source_layout.as_ref().map_or(0.0, |sl| {
+                            let pad_x = density.px(8).max(4) as f32;
+                            let inset = density.px(6).max(3) as f32;
+                            let gap = density.px(8).max(4) as f32;
+                            sl.width.ceil() + pad_x * 2.0 + inset + gap
+                        });
+                        let author_max_w = if source_reserve > 0.0 {
+                            (w - (frame + mx) - source_reserve)
+                                .max(w * 0.28)
+                                .min(w * 0.8)
+                        } else {
+                            w * 0.8
+                        };
+                        let al = layout_paragraph(text, &ap, author_max_w, &NoHyphenation);
                         let ax = (frame + mx).round() as i32;
                         let ay = (h - my - al.height).round() as i32;
                         self.author_layout = Some(al);
@@ -744,7 +820,16 @@ impl Widget for Cover {
                             TextStyle::new(self.family, (w * 0.068).clamp(16.0, 22.0)).gray(ink);
                         let p = Paragraph::plain(label, small_style, Align::Right);
                         let ml = layout_paragraph(text, &p, w * 0.4, &NoHyphenation);
-                        let mx = (w - margin_x - ml.width).round() as i32;
+                        let sync_reserve = if self.sync.is_some() {
+                            let side = density.px(40).clamp(20, (w as i32) / 3).max(16);
+                            let inset = density.px(6).min(((w as i32) - side) / 2).max(2);
+                            (side + inset + density.px(6)) as f32
+                        } else {
+                            0.0
+                        };
+                        let mx = (w - margin_x.max(sync_reserve) - ml.width)
+                            .max(strip_x + strip_w + 4.0)
+                            .round() as i32;
                         let my = margin_y.round() as i32;
                         self.mark_layout = Some(ml);
                         self.mark_pos = Some(Point { x: mx, y: my });
@@ -856,6 +941,7 @@ impl Widget for Cover {
             );
             let photo_rect = Rect::new(x, y, img.width as i32, img.height as i32);
             self.paint_source_tag(photo_rect, cx);
+            self.paint_sync_badge(photo_rect, cx);
             return;
         }
         let (bg, ink) = self.binding();
@@ -946,10 +1032,41 @@ impl Widget for Cover {
             }
         }
         self.paint_source_tag(r, cx);
+        self.paint_sync_badge(r, cx);
     }
 }
 
 impl Cover {
+    /// A small white tile with a sync/check icon. On CJK covers whose vertical
+    /// title strip occupies the top-left corner, place the badge in the empty
+    /// top-right corner so it never obscures the title strip.
+    fn paint_sync_badge(&self, r: Rect, cx: &mut PaintCx) {
+        let Some(state) = self.sync else {
+            return;
+        };
+        let d = cx.text.density();
+        let side = d.px(40).clamp(20, r.w / 3).max(16);
+        let inset = d.px(6).min((r.w - side) / 2).max(2);
+        let tile_x = if self.scaled.is_none() && self.strip_rect.is_some() {
+            r.right() - inset - side
+        } else {
+            r.x + inset
+        };
+        let tile = Rect::new(tile_x, r.y + inset, side, side);
+        cx.painter.fill_round_rect(tile, d.scale(10.0), WHITE);
+        cx.painter
+            .stroke_round_rect(tile, d.scale(10.0), d.px(2) as f32, BLACK);
+        let icon_side = side * 3 / 5;
+        let icon = Rect::new(
+            tile.x + (side - icon_side) / 2,
+            tile.y + (side - icon_side) / 2,
+            icon_side,
+            icon_side,
+        );
+        let (glyph, gray) = (state.icon(), state.gray());
+        icons::draw(cx.painter, glyph, icon, gray, 0.0);
+    }
+
     fn paint_source_tag(&self, r: Rect, cx: &mut PaintCx) {
         let Some(layout) = &self.source_layout else {
             return;
@@ -1880,5 +1997,43 @@ mod tests {
         assert_eq!(fpb.value, 0.43);
         let bmr = BookmarkRibbon::new(true, 48, 64);
         assert!(bmr.bookmarked);
+    }
+
+    #[test]
+    fn cjk_cover_sync_badge_and_source_tag_do_not_overlap_typography() {
+        let mut text = TextEngine::new(crate::text::Fonts::embedded());
+        let mut cover = Cover::new("人类简史", "尤瓦尔·赫拉利", FamilyId(0))
+            .with_sync(Some(CoverSyncState::Synced))
+            .with_source_tag("坚果云");
+        let card = Size::new(280, 380);
+        cover.measure(Constraints::tight(card), &mut text);
+        let strip = cover.strip_rect().expect("strip_rect must exist");
+        let d = text.density();
+        let side = d.px(40).clamp(20, card.w / 3).max(16);
+        let inset = d.px(6).min((card.w - side) / 2).max(2);
+        let sync_tile = Rect::new(card.w - inset - side, inset, side, side);
+        assert!(
+            !strip.intersects(&sync_tile),
+            "sync badge {sync_tile:?} must not intersect CJK title strip {strip:?}"
+        );
+        let author_layout = cover
+            .author_layout
+            .as_ref()
+            .expect("author_layout must exist");
+        let author_pos = cover.author_pos.expect("author_pos must exist");
+        let source_layout = cover
+            .source_layout
+            .as_ref()
+            .expect("source_layout must exist");
+        let pad_x = d.px(8).max(4);
+        let tag_inset = d.px(6).max(3);
+        let pill_w =
+            (source_layout.width.ceil() as i32 + pad_x * 2).min((card.w - tag_inset * 2).max(1));
+        let pill_x = (card.w - tag_inset - pill_w).max(tag_inset);
+        let author_right = author_pos.x + author_layout.width.ceil() as i32;
+        assert!(
+            author_right <= pill_x,
+            "author right ({author_right}) must not overlap source tag x ({pill_x})"
+        );
     }
 }

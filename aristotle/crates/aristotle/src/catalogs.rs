@@ -853,11 +853,15 @@ impl App {
                 } => self.on_download_progress(token, bytes, total)?,
                 Done::Downloaded { token, result } => self.on_downloaded(token, result)?,
                 Done::Ota { generation, report } => self.on_ota_report(generation, report)?,
+                Done::ProxyTest { generation, result } => {
+                    self.on_proxy_test_done(generation, result)?
+                }
                 Done::ReadestPrewarmed { store } => {
                     if self.net.is_current_store(store) {
                         self.net.persist_session();
                     }
                 }
+                Done::Moyue(result) => self.on_moyue_done(result)?,
                 Done::ReadestLogin { result } => self.on_readest_login(result)?,
                 Done::ReadestPulled {
                     book,

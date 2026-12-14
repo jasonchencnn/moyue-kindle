@@ -49,6 +49,26 @@ pub mod action {
     pub const WEREAD: ActionId = 24;
     /// Switch to the Nutstore Library channel.
     pub const JIANGUOYUN: ActionId = 25;
+    /// Go back to the entry picker from the login or browse view.
+    pub const ENTRY: ActionId = 26;
+    /// Fetch the entry list again.
+    pub const REFRESH_ENTRIES: ActionId = 27;
+    /// Toggle the URL dropdown menu on the login screen.
+    pub const TOGGLE_URL_DROPDOWN: ActionId = 28;
+    /// Close the URL dropdown menu.
+    pub const CLOSE_URL_DROPDOWN: ActionId = 29;
+    /// Pick entry `ENTRY_BASE + i` (up to 64 entries: 30..94).
+    pub const ENTRY_BASE: ActionId = 30;
+    /// Open the "Add custom URL" modal.
+    pub const OPEN_ADD_URL: ActionId = 94;
+    /// Close the "Add custom URL" modal.
+    pub const CLOSE_ADD_URL: ActionId = 95;
+    /// Save the custom URL entered in the modal.
+    pub const SAVE_ADD_URL: ActionId = 96;
+    /// Open the LAN QR input modal for email/password.
+    pub const OPEN_LAN_QR: ActionId = 97;
+    /// Close the LAN QR input modal.
+    pub const CLOSE_LAN_QR: ActionId = 98;
 
     pub const PAGE_ACTION_SLOTS: ActionId = 64;
     pub const DOWNLOAD: ActionId = 70_000;
@@ -70,12 +90,56 @@ pub enum ZLibraryLoginField {
     Password,
 }
 
+/// One selectable Z-Library URL entry shown in the dropdown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZLibraryUrlChoice {
+    pub label: String,
+    pub detail: String,
+    pub selected: bool,
+}
+
+/// State for the "Add custom URL" modal popup.
+#[derive(Clone, Debug)]
+pub struct ZLibraryAddUrlState {
+    pub keyboard: KeyboardState,
+    pub error_message: Option<String>,
+}
+
+impl Default for ZLibraryAddUrlState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZLibraryAddUrlState {
+    pub fn new() -> Self {
+        let mut keyboard = KeyboardState::new();
+        keyboard.set_mode(InputMode::English);
+        Self {
+            keyboard,
+            error_message: None,
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let mut out = self.keyboard.committed.clone();
+        if !self.keyboard.pinyin.is_empty() {
+            out.push_str(&self.keyboard.pinyin);
+        }
+        out
+    }
+}
+
 /// Result of routing a UI action into [`ZLibraryLoginForm`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum ZLibraryLoginOutcome {
     None,
     Changed,
     Cancel,
+    SelectUrl(usize),
+    RefreshUrls,
+    SaveCustomUrl(String),
+    ToggleLanQr(bool),
     Submit { email: String, password: String },
 }
 
@@ -85,6 +149,10 @@ impl std::fmt::Debug for ZLibraryLoginOutcome {
             Self::None => write!(f, "None"),
             Self::Changed => write!(f, "Changed"),
             Self::Cancel => write!(f, "Cancel"),
+            Self::SelectUrl(i) => write!(f, "SelectUrl({i})"),
+            Self::RefreshUrls => write!(f, "RefreshUrls"),
+            Self::SaveCustomUrl(u) => write!(f, "SaveCustomUrl({u})"),
+            Self::ToggleLanQr(open) => write!(f, "ToggleLanQr({open})"),
             Self::Submit { email, .. } => f
                 .debug_struct("Submit")
                 .field("email", email)
@@ -94,9 +162,19 @@ impl std::fmt::Debug for ZLibraryLoginOutcome {
     }
 }
 
-/// Editable login form state (email, password, and on-screen keyboard).
+/// Editable login form state (URL selector, email, password, and on-screen keyboard).
 #[derive(Clone)]
 pub struct ZLibraryLoginForm {
+    /// The selected entry's label, shown in the URL dropdown.
+    pub entry: Option<String>,
+    /// Status/latency badge of the selected entry (e.g. "32 ms" or "不可用").
+    pub entry_status: Option<String>,
+    /// All known mirror & custom URLs for the dropdown.
+    pub entries: Vec<ZLibraryUrlChoice>,
+    pub url_dropdown_open: bool,
+    pub entries_loading: bool,
+    pub add_url_modal: Option<ZLibraryAddUrlState>,
+    pub lan_qr_url: Option<String>,
     pub email: String,
     pub password: String,
     pub active_field: ZLibraryLoginField,
@@ -109,6 +187,10 @@ pub struct ZLibraryLoginForm {
 impl std::fmt::Debug for ZLibraryLoginForm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ZLibraryLoginForm")
+            .field("entry", &self.entry)
+            .field("entry_status", &self.entry_status)
+            .field("url_dropdown_open", &self.url_dropdown_open)
+            .field("entries_loading", &self.entries_loading)
             .field("email", &self.email)
             .field("password", &"[REDACTED]")
             .field("active_field", &self.active_field)
@@ -131,6 +213,13 @@ impl ZLibraryLoginForm {
         let mut keyboard = KeyboardState::new();
         keyboard.set_mode(InputMode::English);
         Self {
+            entry: None,
+            entry_status: None,
+            entries: Vec::new(),
+            url_dropdown_open: false,
+            entries_loading: false,
+            add_url_modal: None,
+            lan_qr_url: None,
             email: String::new(),
             password: String::new(),
             active_field: ZLibraryLoginField::Email,
@@ -183,8 +272,65 @@ impl ZLibraryLoginForm {
     }
 
     pub fn handle_action(&mut self, id: ActionId) -> ZLibraryLoginOutcome {
+        // Add-URL modal captures actions when open.
+        if let Some(modal) = &mut self.add_url_modal {
+            match id {
+                action::CLOSE_ADD_URL => {
+                    self.add_url_modal = None;
+                    return ZLibraryLoginOutcome::Changed;
+                }
+                action::SAVE_ADD_URL | kb_action::CONFIRM => {
+                    let url = modal.text().trim().to_string();
+                    if url.is_empty() {
+                        modal.error_message = Some(
+                            super::moyue::text("请输入网址", "Please enter a URL").to_string(),
+                        );
+                        return ZLibraryLoginOutcome::Changed;
+                    }
+                    return ZLibraryLoginOutcome::SaveCustomUrl(url);
+                }
+                other => {
+                    if handle_keyboard_action(&mut modal.keyboard, other) {
+                        modal.error_message = None;
+                        return ZLibraryLoginOutcome::Changed;
+                    }
+                    return ZLibraryLoginOutcome::None;
+                }
+            }
+        }
+        // LAN QR modal captures close action when open.
+        if self.lan_qr_url.is_some() {
+            if id == action::CLOSE_LAN_QR {
+                return ZLibraryLoginOutcome::ToggleLanQr(false);
+            }
+            return ZLibraryLoginOutcome::None;
+        }
+        // URL dropdown captures selection or close when open.
+        if self.url_dropdown_open {
+            match id {
+                action::CLOSE_URL_DROPDOWN | action::TOGGLE_URL_DROPDOWN => {
+                    self.url_dropdown_open = false;
+                    return ZLibraryLoginOutcome::Changed;
+                }
+                id if (action::ENTRY_BASE..action::ENTRY_BASE + 64).contains(&id) => {
+                    self.url_dropdown_open = false;
+                    return ZLibraryLoginOutcome::SelectUrl((id - action::ENTRY_BASE) as usize);
+                }
+                _ => return ZLibraryLoginOutcome::None,
+            }
+        }
         match id {
             action::BACK => ZLibraryLoginOutcome::Cancel,
+            action::TOGGLE_URL_DROPDOWN => {
+                self.url_dropdown_open = !self.url_dropdown_open;
+                ZLibraryLoginOutcome::Changed
+            }
+            action::REFRESH_ENTRIES => ZLibraryLoginOutcome::RefreshUrls,
+            action::OPEN_ADD_URL => {
+                self.add_url_modal = Some(ZLibraryAddUrlState::new());
+                ZLibraryLoginOutcome::Changed
+            }
+            action::OPEN_LAN_QR => ZLibraryLoginOutcome::ToggleLanQr(true),
             action::TOGGLE_SHOW_PASSWORD => {
                 self.show_password = !self.show_password;
                 ZLibraryLoginOutcome::Changed
@@ -311,6 +457,10 @@ fn handle_keyboard_action(keyboard: &mut KeyboardState, id: ActionId) -> bool {
             keyboard.set_mode(InputMode::English);
             true
         }
+        kb_action::SCHEME_FULL
+        | kb_action::SCHEME_XIAOHE
+        | kb_action::SCHEME_ZIRANMA
+        | kb_action::SCHEME_CYCLE => crate::keyboard::handle_action(keyboard, id),
         kb_action::TOGGLE_PAGE => {
             keyboard.toggle_page();
             true
@@ -355,9 +505,26 @@ pub struct ZLibraryRow {
     pub button: Option<RowButton>,
 }
 
+/// One row of the entry picker.
+pub struct ZLibraryEntryView<'a> {
+    pub name: &'a str,
+    /// Host and probe status ("z-library.sk · online, 32 ms").
+    pub detail: &'a str,
+    pub selected: bool,
+}
+
+/// Data model for the Z-Library entry picker.
+pub struct ZLibraryEntries<'a> {
+    pub entries: &'a [ZLibraryEntryView<'a>],
+    pub loading: bool,
+    pub message: &'a str,
+}
+
 /// Data model for the logged-in Z-Library browse & search view.
 pub struct ZLibraryBrowse<'a> {
     pub email: &'a str,
+    /// The entry the device is connected to, for the account strip.
+    pub entry: &'a str,
     /// `(remaining, daily_limit)` when quota was fetched from `/zlibrary/quota`.
     pub quota: Option<(u32, u32)>,
     pub query: &'a str,
@@ -373,7 +540,11 @@ pub struct ZLibraryBrowse<'a> {
 
 /// Which mode `Screen::ZLibrary` is currently showing.
 pub enum ZLibraryView<'a> {
-    Checking { message: &'a str },
+    /// Choose a Z-Library entry to connect to directly.
+    Entries(ZLibraryEntries<'a>),
+    Checking {
+        message: &'a str,
+    },
     Login(&'a ZLibraryLoginForm),
     Browse(ZLibraryBrowse<'a>),
 }
@@ -514,7 +685,7 @@ fn pill_button(
 ) -> NodeId {
     let gray = if primary { PAPER } else { INK };
     let text = single_line(t, label, s.font_xs().bold().gray(gray));
-    let padded = t.pad(Insets::vh(10, 18), text);
+    let padded = t.pad(Insets::vh(14, 18), text);
     let (bg, bw, bc) = if primary {
         (INK, 0, 0)
     } else if on_card {
@@ -589,7 +760,7 @@ fn input_field_widget(
     secret: bool,
     focused: bool,
 ) -> NodeId {
-    let height_px = s.density.px(72).max(36);
+    let height_px = s.density.px(64).max(36);
     let font_px = (s.density.px(28) as f32).max(14.0);
     t.add(
         Node::new(Kind::Custom(Box::new(ZLibraryInputBoxWidget {
@@ -637,6 +808,256 @@ fn build_checking(t: &mut Tree, s: &Styles, message: &str, in_library: bool) -> 
     [header, body]
 }
 
+fn build_entries(
+    t: &mut Tree,
+    s: &Styles,
+    entries: &ZLibraryEntries<'_>,
+    chrome: &mut Vec<NodeId>,
+) {
+    chrome.push(header_bar(t, s, tr(Msg::ZlibraryEntriesTitle), []));
+    let mut items: Vec<NodeId> = Vec::new();
+    if entries.loading {
+        items.push(single_line(
+            t,
+            tr(Msg::ZlibraryEntryLoading),
+            s.font_xs().gray(INK_2),
+        ));
+        items.push(t.gap(0, 10));
+    }
+    if !entries.message.is_empty() {
+        items.push(single_line(t, entries.message, s.font_xs().gray(INK_2)));
+        items.push(t.gap(0, 10));
+    }
+    for (i, entry) in entries.entries.iter().enumerate() {
+        let name = single_line(t, entry.name, s.font_base().bold().gray(INK));
+        let detail = single_line(t, entry.detail, s.font_xs().gray(INK_2));
+        let col = t.add(
+            Node::column(2).cross(Cross::Stretch).flex(1),
+            [name, detail],
+        );
+        let selected = entry.selected;
+        let mark = if selected {
+            t.icon(Icon::Check, 28, INK)
+        } else {
+            t.spacer(1)
+        };
+        let row = t.add(Node::row(12).cross(Cross::Center), [col, mark]);
+        let pad = t.pad(Insets::vh(12, 16), row);
+        let card = t.add(
+            Node::new(Kind::MinSize(Size::new(0, 74)))
+                .bg(PAPER)
+                .border(
+                    if selected { 2 } else { 1 },
+                    if selected { INK } else { INK_3 },
+                    16,
+                )
+                .action(action::ENTRY_BASE + i as ActionId)
+                .feedback(Feedback::Invert),
+            [pad],
+        );
+        items.push(card);
+        items.push(t.gap(0, 8));
+    }
+    items.push(t.gap(0, 6));
+    items.push(pill_button(
+        t,
+        s,
+        tr(Msg::ZlibraryEntryRefresh),
+        Some(action::REFRESH_ENTRIES),
+        false,
+        false,
+    ));
+    let col = t.add(Node::column(0).cross(Cross::Stretch), items);
+    chrome.push(t.pad(Insets::new(4, home_margin(), 8, home_margin()), col));
+}
+
+struct ZLibraryQr(crate::widgets::GrayImage);
+
+impl Widget for ZLibraryQr {
+    fn measure(&mut self, c: Constraints, _: &mut crate::text::TextEngine) -> Size {
+        c.constrain(Size::new(self.0.width as i32, self.0.height as i32))
+    }
+
+    fn paint(&self, r: Rect, cx: &mut PaintCx) {
+        let im = &self.0;
+        cx.painter.blit_gray(
+            r.x + (r.w - im.width as i32) / 2,
+            r.y + (r.h - im.height as i32) / 2,
+            im.width,
+            im.height,
+            im.width as usize,
+            &im.pixels,
+        );
+    }
+}
+
+fn attach_url_dropdown(t: &mut Tree, s: &Styles, entries: &[ZLibraryUrlChoice]) {
+    let title = t.label(
+        super::moyue::text("选择 Z-Library 网址", "Select Z-Library URL"),
+        s.font_sm().bold(),
+    );
+    let mut items = vec![title];
+    if entries.is_empty() {
+        items.push(t.label(
+            super::moyue::text("暂无可用网址，请点击刷新或添加", "No URLs available."),
+            s.font_xs().gray(INK_2),
+        ));
+    } else {
+        for (i, choice) in entries.iter().take(64).enumerate() {
+            let name = single_line(t, &choice.label, s.font_sm().bold().gray(INK));
+            let detail = single_line(t, &choice.detail, s.font_xs().gray(INK_2));
+            let col = t.add(Node::column(2).flex(1).cross(Cross::Start), [name, detail]);
+            let mut row_children = vec![col];
+            if choice.selected {
+                row_children.push(t.icon(Icon::Check, 28, INK));
+            }
+            let row = t.add(Node::row(10).cross(Cross::Center), row_children);
+            let padded = t.pad(Insets::vh(10, 14), row);
+            let card = t.add(
+                Node::new(Kind::MinSize(Size::new(0, 68)))
+                    .bg(if choice.selected { CARD } else { PAPER })
+                    .border(
+                        if choice.selected { 2 } else { 1 },
+                        if choice.selected { INK } else { INK_3 },
+                        12,
+                    )
+                    .action(action::ENTRY_BASE + i as ActionId)
+                    .feedback(Feedback::Invert),
+                [padded],
+            );
+            items.push(card);
+        }
+    }
+    let close_btn = flex_button(
+        t,
+        s,
+        tr(Msg::CommonClose),
+        Some(action::CLOSE_URL_DROPDOWN),
+        true,
+        false,
+    );
+    let footer = t.fixed(None, Some(60), Some(close_btn));
+    items.push(footer);
+
+    let contents = t.add(Node::column(8).cross(Cross::Stretch), items);
+    let padded = t.pad(Insets::all(20), contents);
+    let card = t.add(Node::column(0).bg(PAPER).border(2, INK, 16), [padded]);
+    let card = t.fixed(Some(580), None, Some(card));
+    let center = t.align(0.5, 0.45, card);
+    let scrim = t.add(
+        Node::plain().bg(INK_MID).action(action::CLOSE_URL_DROPDOWN),
+        [],
+    );
+    let overlay = t.add(Node::new(Kind::Stack), [scrim, center]);
+    t.attach_overlay(overlay);
+}
+
+fn attach_add_url_modal(
+    t: &mut Tree,
+    s: &Styles,
+    keyboard_styles: &Styles,
+    modal: &ZLibraryAddUrlState,
+) {
+    let title = t.label(
+        super::moyue::text("添加自定义网址", "Add Custom URL"),
+        s.font_sm().bold(),
+    );
+    let hint = t.label(
+        super::moyue::text(
+            "请输入 Z-Library 镜像或私有代理地址：",
+            "Enter a Z-Library mirror or proxy URL:",
+        ),
+        s.font_xs().gray(INK_2),
+    );
+    let url_box = input_field_widget(
+        t,
+        s,
+        &modal.keyboard.committed,
+        &modal.keyboard.pinyin,
+        "https://z-library.sk",
+        false,
+        true,
+    );
+    let mut children = vec![title, hint, url_box];
+    if let Some(err) = &modal.error_message {
+        children.push(single_line(t, err, s.font_xs().bold().gray(INK)));
+    }
+    let save_btn = flex_button(
+        t,
+        s,
+        super::moyue::text("保存", "Save"),
+        Some(action::SAVE_ADD_URL),
+        true,
+        false,
+    );
+    let cancel_btn = flex_button(
+        t,
+        s,
+        tr(Msg::ZlibraryCancel),
+        Some(action::CLOSE_ADD_URL),
+        false,
+        false,
+    );
+    let btn_row = t.add(Node::row(10).cross(Cross::Stretch), [save_btn, cancel_btn]);
+    children.push(t.fixed(None, Some(64), Some(btn_row)));
+
+    let contents = t.add(Node::column(10).cross(Cross::Stretch), children);
+    let padded = t.pad(Insets::all(20), contents);
+    let card = t.add(Node::column(0).bg(PAPER).border(2, INK, 16), [padded]);
+    let card = t.fixed(Some(580), None, Some(card));
+    let card_center = t.align(0.5, 0.35, card);
+    let top_area = t.add(Node::column(0).flex(1), [card_center]);
+    let kb_node = build_keyboard(
+        t,
+        keyboard_styles,
+        &modal.keyboard,
+        super::moyue::text("保存", "Save"),
+    );
+    let col = t.add(Node::column(0).cross(Cross::Stretch), [top_area, kb_node]);
+    let scrim = t.add(Node::plain().bg(INK_MID).action(action::CLOSE_ADD_URL), []);
+    let overlay = t.add(Node::new(Kind::Stack), [scrim, col]);
+    t.attach_overlay(overlay);
+}
+
+fn attach_lan_qr_modal(t: &mut Tree, s: &Styles, size: Size, qr_url: &str) {
+    let title = t.label(
+        super::moyue::text("手机扫码输入账号密码", "Scan QR to Sign In"),
+        s.font_sm().bold(),
+    );
+    let hint = t.label(
+        super::moyue::text(
+            "使用手机浏览器扫码，即可直接输入账号和密码：",
+            "Scan with your phone to enter email and password:",
+        ),
+        s.font_xs().gray(INK_2),
+    );
+    let mut children = vec![title, hint];
+    let target = (size.w / 2).min(size.h / 3).min(s.density.px(320));
+    if let Some(image) = super::weread_login::render_qr(qr_url, target) {
+        let side = image.width as i32;
+        let qr = t.custom(ZLibraryQr(image));
+        children.push(t.fixed_pixels(Some(side), Some(side), Some(qr)));
+    }
+    children.push(single_line(t, qr_url, s.font_xs().gray(INK_MID)));
+    let close_btn = flex_button(
+        t,
+        s,
+        tr(Msg::CommonClose),
+        Some(action::CLOSE_LAN_QR),
+        true,
+        false,
+    );
+    children.push(t.fixed(None, Some(60), Some(close_btn)));
+    let contents = t.add(Node::column(10).cross(Cross::Center), children);
+    let padded = t.pad(Insets::all(20), contents);
+    let card = t.add(Node::column(0).bg(PAPER).border(2, INK, 16), [padded]);
+    let card = t.fixed(Some(540), None, Some(card));
+    let center = t.align(0.5, 0.5, card);
+    let scrim = t.add(Node::plain().bg(INK_MID).action(action::CLOSE_LAN_QR), []);
+    let overlay = t.add(Node::new(Kind::Stack), [scrim, center]);
+    t.attach_overlay(overlay);
+}
+
 fn build_login(
     t: &mut Tree,
     s: &Styles,
@@ -650,6 +1071,61 @@ fn build_login(
     }
     let mut items = Vec::new();
 
+    // URL selector row: [Dropdown v] [Refresh] [+ Add]
+    let current_entry = form
+        .entry
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| super::moyue::text("选择网址", "Select URL"));
+    let dropdown_text = match form.entry_status.as_deref().filter(|st| !st.is_empty()) {
+        Some(st) => format!("{current_entry} ({st})"),
+        None => current_entry.to_string(),
+    };
+    let dd_label = single_line(t, &dropdown_text, s.font_xs().bold().gray(INK));
+    let dd_label_col = t.add(Node::column(0).flex(1), [dd_label]);
+    let dd_chevron = t.icon(Icon::ChevronDown, 22, INK);
+    let dd_row = t.add(
+        Node::row(8).cross(Cross::Center),
+        [dd_label_col, dd_chevron],
+    );
+    let dd_pad = t.pad(Insets::vh(10, 14), dd_row);
+    let dd_btn = t.add(
+        Node::column(0)
+            .flex(3)
+            .bg(PAPER)
+            .border(1, INK, 12)
+            .action(action::TOGGLE_URL_DROPDOWN)
+            .feedback(Feedback::Invert),
+        [dd_pad],
+    );
+    let refresh_label = if form.entries_loading {
+        super::moyue::text("测速中", "Probing")
+    } else {
+        super::moyue::text("刷新", "Refresh")
+    };
+    let refresh_btn = flex_button(
+        t,
+        s,
+        refresh_label,
+        (!form.entries_loading).then_some(action::REFRESH_ENTRIES),
+        false,
+        false,
+    );
+    let add_btn = flex_button(
+        t,
+        s,
+        super::moyue::text("+ 添加", "+ Add"),
+        Some(action::OPEN_ADD_URL),
+        false,
+        false,
+    );
+    let url_row = t.add(
+        Node::row(8).cross(Cross::Stretch),
+        [dd_btn, refresh_btn, add_btn],
+    );
+    items.push(t.fixed(None, Some(60), Some(url_row)));
+    items.push(t.gap(0, 6));
+
     if let Some(err) = &form.error_message {
         let icon = t.icon(Icon::SquareInfo, 28, INK);
         let err_label = single_line(t, err, s.font_xs().bold().gray(INK));
@@ -662,7 +1138,9 @@ fn build_login(
             [content],
         );
         items.push(banner);
-        items.push(t.gap(0, 8));
+        items.push(t.gap(0, 4));
+    } else if in_library {
+        // Keep compact vertical budget when Library channel bar is also shown.
     } else {
         let mut hint = Paragraph::plain(
             tr(Msg::ZlibraryLoginHint),
@@ -671,7 +1149,7 @@ fn build_login(
         );
         hint.style.max_lines = Some(2);
         items.push(t.text(hint));
-        items.push(t.gap(0, 8));
+        items.push(t.gap(0, 6));
     }
 
     // Email field
@@ -695,7 +1173,7 @@ fn build_login(
         email_focused,
     );
     let email_touch = t.add(
-        Node::new(Kind::MinSize(Size::new(0, 72)))
+        Node::new(Kind::MinSize(Size::new(0, 64)))
             .action(action::FOCUS_EMAIL)
             .feedback(Feedback::None),
         [email_box],
@@ -703,7 +1181,7 @@ fn build_login(
     items.push(email_label);
     items.push(t.gap(0, 4));
     items.push(email_touch);
-    items.push(t.gap(0, 10));
+    items.push(t.gap(0, 6));
 
     // Password field with visibility toggle
     let pw_focused = form.active_field == ZLibraryLoginField::Password;
@@ -726,7 +1204,7 @@ fn build_login(
         pw_focused,
     );
     let pw_touch = t.add(
-        Node::new(Kind::MinSize(Size::new(0, 72)))
+        Node::new(Kind::MinSize(Size::new(0, 64)))
             .flex(1)
             .action(action::FOCUS_PASSWORD)
             .feedback(Feedback::None),
@@ -752,35 +1230,29 @@ fn build_login(
         .feedback(Feedback::Invert),
         [eye_center],
     );
-    let pw_row = t.add(
-        Node::row(s.density.px(8)).cross(Cross::Center),
-        [pw_touch, eye_btn],
-    );
+    let pw_row = t.add(Node::row(8).cross(Cross::Center), [pw_touch, eye_btn]);
     items.push(pw_label);
     items.push(t.gap(0, 4));
     items.push(pw_row);
-    items.push(t.gap(0, 14));
+    items.push(t.gap(0, 8));
 
-    // Sign-in button
+    // Sign-in button + LAN QR Input button
     let btn_label = if form.is_logging_in {
         tr(Msg::ZlibraryLoggingIn)
     } else {
         tr(Msg::ZlibraryLoginBtn)
     };
-    let label_node = t.label(btn_label, s.font_base().bold().gray(PAPER));
-    let centered = t.align(0.5, 0.5, label_node);
-    let submit = t.add(
-        Node::new(Kind::Fixed {
-            w: None,
-            h: Some(74),
-        })
-        .bg(INK)
-        .border(0, INK, 20)
-        .action(action::LOGIN)
-        .feedback(Feedback::Invert),
-        [centered],
+    let submit = flex_button(t, s, btn_label, Some(action::LOGIN), true, false);
+    let qr_btn = flex_button(
+        t,
+        s,
+        super::moyue::text("扫码输入", "QR Input"),
+        Some(action::OPEN_LAN_QR),
+        false,
+        false,
     );
-    items.push(submit);
+    let action_row = t.add(Node::row(10).cross(Cross::Stretch), [submit, qr_btn]);
+    items.push(t.fixed(None, Some(68), Some(action_row)));
 
     let form_col = t.add(Node::column(0).flex(1), items);
     let form_pad = body_panel(t, form_col, 4, 8, in_library);
@@ -839,8 +1311,14 @@ fn build_browse(
     // Account + remaining daily quota strip
     let acct_text = if browse.email.is_empty() {
         tr(Msg::ZlibraryTitle).to_string()
-    } else {
+    } else if browse.entry.is_empty() {
         tf!(Msg::ZlibraryAccount, email = browse.email)
+    } else {
+        format!(
+            "{} · {}",
+            tf!(Msg::ZlibraryAccount, email = browse.email),
+            browse.entry
+        )
     };
     let quota_text = match browse.quota {
         Some((remaining, limit)) => tf!(Msg::ZlibraryQuota, remaining = remaining, limit = limit),
@@ -1077,6 +1555,7 @@ pub fn build_with_chrome(
         chrome.push(t.pad(Insets::vh(0, home_margin()), channels));
     }
     match view {
+        ZLibraryView::Entries(entries) => build_entries(&mut t, s, entries, &mut chrome),
         ZLibraryView::Checking { message } => {
             chrome.extend(build_checking(&mut t, s, message, in_library));
         }
@@ -1088,7 +1567,7 @@ pub fn build_with_chrome(
         }
     }
     let keyboard_visible = match view {
-        ZLibraryView::Checking { .. } => false,
+        ZLibraryView::Entries(_) | ZLibraryView::Checking { .. } => false,
         ZLibraryView::Login(_) => true,
         ZLibraryView::Browse(browse) => browse.search_input.is_some(),
     };
@@ -1097,6 +1576,15 @@ pub fn build_with_chrome(
     }
     let root = t.add(Node::column(0).cross(Cross::Stretch).bg(PAPER), chrome);
     t.set_root(root);
+    if let ZLibraryView::Login(form) = view {
+        if form.url_dropdown_open {
+            attach_url_dropdown(&mut t, s, &form.entries);
+        } else if let Some(modal) = &form.add_url_modal {
+            attach_add_url_modal(&mut t, s, &keyboard_styles, modal);
+        } else if let Some(qr_url) = &form.lan_qr_url {
+            attach_lan_qr_modal(&mut t, s, size, qr_url);
+        }
+    }
     t
 }
 
@@ -1344,6 +1832,7 @@ mod tests {
             let search = ZLibrarySearchInput::new("test", false);
             let browse = |search_input| {
                 ZLibraryView::Browse(ZLibraryBrowse {
+                    entry: "",
                     email: "reader@example.com",
                     quota: Some((8, 10)),
                     query: "test",
@@ -1472,6 +1961,7 @@ mod tests {
                         })
                         .collect();
                     let browse = ZLibraryBrowse {
+                        entry: "",
                         email: "reader@example.com",
                         quota: Some((8, 10)),
                         query: "三体",
@@ -1517,6 +2007,7 @@ mod tests {
                     // Inline search-input mode
                     let search_input = ZLibrarySearchInput::new("三体", lang == "zh");
                     let search_browse = ZLibraryBrowse {
+                        entry: "",
                         email: "reader@example.com",
                         quota: Some((8, 10)),
                         query: "三体",
@@ -1564,5 +2055,123 @@ mod tests {
                 }
             });
         }
+    }
+
+    fn save_png(c: &crate::canvas::Canvas, path: &std::path::Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut q = c.clone();
+        q.quantize16();
+        let f = std::fs::File::create(path).unwrap();
+        let mut e = png::Encoder::new(std::io::BufWriter::new(f), q.width, q.height);
+        e.set_color(png::ColorType::Grayscale);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header()
+            .and_then(|mut w| w.write_image_data(&q.packed()))
+            .unwrap();
+    }
+
+    #[test]
+    fn render_zlibrary_screenshots() {
+        let make_fonts = || {
+            let mut fonts = Fonts::embedded();
+            if let Ok(face) = fonts.add_face(crate::text::FontData::Static(include_bytes!(
+                "../../assets/test-fonts/CjkFixture-Regular.ttf"
+            ))) {
+                if let Some(cjk) = fonts.add_family("Noto Sans SC", [Some(face), None, None, None])
+                {
+                    fonts.add_fallback(cjk);
+                }
+            }
+            fonts
+        };
+        let shots_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs/tasks/FIX-20261211-CLOUD-ZLIB-UI/screenshots");
+        let profile = crate::geom::Screen::new(1264, 1680, 300).unwrap();
+        let styles = Styles::new(FamilyId(0)).with_density(profile.density);
+        let size = Size::new(1264, 1680);
+        let chrome = || ZLibraryShelfChrome {
+            local_count: 18,
+            channels: ChannelVisibility {
+                readest: true,
+                weread: true,
+                jianguoyun: true,
+            },
+        };
+        let shoot = |name: &str, view: &ZLibraryView<'_>| {
+            let tree = build_with_chrome(&styles, size, &status(), view, Some(chrome()));
+            let mut ui = crate::ui::Ui::with_screen(tree, TextEngine::new(make_fonts()), profile);
+            ui.layout();
+            ui.render();
+            save_png(ui.screen(), &shots_dir.join(name));
+        };
+
+        aristotle_i18n::with_language("zh", || {
+            let mut form = ZLibraryLoginForm::with_email("reader@example.com");
+            form.entry = Some("Z-Library".into());
+            form.entry_status = Some("32 ms".into());
+            form.entries = vec![
+                ZLibraryUrlChoice {
+                    label: "Z-Library".into(),
+                    detail: "https://z-library.sk · 32 ms".into(),
+                    selected: true,
+                },
+                ZLibraryUrlChoice {
+                    label: "Z-Lib GD".into(),
+                    detail: "https://z-lib.gd · 58 ms".into(),
+                    selected: false,
+                },
+                ZLibraryUrlChoice {
+                    label: "Singlelogin".into(),
+                    detail: "https://singlelogin.re · offline".into(),
+                    selected: false,
+                },
+            ];
+            shoot("zlibrary_login.png", &ZLibraryView::Login(&form));
+
+            form.url_dropdown_open = true;
+            shoot("zlibrary_url_dropdown.png", &ZLibraryView::Login(&form));
+            form.url_dropdown_open = false;
+
+            let mut add_modal = ZLibraryAddUrlState::new();
+            add_modal.keyboard.committed = "https://zlib.custom.org".into();
+            form.add_url_modal = Some(add_modal);
+            shoot("zlibrary_add_url.png", &ZLibraryView::Login(&form));
+            form.add_url_modal = None;
+
+            let rows = vec![
+                ZLibraryRow {
+                    title: "三体".into(),
+                    subtitle: "刘慈欣 · 2008 · EPUB · 1.45 MB".into(),
+                    button: Some(RowButton::Open),
+                },
+                ZLibraryRow {
+                    title: "Dune".into(),
+                    subtitle: "Frank Herbert · 1965 · EPUB · 2.10 MB".into(),
+                    button: Some(RowButton::Download),
+                },
+                ZLibraryRow {
+                    title: "Project Hail Mary".into(),
+                    subtitle: "Andy Weir · 2021 · EPUB · 1.80 MB".into(),
+                    button: Some(RowButton::Download),
+                },
+            ];
+            let browse = ZLibraryBrowse {
+                email: "reader@example.com",
+                entry: "Z-Library",
+                quota: Some((8, 10)),
+                query: "三体",
+                search_input: None,
+                busy: false,
+                message: "",
+                total: Some(42),
+                rows: &rows,
+                page_label: "第 1/3 页",
+                can_prev: false,
+                can_next: true,
+            };
+            shoot("zlibrary_browse.png", &ZLibraryView::Browse(browse));
+        });
     }
 }

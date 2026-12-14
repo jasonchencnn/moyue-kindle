@@ -1588,6 +1588,77 @@ fn create_test_epub(path: &Path, title: &str, body_html: &str) {
     zip.finish().unwrap();
 }
 
+#[cfg(feature = "moyue-engine")]
+#[test]
+fn moyue_font_only_reopen_changes_cjk_and_latin_body_pixels() {
+    let _serial = serial();
+    let temp = std::env::temp_dir().join(format!("moyue-font-reopen-{}", std::process::id()));
+    let font_dir = temp.join("user-fonts");
+    std::fs::create_dir_all(&font_dir).unwrap();
+    std::fs::write(
+        font_dir.join("unrelated-file-name.otf"),
+        include_bytes!("../../../../moyue-engine/tests/fixtures/SourceHanSerifCN-subset.otf"),
+    )
+    .unwrap();
+    let cjk_dir = temp.join("prepared-cjk");
+    std::fs::create_dir_all(&cjk_dir).unwrap();
+    std::fs::write(
+        cjk_dir.join("other-file-name.otf"),
+        include_bytes!("../../../../moyue-engine/tests/fixtures/NotoSansSC-subset.otf"),
+    )
+    .unwrap();
+    crate::crengine::register_font_dir(&font_dir).unwrap();
+    let cjk_book = temp.join("cjk.epub");
+    let latin_book = temp.join("latin.epub");
+    create_test_epub(&cjk_book, "CJK", "<p>中文正文，测试世界。</p>");
+    create_test_epub(&latin_book, "Latin", "<p>Body font testing.</p>");
+
+    let base = Style {
+        font_family: "SourceHanSerifCN-Regular".into(),
+        cjk_font_family: "思源宋体 CN".into(),
+        ..Style::pw4()
+    };
+    let first_page = |path, style| {
+        let mut book =
+            Book::open_with_epub_engine(path, style, None, None, Engine::Moyue, 0.0).unwrap();
+        assert_eq!(book.engine(), Engine::Moyue);
+        assert!(!book.can_partial_rerender());
+        let page = book
+            .render_body(book.initial_v2_location().unwrap())
+            .unwrap();
+        assert!(page.data.iter().any(|&gray| gray < 128));
+        page.data
+    };
+    let alternate_cjk = Style {
+        cjk_font_family: "NotoSansSC-Regular".into(),
+        cjk_font_dir: Some(cjk_dir.to_string_lossy().into_owned()),
+        ..base.clone()
+    };
+    assert_ne!(
+        first_page(&cjk_book, &base),
+        first_page(&cjk_book, &alternate_cjk)
+    );
+    assert_eq!(
+        first_page(&latin_book, &base),
+        first_page(&latin_book, &alternate_cjk)
+    );
+
+    let alternate_latin = Style {
+        font_family: "NotoSansSC-Regular".into(),
+        font_dir: cjk_dir.to_string_lossy().into_owned(),
+        ..base.clone()
+    };
+    assert_ne!(
+        first_page(&latin_book, &base),
+        first_page(&latin_book, &alternate_latin)
+    );
+    assert_eq!(
+        first_page(&cjk_book, &base),
+        first_page(&cjk_book, &alternate_latin)
+    );
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
 #[test]
 fn test_cjk_indent_class_style_and_u3000_spaces() {
     let _serial = serial();
@@ -1845,4 +1916,93 @@ fn kf8_renders_and_reopens_a_crengine_xpointer() {
     assert_eq!(reopened.settled_location_of(&position), Some(next));
     assert!(!reopened.mobi().unwrap().converted_now);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "moyue-engine")]
+#[test]
+fn ko2_v2_renders_and_preserves_page_indices() {
+    let _serial = serial();
+    let Some(cache) = cache() else {
+        return;
+    };
+    let Some(data) = use_data_dir(&cache) else {
+        return;
+    };
+    let mut style = Style::pw4();
+    style.width = 1264;
+    style.height = 1680;
+    style.stride = 1264;
+    let path = cache.join(INTERACTIVE_BOOK);
+    let progress = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let mut book =
+        Book::open_with_epub_engine(&path, &style, None, Some(&progress), Engine::Moyue, 0.0)
+            .expect("open test EPUB with moyue-engine");
+    assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 90);
+    assert_eq!(book.engine(), Engine::Moyue);
+
+    assert_eq!(book.known_page_count(), None);
+    assert!(book.idle_pagination_pending());
+    let next = book.next_page(0).unwrap();
+    assert_eq!(book.previous_page(next), Some(0));
+    assert_eq!(book.location_of(&book.position_at(next)), Some(next));
+    let reflow = book.reflow_position_at(next);
+    assert_eq!(book.location_of(&reflow), Some(next));
+    let Position::XPointer { xpointer } = reflow else {
+        panic!("v2 should capture a text anchor");
+    };
+    assert_eq!(
+        book.location_of(&Position::XPointer {
+            xpointer: xpointer.strip_prefix("moyue:").unwrap().into(),
+        }),
+        None
+    );
+    assert!(book.toc_page(0).is_some());
+
+    let mut chrome = Chrome::load(&style).expect("load bundled chrome fonts");
+    let first = book.render_page(0, &mut chrome).unwrap();
+    let second = book.render_location(next, &mut chrome).unwrap();
+    assert_eq!((first.width, first.height), (1264, 1680));
+    let (_, body_height) = style.body();
+    let start = style.body().0 as usize * first.stride;
+    let end = start + body_height as usize * first.stride;
+    assert!(first.data[start..end].iter().any(|&pixel| pixel < 220));
+    assert_ne!(first.data[start..end], second.data[start..end]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while book.idle_pagination_pending() {
+        assert!(std::time::Instant::now() < deadline);
+        book.step_idle_pagination(20).unwrap();
+    }
+    assert!(book.known_page_count().is_some_and(|count| count > 1));
+    assert_eq!(book.next_page(0), Some(next));
+    assert_eq!(book.previous_page(next), Some(0));
+    assert!(data.join("fonts/DejaVuSans-Symbols.ttf").is_file());
+}
+
+#[cfg(feature = "moyue-engine")]
+#[test]
+fn ko2_v2_falls_back_to_crengine_when_first_chapter_exceeds_limit() {
+    let _serial = serial();
+    let Some(cache) = cache() else {
+        return;
+    };
+    let Some(_) = use_data_dir(&cache) else {
+        return;
+    };
+    let temp = std::env::temp_dir().join(format!("v2-fallback-{}", std::process::id()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let path = temp.join("oversize.epub");
+    let comment = "x".repeat(8 * 1024 * 1024);
+    create_test_epub(
+        &path,
+        "Fallback",
+        &format!("<!--{comment}--><p>Readable text.</p>"),
+    );
+    let style = Style::pw4();
+    let mut book = Book::open_with_epub_engine(&path, &style, None, None, Engine::Moyue, 0.0)
+        .expect("crengine should open the chapter after v2 hits its byte limit");
+    assert_eq!(book.engine(), Engine::Crengine);
+    assert!(book
+        .render_page(0, &mut Chrome::load(&style).unwrap())
+        .is_ok());
+    std::fs::remove_dir_all(&temp).unwrap();
 }

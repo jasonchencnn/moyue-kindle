@@ -15,7 +15,7 @@ pub mod geom;
 pub mod input;
 pub mod power;
 
-pub use buffer::{GrayBuffer, BLACK, WHITE};
+pub use buffer::{GrayBuffer, RgbaBuffer, BLACK, WHITE};
 pub use display::{check_present, Display, RefreshMode, RefreshRequest};
 pub use error::{Error, Result};
 pub use geom::{merge_rects, Rect};

@@ -27,7 +27,7 @@ use crate::tree::{
     ActionId, Constraints, Cross, Feedback, Kind, Node, NodeId, PaintCx, Refresh, Tree, Widget,
 };
 use crate::ui::{Ui, UiEvent};
-use crate::widgets::{BookmarkRibbon, FineProgressBar, Slider};
+use crate::widgets::{Battery, BookmarkRibbon, FineProgressBar, Slider};
 use aristotle_i18n::{tf, tr, Msg};
 use std::ops::Range;
 use std::rc::Rc;
@@ -114,6 +114,10 @@ pub mod action {
     pub const JIANGUOYUN_PULL_SYNC: ActionId = 74;
     /// Push the open book's progress and notes to Nutstore.
     pub const JIANGUOYUN_PUSH_SYNC: ActionId = 75;
+    /// Pull the current book's progress from Moyue Cloud.
+    pub const MOYUE_PULL_SYNC: ActionId = 76;
+    /// Push the current book to Moyue Cloud.
+    pub const MOYUE_PUSH_SYNC: ActionId = 77;
 }
 
 /// Which cloud channels the reader's sync row shows.
@@ -122,6 +126,8 @@ pub mod action {
 /// Readest buttons are never taken over by WeRead or Nutstore.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReaderSyncChannels {
+    /// The primary Moyue Cloud account.
+    pub moyue: bool,
     /// The Readest cloud library.
     pub readest: bool,
     /// The WeRead library.
@@ -134,6 +140,7 @@ impl ReaderSyncChannels {
     /// The two channels the older call sites know about.
     pub fn readest_and_weread(readest: bool, weread: bool) -> Self {
         Self {
+            moyue: false,
             readest,
             weread,
             jianguoyun: false,
@@ -142,7 +149,10 @@ impl ReaderSyncChannels {
 
     /// How many channels are on.
     pub fn count(self) -> usize {
-        usize::from(self.readest) + usize::from(self.weread) + usize::from(self.jianguoyun)
+        usize::from(self.moyue)
+            + usize::from(self.readest)
+            + usize::from(self.weread)
+            + usize::from(self.jianguoyun)
     }
 }
 
@@ -897,6 +907,25 @@ pub fn build_menu_for_sync_channels(
             )
         };
         let mut rows = Vec::new();
+        if channels.moyue {
+            let push = wide_btn(
+                t,
+                st,
+                Icon::Upload,
+                super::moyue::text("推送至墨阅云", "Push to Moyue Cloud"),
+                action::MOYUE_PUSH_SYNC,
+            );
+            let pull = wide_btn(
+                t,
+                st,
+                Icon::Download,
+                super::moyue::text("从墨阅云拉取进度", "Pull from Moyue Cloud"),
+                action::MOYUE_PULL_SYNC,
+            );
+            let gap = t.gap(16, 1);
+            let row = t.add(Node::row(0).cross(Cross::Center), [push, gap, pull]);
+            rows.push(t.fixed(None, Some(btn_h), Some(row)));
+        }
         let (btn_pull, btn_push) = if sync_readest {
             let pull = wide_btn(
                 t,
@@ -1180,6 +1209,9 @@ pub struct Reader {
     pub settings: Settings,
     pub families: [FamilyId; 3],
     pub page: NodeId,
+    pub header_clock: NodeId,
+    pub header_battery: NodeId,
+    pub header_battery_pct: NodeId,
     pub footer_chapter: NodeId,
     pub footer_remaining: NodeId,
     pub footer_bar: NodeId,
@@ -1204,6 +1236,7 @@ pub struct Reader {
     blocks: Rc<Vec<Block>>,
     pages: Vec<Vec<Slice>>,
     pub current: usize,
+    pub secs_per_page: f32,
     menu_open: bool,
 }
 
@@ -1214,11 +1247,6 @@ pub enum Command {
     /// Leave the book for the library.
     Library,
 }
-
-/// Fake position of this chapter inside the whole book, for the footer.
-const BOOK_PAGE_OFFSET: usize = 11;
-const BOOK_PAGES: usize = 684;
-const WORDS_PER_MINUTE: f32 = 230.0;
 
 impl Reader {
     fn build_blocks(
@@ -1363,8 +1391,19 @@ impl Reader {
             .feedback(Feedback::None),
             [],
         );
-        let head_text = t.label(head_title, st.font_xs().gray(INK_2));
+        let mut head_para = Paragraph::plain(head_title, st.font_xs().gray(INK_2), Align::Left);
+        head_para.style.max_lines = Some(1);
+        let head_text = t.text(head_para);
         let head_spacer = t.spacer(1);
+        let header_battery_pct = t.label("84%", st.font_xs().gray(INK_2));
+        let header_battery = t.custom(Battery {
+            level: 0.84,
+            charging: false,
+        });
+        let header_clock = t.label("21:38", st.font_xs().gray(INK_2));
+        let head_gap1 = t.gap(10, 1);
+        let head_gap2 = t.gap(14, 1);
+        let head_gap3 = t.gap(12, 1);
         let bookmark_ribbon = t.custom(BookmarkRibbon::new(true, 48, 64));
         let bookmark_align = t.align(1.0, 0.0, bookmark_ribbon);
         let bookmark_btn = t.add(
@@ -1378,7 +1417,17 @@ impl Reader {
         );
         let head_row = t.add(
             Node::row(0).cross(Cross::Center),
-            [head_text, head_spacer, bookmark_btn],
+            [
+                head_text,
+                head_spacer,
+                header_battery_pct,
+                head_gap1,
+                header_battery,
+                head_gap2,
+                header_clock,
+                head_gap3,
+                bookmark_btn,
+            ],
         );
         let head_pad = t.pad(Insets::new(0, 0, 0, m), head_row);
         let head = t.add(Node::new(Kind::Stack), [head_bg, head_pad]);
@@ -1425,14 +1474,14 @@ impl Reader {
             Node::row(0).cross(Cross::Center),
             [footer_bar_node, g24_1, footer_pct, g24_2, footer_page],
         );
-        let foot_r2 = t.fixed(None, Some(32), Some(foot_r2));
+        let foot_r2 = t.fixed(None, Some(38), Some(foot_r2));
 
-        let g18 = t.gap_pixels(1, 18);
+        let g18 = t.gap(1, 12);
         let foot_col = t.add(
             Node::column(0).cross(Cross::Stretch),
             [foot_r1, g18, foot_r2],
         );
-        let foot_pad = t.pad(Insets::new(0, m, 32, m), foot_col);
+        let foot_pad = t.pad(Insets::new(0, m, 24, m), foot_col);
         let foot = t.fixed(None, Some(FOOTER), Some(foot_pad));
 
         let reading = t.add(Node::column(0), [head, page, foot]);
@@ -1466,6 +1515,9 @@ impl Reader {
             settings,
             families,
             page: t.node(page).children[0],
+            header_clock,
+            header_battery,
+            header_battery_pct,
             footer_chapter,
             footer_remaining,
             footer_bar,
@@ -1488,10 +1540,79 @@ impl Reader {
             blocks,
             pages,
             current: 0,
+            secs_per_page: 75.0,
             menu_open: false,
         };
         r.update_position(&mut t);
         (t, r)
+    }
+
+    /// Update the live clock and battery status in the reader header using a
+    /// lightweight partial refresh ([`Refresh::Auto`]), without triggering a
+    /// full-screen flash. Returns `true` if any displayed value changed.
+    pub fn update_status(
+        &mut self,
+        t: &mut Tree,
+        clock: &str,
+        battery_pct: Option<u8>,
+        charging: bool,
+    ) -> bool {
+        let mut changed = false;
+        let current_clock = match &t.node(self.header_clock).kind {
+            Kind::Text { para, .. } => para.text().to_string(),
+            _ => String::new(),
+        };
+        if current_clock != clock {
+            t.set_text(self.header_clock, clock);
+            changed = true;
+        }
+        if let Some(pct) = battery_pct {
+            let pct = pct.min(100);
+            let level = f32::from(pct) / 100.0;
+            let mut bat_changed = false;
+            if let Some(w) = t.widget_mut::<Battery>(self.header_battery) {
+                if (w.level - level).abs() > 0.005 || w.charging != charging {
+                    w.level = level;
+                    w.charging = charging;
+                    bat_changed = true;
+                }
+            }
+            if bat_changed {
+                t.invalidate(self.header_battery, Refresh::Auto);
+                changed = true;
+            }
+            let pct_text = if charging {
+                format!("{pct}%+")
+            } else {
+                format!("{pct}%")
+            };
+            let current_pct = match &t.node(self.header_battery_pct).kind {
+                Kind::Text { para, .. } => para.text().to_string(),
+                _ => String::new(),
+            };
+            if current_pct != pct_text {
+                t.set_text(self.header_battery_pct, &pct_text);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Update the reading speed used for remaining-time estimation, clamped to
+    /// plausible bounds (`5.0..=600.0` seconds per page).
+    pub fn set_secs_per_page(&mut self, secs: f32) {
+        if secs.is_finite() {
+            self.secs_per_page = secs.clamp(5.0, 600.0);
+        }
+    }
+
+    /// Record a forward page turn's dwell duration (seconds) with exponential
+    /// smoothing, ignoring skimming (`< 5 s`) and breaks (`> 600 s`).
+    pub fn record_page_turn_duration(&mut self, secs: f32) {
+        if secs.is_finite() && (5.0..=600.0).contains(&secs) {
+            self.secs_per_page =
+                (self.secs_per_page + 0.15 * (secs - self.secs_per_page)).clamp(5.0, 600.0);
+        }
     }
 
     pub fn page_count(&self) -> usize {
@@ -1508,67 +1629,47 @@ impl Reader {
         self.blocks[i].layout.lines.len()
     }
 
-    /// Words from the start of the current page to the end of the chapter.
-    fn words_left(&self) -> usize {
-        if aristotle_i18n::language() == "zh" {
-            let first = self.pages[self.current]
-                .first()
-                .map(|s| s.block)
-                .unwrap_or(0);
-            ZH_PARAGRAPHS
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i >= first)
-                .map(|(_, p)| p.chars().count())
-                .sum()
-        } else {
-            let first = self.pages[self.current]
-                .first()
-                .map(|s| s.block)
-                .unwrap_or(0);
-            PARAGRAPHS
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| i + 2 >= first)
-                .map(|(_, p)| p.split_whitespace().count())
-                .sum()
-        }
-    }
-
     fn update_position(&mut self, t: &mut Tree) {
         let is_zh = aristotle_i18n::language() == "zh";
-        let minutes = (self.words_left() as f32 / WORDS_PER_MINUTE).ceil() as usize;
+        let total = self.pages.len().max(1);
+        let current_page = (self.current + 1).min(total);
+        let pages_left = total.saturating_sub(current_page);
+        let secs_per_page = if self.secs_per_page.is_finite() {
+            self.secs_per_page.clamp(5.0, 600.0)
+        } else {
+            75.0
+        };
+        let remaining_mins = if pages_left == 0 {
+            0
+        } else {
+            ((pages_left as f32 * secs_per_page) / 60.0).ceil().max(1.0) as usize
+        };
         let (chapter, remaining) = if is_zh {
             (
                 ZH_CHAPTER_TITLE,
-                // The prototype's sample is one page of a longer chapter.
-                tf!(Msg::ReaderChapterMinutesLeft, minutes = 12),
+                if pages_left == 0 {
+                    tr(Msg::ReaderLastPage).to_string()
+                } else {
+                    tf!(Msg::ReaderChapterMinutesLeft, minutes = remaining_mins)
+                },
             )
         } else {
             (
                 CHAPTER_SHORT,
-                if self.current + 1 == self.pages.len() {
+                if pages_left == 0 {
                     tr(Msg::ReaderLastPage).to_string()
                 } else {
-                    tf!(Msg::ReaderMinutesLeft, minutes = minutes)
+                    tf!(Msg::ReaderMinutesLeft, minutes = remaining_mins)
                 },
             )
         };
         t.set_text(self.footer_chapter, chapter);
         t.set_text(self.footer_remaining, &remaining);
 
-        let (pct_str, page_str, frac) = if is_zh {
-            ("43%".to_string(), "128 / 1046".to_string(), 0.43)
-        } else {
-            let book_page = BOOK_PAGE_OFFSET + self.current + 1;
-            let frac = (self.current + 1) as f32 / self.pages.len() as f32;
-            let pct = (frac * 100.0).round() as usize;
-            (
-                format!("{pct}%"),
-                format!("{book_page} / {BOOK_PAGES}"),
-                frac,
-            )
-        };
+        let frac = current_page as f32 / total as f32;
+        let pct = (frac * 100.0).round() as usize;
+        let page_str = format!("{current_page} / {total}");
+        let pct_str = format!("{pct}%");
         t.set_text(self.footer_pct, &pct_str);
         t.set_text(self.footer_page, &page_str);
         t.set_progress(self.footer_bar, frac);
@@ -1607,8 +1708,18 @@ impl Reader {
     }
 
     pub fn set_menu(&mut self, t: &mut Tree, open: bool) {
+        let was_open = self.menu_open;
         self.menu_open = open;
         t.set_hidden(self.menu, !open);
+        if was_open && !open {
+            // Closing dark menu bars over e-ink requires a full GC16 de-ghosting
+            // refresh so no menu residue remains on the reading page.
+            if let Some(root) = t.root() {
+                t.invalidate(root, Refresh::Full);
+            } else {
+                t.invalidate(self.page, Refresh::Full);
+            }
+        }
     }
 
     /// Handles a UI event. Settings that change the text layout rebuild the

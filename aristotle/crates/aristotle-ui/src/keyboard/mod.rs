@@ -10,6 +10,7 @@ pub mod pinyin_data;
 pub mod state;
 
 pub use opencc_data::{to_simplified_char, to_simplified_str};
+pub use pinyin::PinyinScheme;
 pub use state::{InputMode, KeyboardPage, KeyboardState, Shift};
 
 use crate::geom::{Insets, Rect, Size};
@@ -36,7 +37,80 @@ pub mod action {
     pub const DELETE: ActionId = 524;
     pub const CONFIRM: ActionId = 525;
     pub const SHIFT: ActionId = 526;
+    pub const SCHEME_FULL: ActionId = 527;
+    pub const SCHEME_XIAOHE: ActionId = 528;
+    pub const SCHEME_ZIRANMA: ActionId = 529;
+    pub const SCHEME_CYCLE: ActionId = 530;
     pub const KEY_BASE: ActionId = 600; // 600 + char codepoint
+}
+
+/// Dispatches a keyboard action ID to `KeyboardState`.
+///
+/// Returns `true` if the action was recognized and handled (excluding `CONFIRM`,
+/// which is owned by the host screen).
+pub fn handle_action(state: &mut KeyboardState, id: ActionId) -> bool {
+    match id {
+        action::CAND_PREV => {
+            state.prev_cand_page();
+            true
+        }
+        action::CAND_NEXT => {
+            state.next_cand_page();
+            true
+        }
+        id if (action::CAND_BASE..action::CAND_BASE + 10).contains(&id) => {
+            state.pick_candidate((id - action::CAND_BASE) as usize)
+        }
+        action::MODE_ZH => {
+            state.set_mode(InputMode::Chinese);
+            true
+        }
+        action::MODE_EN => {
+            state.set_mode(InputMode::English);
+            true
+        }
+        action::SCHEME_FULL => {
+            state.set_scheme(PinyinScheme::Full);
+            true
+        }
+        action::SCHEME_XIAOHE => {
+            state.set_scheme(PinyinScheme::Xiaohe);
+            true
+        }
+        action::SCHEME_ZIRANMA => {
+            state.set_scheme(PinyinScheme::Ziranma);
+            true
+        }
+        action::SCHEME_CYCLE => {
+            state.cycle_scheme();
+            true
+        }
+        action::TOGGLE_PAGE => {
+            state.toggle_page();
+            true
+        }
+        action::SPACE => {
+            state.press_space();
+            true
+        }
+        action::DELETE => {
+            state.press_delete();
+            true
+        }
+        action::SHIFT => {
+            state.press_shift();
+            true
+        }
+        id if id >= action::KEY_BASE => {
+            if let Some(ch) = char::from_u32(id - action::KEY_BASE) {
+                state.press_key(ch);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Single-line input box widget displaying committed text, underlined uncommitted pinyin, and cursor.
@@ -143,17 +217,25 @@ pub fn build_input_box_secret(
     )
 }
 
-/// Builds the candidate bar displaying up to 7 candidates and pagination arrows.
+/// Builds the candidate bar displaying up to 7 candidates (or predictive associations),
+/// pagination arrows, and the Chinese pinyin scheme switcher (`全拼 / 小鹤 / 自然`).
 pub fn build_candidate_bar(t: &mut Tree, s: &Styles, state: &KeyboardState) -> NodeId {
-    if state.all_candidates.is_empty() {
+    let scheme_bar = build_scheme_bar(t, s, state);
+    let current_cands = state.current_candidate_labels();
+
+    if current_cands.is_empty() {
         let spacer = t.spacer(1);
+        let row = t.add(
+            Node::row(s.density.px(8)).cross(Cross::Center),
+            [scheme_bar, spacer],
+        );
         return t.add(
             Node::new(Kind::Fixed {
                 w: None,
                 h: Some(s.density.px(88)),
             })
             .in_pixels(),
-            [spacer],
+            [row],
         );
     }
 
@@ -168,33 +250,36 @@ pub fn build_candidate_bar(t: &mut Tree, s: &Styles, state: &KeyboardState) -> N
     })
     .in_pixels();
     if prev_active {
-        prev_node = prev_node
-            .action(action::CAND_PREV)
-            .feedback(Feedback::Invert);
+        prev_node = prev_node.action(action::CAND_PREV).feedback(Feedback::None);
     }
     let prev_align = t.align(0.5, 0.5, prev_icon);
     let prev_btn = t.add(prev_node, [prev_align]);
 
-    // Candidate buttons
+    // Candidate buttons (pinyin chars or predictive association words)
     let mut cand_nodes = Vec::new();
-    let current_cands = state.current_candidates();
+    if state.is_showing_associations() {
+        let badge = t.label(
+            "联想",
+            TextStyle::new(FamilyId(0), 24.0)
+                .at_density(s.density)
+                .gray(INK_2),
+        );
+        cand_nodes.push(t.pad(Insets::vh(0, 6), badge));
+    }
 
-    for (i, &ch) in current_cands.iter().enumerate() {
+    for (i, text) in current_cands.iter().enumerate() {
         let label = t.label(
-            &ch.to_string(),
-            TextStyle::new(FamilyId(0), 40.0)
+            text,
+            TextStyle::new(FamilyId(0), 38.0)
                 .at_density(s.density)
                 .gray(INK),
         );
-        let pad = t.pad(Insets::vh(0, 14), label);
-        // The button keeps the 9 mm touch target on both axes. A 600 x 800
-        // panel at 167 DPI used to lay the word out at its natural 28 x 36
-        // px, under the 36 px minimum; the floor is in reference pixels so
-        // every panel scales it to its own finger-sized target.
+        let pad = t.pad(Insets::vh(0, 12), label);
+        // The button keeps the 9 mm touch target on both axes.
         let btn = t.add(
             Node::new(Kind::MinSize(Size::new(64, 64)))
                 .action(action::CAND_BASE + (i as ActionId))
-                .feedback(Feedback::Invert),
+                .feedback(Feedback::None),
             [pad],
         );
         cand_nodes.push(btn);
@@ -227,16 +312,14 @@ pub fn build_candidate_bar(t: &mut Tree, s: &Styles, state: &KeyboardState) -> N
     })
     .in_pixels();
     if next_active {
-        next_node = next_node
-            .action(action::CAND_NEXT)
-            .feedback(Feedback::Invert);
+        next_node = next_node.action(action::CAND_NEXT).feedback(Feedback::None);
     }
     let next_align = t.align(0.5, 0.5, next_icon);
     let next_btn = t.add(next_node, [next_align]);
 
     let bar = t.add(
         Node::row(s.density.px(8)).cross(Cross::Center),
-        [prev_btn, cands_row, next_btn],
+        [scheme_bar, prev_btn, cands_row, next_btn],
     );
 
     t.add(
@@ -249,7 +332,53 @@ pub fn build_candidate_bar(t: &mut Tree, s: &Styles, state: &KeyboardState) -> N
     )
 }
 
-/// Builds a single keyboard key button with rounded corners, fine black border, and A2 touch inversion.
+/// Builds the compact pinyin scheme selector (`全拼 | 小鹤 | 自然`) in the candidate bar.
+fn build_scheme_bar(t: &mut Tree, s: &Styles, state: &KeyboardState) -> NodeId {
+    let schemes = [
+        (PinyinScheme::Full, action::SCHEME_FULL),
+        (PinyinScheme::Xiaohe, action::SCHEME_XIAOHE),
+        (PinyinScheme::Ziranma, action::SCHEME_ZIRANMA),
+    ];
+    let mut btns = Vec::with_capacity(3);
+    for (scheme, act) in schemes {
+        let active = state.mode == InputMode::Chinese && state.scheme == scheme;
+        let lbl = t.label(
+            scheme.label(),
+            TextStyle::new(FamilyId(0), 26.0)
+                .at_density(s.density)
+                .gray(if active { 255 } else { INK }),
+        );
+        let align = t.align(0.5, 0.5, lbl);
+        let btn = t.add(
+            Node::new(Kind::Fixed {
+                w: Some(s.density.px(80)),
+                h: Some(s.density.px(64)),
+            })
+            .in_pixels()
+            .bg(if active { 0 } else { 255 })
+            .border(0, 0, 12)
+            .action(act)
+            .feedback(Feedback::None),
+            [align],
+        );
+        btns.push(btn);
+    }
+    let row = t.add(Node::row(s.density.px(4)).cross(Cross::Center), btns);
+    let pad = t.pad(Insets::all(4), row);
+    t.add(
+        Node::new(Kind::Fixed {
+            w: None,
+            h: Some(s.density.px(72)),
+        })
+        .in_pixels()
+        .bg(255)
+        .border(1, 0, 16),
+        [pad],
+    )
+}
+
+/// Builds a single keyboard key button with rounded corners, fine black border,
+/// and no press-down inversion (avoids A2 residue and full-screen GLKW16 coalescing).
 fn build_key(
     t: &mut Tree,
     s: &Styles,
@@ -275,7 +404,7 @@ fn build_key(
         .in_pixels()
         .bg(255)
         .border(1, 0, 16)
-        .feedback(Feedback::Invert)
+        .feedback(Feedback::None)
         .action(action::KEY_BASE + (ch as ActionId)),
         [align],
     )
@@ -300,7 +429,7 @@ fn build_shift_key(t: &mut Tree, s: &Styles, shift: Shift) -> NodeId {
         .in_pixels()
         .bg(if on { 0 } else { 255 })
         .border(1, 0, 16)
-        .feedback(Feedback::Invert)
+        .feedback(Feedback::None)
         .action(action::SHIFT),
         [align],
     )
@@ -374,7 +503,7 @@ fn build_letter_page(
         .bg(if zh_active { 0 } else { 255 })
         .border(0, 0, 14)
         .action(action::MODE_ZH)
-        .feedback(Feedback::Invert),
+        .feedback(Feedback::None),
         [zh_align],
     );
 
@@ -395,7 +524,7 @@ fn build_letter_page(
         .bg(if !zh_active { 0 } else { 255 })
         .border(0, 0, 14)
         .action(action::MODE_EN)
-        .feedback(Feedback::Invert),
+        .feedback(Feedback::None),
         [en_align],
     );
 
@@ -432,7 +561,7 @@ fn build_letter_page(
         .bg(255)
         .border(1, 0, 20)
         .action(action::TOGGLE_PAGE)
-        .feedback(Feedback::Invert),
+        .feedback(Feedback::None),
         [num_align],
     );
 
@@ -454,7 +583,7 @@ fn build_letter_page(
         .bg(255)
         .border(1, 0, 20)
         .action(action::SPACE)
-        .feedback(Feedback::Invert),
+        .feedback(Feedback::None),
         [space_align],
     );
 
@@ -470,7 +599,7 @@ fn build_letter_page(
         .bg(255)
         .border(1, 0, 20)
         .action(action::DELETE)
-        .feedback(Feedback::Invert),
+        .feedback(Feedback::None),
         [del_align],
     );
 
@@ -492,7 +621,7 @@ fn build_letter_page(
         .bg(0)
         .border(0, 0, 20)
         .action(action::CONFIRM)
-        .feedback(Feedback::Invert),
+        .feedback(Feedback::None),
         [action_align],
     );
 
@@ -509,7 +638,7 @@ fn build_letter_page(
 /// Builds the numeric/symbol page.
 fn build_symbol_page(t: &mut Tree, s: &Styles, action_label: &str) -> NodeId {
     let row1 = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
-    let row2 = ['-', '/', ':', ';', '(', ')', '¥', '$', '&', '@'];
+    let row2 = ['-', '_', '/', ':', ';', '(', ')', '$', '&', '@'];
     // The full stop the login form needs: no email address and no server URL
     // can be typed without it (device, QA-103).
     let row3 = ['!', '?', '\'', '"', '#', '%', '*', '+', '=', '.'];
@@ -554,7 +683,7 @@ fn build_symbol_page(t: &mut Tree, s: &Styles, action_label: &str) -> NodeId {
         .bg(255)
         .border(1, 0, 20)
         .action(action::TOGGLE_PAGE)
-        .feedback(Feedback::Invert),
+        .feedback(Feedback::None),
         [abc_align],
     );
 
@@ -575,7 +704,7 @@ fn build_symbol_page(t: &mut Tree, s: &Styles, action_label: &str) -> NodeId {
         .bg(255)
         .border(1, 0, 20)
         .action(action::SPACE)
-        .feedback(Feedback::Invert),
+        .feedback(Feedback::None),
         [space_align],
     );
 
@@ -590,7 +719,7 @@ fn build_symbol_page(t: &mut Tree, s: &Styles, action_label: &str) -> NodeId {
         .bg(255)
         .border(1, 0, 20)
         .action(action::DELETE)
-        .feedback(Feedback::Invert),
+        .feedback(Feedback::None),
         [del_align],
     );
 
@@ -611,7 +740,7 @@ fn build_symbol_page(t: &mut Tree, s: &Styles, action_label: &str) -> NodeId {
         .bg(0)
         .border(0, 0, 20)
         .action(action::CONFIRM)
-        .feedback(Feedback::Invert),
+        .feedback(Feedback::None),
         [action_align],
     );
 
@@ -756,6 +885,266 @@ mod tests {
                 .map(|i| NodeId(i as u32))
                 .any(|n| ui.tree.node(n).action == Some(action));
             assert!(found, "no key for action {action} on the symbol page");
+        }
+    }
+
+    fn load_cjk_fonts_for_test() -> Fonts {
+        let mut fonts = Fonts::embedded();
+        let candidates = [
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+        ];
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(face) = fonts.add_face(crate::text::FontData::Shared(
+                    std::sync::Arc::new(bytes),
+                )) {
+                    if let Some(family) =
+                        fonts.add_family("CJK-QA", [Some(face), None, None, None])
+                    {
+                        fonts.add_fallback(family);
+                        break;
+                    }
+                }
+            }
+        }
+        fonts
+    }
+
+    fn find_action_rect(ui: &Ui, target: ActionId) -> Rect {
+        for i in 0..ui.tree.len() {
+            let id = NodeId(i as u32);
+            if ui.tree.node(id).action == Some(target) {
+                return ui.tree.rect(id);
+            }
+        }
+        panic!("action {target} not found in UI tree");
+    }
+
+    fn hit_test_action(ui: &Ui, target: ActionId) -> ActionId {
+        let r = find_action_rect(ui, target);
+        let pt = crate::geom::Point {
+            x: r.x + r.w / 2,
+            y: r.y + r.h / 2,
+        };
+        let hit_node = match ui.tree.hit(pt) {
+            crate::tree::Hit::Target(n) => n,
+            other => panic!(
+                "hit({pt:?}) missed center of action {target} ({r:?}), got {other:?}"
+            ),
+        };
+        let hit_act = ui
+            .tree
+            .node(hit_node)
+            .action
+            .unwrap_or_else(|| panic!("hit node {hit_node:?} has no action"));
+        assert_eq!(
+            hit_act, target,
+            "hit at center {pt:?} of {target} hit wrong action {hit_act}"
+        );
+        hit_act
+    }
+
+    fn save_png(canvas: &crate::canvas::Canvas, path: &std::path::Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create qa screenshot dir");
+        }
+        let file = std::fs::File::create(path).expect("create png file");
+        let writer = std::io::BufWriter::new(file);
+        let mut encoder = png::Encoder::new(writer, canvas.width, canvas.height);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut png_writer = encoder.write_header().expect("write png header");
+        png_writer
+            .write_image_data(&canvas.pixels)
+            .expect("write png data");
+    }
+
+    #[test]
+    fn fb10_e2e_hit_test_scheme_buttons_and_phrases_ko2_and_pw2() {
+        use crate::screens::readest_login::{self, ReadestLoginState};
+        use crate::screens::search::{self, SearchIndex};
+        use crate::status::StatusLine;
+
+        let profiles = [
+            ("KO2", Screen::new(1264, 1680, 300).unwrap()),
+            ("PW2", Screen::new(758, 1024, 212).unwrap()),
+        ];
+
+        for (name, profile) in profiles {
+            let mut styles = Styles::new(FamilyId(0));
+            styles.density = profile.density;
+            let index = SearchIndex::build(&[]);
+            let status = StatusLine::default();
+            let mut kb_state = KeyboardState::new();
+
+            let build_search_ui = |kb: &KeyboardState| {
+                let mut t = Tree::new();
+                let (root, search_ui) = search::build_search_screen(
+                    &mut t,
+                    &styles,
+                    &[],
+                    &mut |_| None,
+                    &index,
+                    kb,
+                    &status,
+                );
+                t.set_root(root);
+                let mut ui = Ui::with_screen(t, TextEngine::new(load_cjk_fonts_for_test()), profile);
+                ui.layout();
+                (ui, search_ui)
+            };
+
+            // 1. Tap Xiaohe -> Ziranma -> Full via hit_test + real SearchUi::handle_action
+            let (ui, mut search_ui) = build_search_ui(&kb_state);
+            let act = hit_test_action(&ui, action::SCHEME_XIAOHE);
+            search_ui.handle_action(act);
+            kb_state = search_ui.keyboard;
+            assert_eq!(
+                kb_state.scheme,
+                PinyinScheme::Xiaohe,
+                "{name}: Xiaohe button click failed"
+            );
+
+            let (ui, mut search_ui) = build_search_ui(&kb_state);
+            let act = hit_test_action(&ui, action::SCHEME_ZIRANMA);
+            search_ui.handle_action(act);
+            kb_state = search_ui.keyboard;
+            assert_eq!(
+                kb_state.scheme,
+                PinyinScheme::Ziranma,
+                "{name}: Ziranma button click failed"
+            );
+
+            let (ui, mut search_ui) = build_search_ui(&kb_state);
+            let act = hit_test_action(&ui, action::SCHEME_FULL);
+            search_ui.handle_action(act);
+            kb_state = search_ui.keyboard;
+            assert_eq!(
+                kb_state.scheme,
+                PinyinScheme::Full,
+                "{name}: Full button click failed"
+            );
+
+            // Also verify ReadestLoginState routes SCHEME_* actions
+            let mut login_state = ReadestLoginState::new();
+            let mut lt = Tree::new();
+            let lroot =
+                readest_login::build_readest_login_screen(&mut lt, &styles, &login_state, &status);
+            lt.set_root(lroot);
+            let mut lui = Ui::with_screen(lt, TextEngine::new(Fonts::embedded()), profile);
+            lui.layout();
+            let lact = hit_test_action(&lui, action::SCHEME_XIAOHE);
+            login_state.handle_action(lact);
+            assert_eq!(
+                login_state.keyboard.scheme,
+                PinyinScheme::Xiaohe,
+                "{name}: ReadestLoginState Xiaohe click failed"
+            );
+
+            // 2. Full Pinyin: tap 'n' 'i' 'h' 'a' 'o' -> top candidate "你好" -> tap candidate -> committed "你好"
+            for ch in ['n', 'i', 'h', 'a', 'o'] {
+                let (ui, mut search_ui) = build_search_ui(&kb_state);
+                let act = hit_test_action(&ui, action::KEY_BASE + ch as ActionId);
+                search_ui.handle_action(act);
+                kb_state = search_ui.keyboard;
+            }
+            assert_eq!(
+                kb_state.all_candidates.first().map(String::as_str),
+                Some("你好"),
+                "{name}: Full Pinyin 'nihao' should have '你好' first, got {:?}",
+                &kb_state.all_candidates[..kb_state.all_candidates.len().min(5)]
+            );
+            if name == "KO2" {
+                let (mut ui, _) = build_search_ui(&kb_state);
+                ui.render_clean();
+                save_png(
+                    ui.screen(),
+                    std::path::Path::new(
+                        "/Volumes/jasonchen/MyVault/Projects/readest墨水屏/_control/qa/FB-10/ko2_ime_nihao_full.png",
+                    ),
+                );
+            }
+
+            let (ui, mut search_ui) = build_search_ui(&kb_state);
+            let cand_act = hit_test_action(&ui, action::CAND_BASE);
+            search_ui.handle_action(cand_act);
+            kb_state = search_ui.keyboard;
+            assert_eq!(kb_state.committed, "你好");
+
+            // 3. Xiaohe Shuangpin: switch via hit_test, tap 'n' 'i' 'h' 'c' -> "你好"; tap 'u' 'l' -> "双"
+            kb_state.clear();
+            let (ui, mut search_ui) = build_search_ui(&kb_state);
+            let act = hit_test_action(&ui, action::SCHEME_XIAOHE);
+            search_ui.handle_action(act);
+            kb_state = search_ui.keyboard;
+            assert_eq!(kb_state.scheme, PinyinScheme::Xiaohe);
+
+            for ch in ['n', 'i', 'h', 'c'] {
+                let (ui, mut search_ui) = build_search_ui(&kb_state);
+                let act = hit_test_action(&ui, action::KEY_BASE + ch as ActionId);
+                search_ui.handle_action(act);
+                kb_state = search_ui.keyboard;
+            }
+            assert!(
+                kb_state.all_candidates.iter().any(|s| s == "你好"),
+                "{name}: Xiaohe 'nihc' should contain '你好', got {:?}",
+                &kb_state.all_candidates[..kb_state.all_candidates.len().min(5)]
+            );
+            if name == "KO2" {
+                let (mut ui, _) = build_search_ui(&kb_state);
+                ui.render_clean();
+                save_png(
+                    ui.screen(),
+                    std::path::Path::new(
+                        "/Volumes/jasonchen/MyVault/Projects/readest墨水屏/_control/qa/FB-10/ko2_ime_xiaohe_active.png",
+                    ),
+                );
+            }
+
+            kb_state.clear();
+            for ch in ['u', 'l'] {
+                let (ui, mut search_ui) = build_search_ui(&kb_state);
+                let act = hit_test_action(&ui, action::KEY_BASE + ch as ActionId);
+                search_ui.handle_action(act);
+                kb_state = search_ui.keyboard;
+            }
+            assert!(
+                kb_state.all_candidates.iter().any(|s| s == "双"),
+                "{name}: Xiaohe 'ul' should contain '双'"
+            );
+
+            // 4. Ziranma Shuangpin: switch via hit_test, tap 'n' 'i' 'h' 'k' -> "你好"
+            kb_state.clear();
+            let (ui, mut search_ui) = build_search_ui(&kb_state);
+            let act = hit_test_action(&ui, action::SCHEME_ZIRANMA);
+            search_ui.handle_action(act);
+            kb_state = search_ui.keyboard;
+            assert_eq!(kb_state.scheme, PinyinScheme::Ziranma);
+
+            for ch in ['n', 'i', 'h', 'k'] {
+                let (ui, mut search_ui) = build_search_ui(&kb_state);
+                let act = hit_test_action(&ui, action::KEY_BASE + ch as ActionId);
+                search_ui.handle_action(act);
+                kb_state = search_ui.keyboard;
+            }
+            assert!(
+                kb_state.all_candidates.iter().any(|s| s == "你好"),
+                "{name}: Ziranma 'nihk' should contain '你好', got {:?}",
+                &kb_state.all_candidates[..kb_state.all_candidates.len().min(5)]
+            );
+            if name == "KO2" {
+                let (mut ui, _) = build_search_ui(&kb_state);
+                ui.render_clean();
+                save_png(
+                    ui.screen(),
+                    std::path::Path::new(
+                        "/Volumes/jasonchen/MyVault/Projects/readest墨水屏/_control/qa/FB-10/ko2_ime_ziranma_active.png",
+                    ),
+                );
+            }
         }
     }
 }

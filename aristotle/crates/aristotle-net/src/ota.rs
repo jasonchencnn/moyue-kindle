@@ -15,10 +15,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::File;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -36,6 +37,103 @@ pub const MAX_MANIFEST_BYTES: u64 = 4096;
 
 /// The largest package the app downloads, in bytes.
 pub const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Primary direct-connection OTA base URL (Oracle 8443, fast in China evenings).
+pub const DIRECT_BASE_URL: &str = "https://ota-direct.chen-cn.top:8443/moyue/ota/chan";
+
+/// Fallback OTA base URL via Cloudflare.
+pub const FALLBACK_BASE_URL: &str = "https://me.chen-cn.top/moyue/ota/chan";
+
+/// Default ordered OTA origins: direct first, Cloudflare fallback second.
+pub const DEFAULT_BASE_URLS: [&str; 2] = [DIRECT_BASE_URL, FALLBACK_BASE_URL];
+
+/// Low-speed melt-down threshold in bytes per second (20 KB/s).
+pub const LOW_SPEED_LIMIT_BPS: u64 = 20 * 1024;
+
+/// Low-speed melt-down sustained window (15 seconds).
+pub const LOW_SPEED_WINDOW: Duration = Duration::from_secs(15);
+
+/// Resolve ordered OTA base URLs from an explicit override, `OTA_BASE_URLS`
+/// (comma-separated), `OTA_BASE_URL`, or the default direct->Cloudflare list.
+pub fn resolve_origins(
+    base_url: Option<&str>,
+    base_urls_env: Option<&str>,
+    base_url_env: Option<&str>,
+) -> Vec<String> {
+    if let Some(single) = base_url
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        return vec![single.to_string()];
+    }
+    if let Some(list) = base_urls_env {
+        let parsed: Vec<String> = list
+            .split(',')
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if let Some(single) = base_url_env
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        return vec![single.to_string()];
+    }
+    DEFAULT_BASE_URLS.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Default ordered OTA origins, honoring `OTA_BASE_URLS` and `OTA_BASE_URL`.
+pub fn default_origins() -> Vec<String> {
+    let urls_env = std::env::var("OTA_BASE_URLS").ok();
+    let url_env = std::env::var("OTA_BASE_URL").ok();
+    resolve_origins(None, urls_env.as_deref(), url_env.as_deref())
+}
+
+/// Derive ordered package download URLs across `origins`.
+///
+/// Manifests served by any mirror may still list the canonical Cloudflare
+/// `package=` URL; when `package` starts with any known origin prefix, we
+/// rewrite its relative path onto each configured origin in order.
+pub fn package_urls_for_origins(package: &Url, origins: &[String]) -> Vec<Url> {
+    let raw = package.to_string();
+    let mut matched_rel: Option<&str> = None;
+
+    for origin in origins
+        .iter()
+        .map(String::as_str)
+        .chain(DEFAULT_BASE_URLS.iter().copied())
+    {
+        let norm = origin.trim_end_matches('/');
+        if let Some(rest) = raw.strip_prefix(norm) {
+            if let Some(rel) = rest.strip_prefix('/') {
+                matched_rel = Some(rel);
+                break;
+            }
+        }
+    }
+
+    let Some(rel) = matched_rel else {
+        return vec![package.clone()];
+    };
+
+    let mut out = Vec::new();
+    for origin in origins {
+        let candidate = format!("{}/{}", origin.trim_end_matches('/'), rel);
+        if let Ok(url) = Url::parse(&candidate) {
+            if !out.contains(&url) {
+                out.push(url);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(package.clone());
+    }
+    out
+}
 
 /// The fields of a manifest, each of them exactly once.
 const FIELDS: [&str; 11] = [
@@ -225,8 +323,10 @@ impl std::error::Error for ManifestError {}
 pub struct Rules {
     /// The prefix both URLs must start with, e.g.
     /// "https://me.chen-cn.top/moyue/ota/oasis2-5.16/". `None` accepts any
-    /// host.
+    /// host unless `prefixes` is non-empty.
     pub prefix: Option<String>,
+    /// Optional list of allowed URL prefixes (used for multi-origin OTA).
+    pub prefixes: Vec<String>,
     /// Whether plain `http://` is accepted. A device only ever speaks
     /// https; the tests' server does not.
     pub allow_http: bool,
@@ -237,6 +337,16 @@ impl Rules {
     pub fn device(prefix: impl Into<String>) -> Rules {
         Rules {
             prefix: Some(prefix.into()),
+            prefixes: Vec::new(),
+            allow_http: false,
+        }
+    }
+
+    /// The rules of a device with multiple allowed origin prefixes, https only.
+    pub fn device_any(prefixes: Vec<String>) -> Rules {
+        Rules {
+            prefix: None,
+            prefixes,
             allow_http: false,
         }
     }
@@ -399,8 +509,16 @@ fn parse_size(text: &str) -> Option<u64> {
 
 /// The URL of the package or of the source, checked against the rules.
 fn check_url(raw: &str, field: &'static str, rules: &Rules) -> Result<Url, ManifestError> {
-    if let Some(prefix) = &rules.prefix {
-        if !raw.starts_with(prefix.as_str()) {
+    if rules.prefix.is_some() || !rules.prefixes.is_empty() {
+        let matches_single = rules
+            .prefix
+            .as_deref()
+            .is_some_and(|prefix| raw.starts_with(prefix));
+        let matches_any = rules
+            .prefixes
+            .iter()
+            .any(|prefix| raw.starts_with(prefix.as_str()));
+        if !matches_single && !matches_any {
             return Err(ManifestError::BadValue {
                 field,
                 detail: format!("{raw:?} is not under the allowed path"),
@@ -537,6 +655,11 @@ pub enum OtaError {
     },
     /// The manifest is not text.
     NotText,
+    /// Download speed stayed below the minimum threshold for too long.
+    LowSpeed {
+        bytes_per_sec: u64,
+        window_secs: u64,
+    },
     Io(std::io::Error),
 }
 
@@ -556,6 +679,13 @@ impl fmt::Display for OtaError {
                 write!(f, "the package's SHA-256 is {actual}, expected {expected}")
             }
             OtaError::NotText => f.write_str("the manifest is not text"),
+            OtaError::LowSpeed {
+                bytes_per_sec,
+                window_secs,
+            } => write!(
+                f,
+                "the download was too slow ({bytes_per_sec} B/s over {window_secs}s)"
+            ),
             OtaError::Io(e) => e.fmt(f),
         }
     }
@@ -613,6 +743,94 @@ pub fn fetch_for_device(
     Ok(manifest)
 }
 
+/// Try fetching a device manifest across `origins` in order, falling back on
+/// network/TLS/timeout/HTTP errors and returning the first valid manifest.
+pub fn fetch_for_device_with_fallback(
+    client: &Client,
+    origins: &[String],
+    rules: &Rules,
+    device: &str,
+    channel: &str,
+    firmware: &str,
+) -> Result<Manifest, OtaError> {
+    let mut last_err: Option<OtaError> = None;
+    for origin in origins {
+        let raw = format!("{}/{}/manifest.txt", origin.trim_end_matches('/'), channel);
+        let url = match Url::parse(&raw) {
+            Ok(url) => url,
+            Err(e) => {
+                last_err = Some(OtaError::Manifest(ManifestError::BadValue {
+                    field: "channel",
+                    detail: format!("{raw:?} is not a usable address: {e}"),
+                }));
+                continue;
+            }
+        };
+        match fetch_for_device(client, &url, rules, device, channel, firmware) {
+            Ok(manifest) => return Ok(manifest),
+            Err(e) => {
+                eprintln!("ota manifest check failed on {origin}: {e}");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or(OtaError::Manifest(ManifestError::MissingField("channel"))))
+}
+
+/// Tracks sustained low download speed (`< min_bps` over `window`).
+#[derive(Debug)]
+struct LowSpeedMonitor {
+    min_bps: u64,
+    window: Duration,
+    window_start: Instant,
+    window_bytes: u64,
+}
+
+impl LowSpeedMonitor {
+    fn new(min_bps: u64, window: Duration, now: Instant) -> Self {
+        Self {
+            min_bps,
+            window,
+            window_start: now,
+            window_bytes: 0,
+        }
+    }
+
+    fn record(&mut self, bytes: usize, now: Instant) -> Result<(), OtaError> {
+        self.window_bytes += bytes as u64;
+        let elapsed = now.saturating_duration_since(self.window_start);
+        if elapsed < self.window {
+            return Ok(());
+        }
+        let elapsed_ms = elapsed.as_millis().max(1);
+        let actual_bps = ((self.window_bytes as u128 * 1000) / elapsed_ms) as u64;
+        if actual_bps < self.min_bps {
+            return Err(OtaError::LowSpeed {
+                bytes_per_sec: actual_bps,
+                window_secs: self.window.as_secs(),
+            });
+        }
+        self.window_start = now;
+        self.window_bytes = 0;
+        Ok(())
+    }
+}
+
+/// Compute the SHA-256 of an existing file on disk in lowercase hex.
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
 /// Download the package of `manifest`, check its size and its digest, and
 /// leave it under its final name.
 ///
@@ -628,93 +846,274 @@ pub fn download_package(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(OtaProgress),
 ) -> Result<PathBuf, OtaError> {
+    download_package_with_origins(client, manifest, &[], target, cancel, progress)
+}
+
+/// Download the package of `manifest` across `origins` in order, supporting
+/// HTTP `Range` resume on `target.part`, low-speed melt-down (`< 20 KB/s` for
+/// `15s`), and automatic fallback to the next origin.
+pub fn download_package_with_origins(
+    client: &Client,
+    manifest: &Manifest,
+    origins: &[String],
+    target: &PackageTarget,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(OtaProgress),
+) -> Result<PathBuf, OtaError> {
+    download_package_inner(
+        client,
+        manifest,
+        origins,
+        target,
+        cancel,
+        LOW_SPEED_LIMIT_BPS,
+        LOW_SPEED_WINDOW,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_package_inner(
+    client: &Client,
+    manifest: &Manifest,
+    origins: &[String],
+    target: &PackageTarget,
+    cancel: &AtomicBool,
+    low_speed_bps: u64,
+    low_speed_window: Duration,
+    progress: &mut dyn FnMut(OtaProgress),
+) -> Result<PathBuf, OtaError> {
     if let Some(parent) = target.part.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut sink = DigestWriter::new(&target.part)?;
+
     let version = Some(manifest.version.clone());
-    // The bar starts at zero: the reader shows an empty bar while the first
-    // bytes are on their way.
+
+    // If a complete .part file is already on disk, verify it before hitting the network.
+    if let Ok(meta) = std::fs::metadata(&target.part) {
+        let len = meta.len();
+        if len == manifest.size {
+            if let Ok(digest) = sha256_file(&target.part) {
+                if digest == manifest.sha256 {
+                    progress(OtaProgress {
+                        stage: OtaStage::Staging,
+                        percent: 100,
+                        downloaded_bytes: len,
+                        total_bytes: Some(manifest.size),
+                        target_version: version.clone(),
+                        error: None,
+                    });
+                    std::fs::rename(&target.part, &target.verified)?;
+                    progress(OtaProgress {
+                        stage: OtaStage::ReadyToApply,
+                        percent: 100,
+                        downloaded_bytes: len,
+                        total_bytes: Some(manifest.size),
+                        target_version: version,
+                        error: None,
+                    });
+                    return Ok(target.verified.clone());
+                }
+            }
+            let _ = std::fs::remove_file(&target.part);
+        } else if len > manifest.size {
+            let _ = std::fs::remove_file(&target.part);
+        }
+    }
+
+    let urls = if origins.is_empty() {
+        vec![manifest.package.clone()]
+    } else {
+        package_urls_for_origins(&manifest.package, origins)
+    };
+
+    let initial_offset = std::fs::metadata(&target.part)
+        .map(|m| m.len())
+        .unwrap_or(0);
     progress(OtaProgress {
         stage: OtaStage::Downloading,
-        percent: 0,
-        downloaded_bytes: 0,
+        percent: OtaProgress::percent_of(initial_offset, Some(manifest.size)),
+        downloaded_bytes: initial_offset,
         total_bytes: Some(manifest.size),
         target_version: version.clone(),
         error: None,
     });
-    let outcome = client.download(
-        &Request::get(manifest.package.clone()),
-        &mut sink,
-        MAX_PACKAGE_BYTES,
-        cancel,
-        &mut |bytes, total| {
-            let total = total.or(Some(manifest.size));
-            progress(OtaProgress {
-                stage: OtaStage::Downloading,
-                percent: OtaProgress::percent_of(bytes, total),
-                downloaded_bytes: bytes,
-                total_bytes: total,
-                target_version: version.clone(),
-                error: None,
-            });
-        },
-    );
-    let bytes = sink.finish()?;
-    if let Err(e) = outcome {
-        let _ = std::fs::remove_file(&target.part);
-        return Err(OtaError::Http(e));
+
+    let mut last_err: Option<OtaError> = None;
+
+    for url in &urls {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(OtaError::Http(HttpError::Cancelled));
+        }
+
+        match download_from_url(
+            client,
+            url,
+            manifest,
+            target,
+            cancel,
+            low_speed_bps,
+            low_speed_window,
+            progress,
+        ) {
+            Ok(bytes) => {
+                progress(OtaProgress {
+                    stage: OtaStage::Verifying,
+                    percent: 100,
+                    downloaded_bytes: bytes,
+                    total_bytes: Some(manifest.size),
+                    target_version: version.clone(),
+                    error: None,
+                });
+                if bytes != manifest.size {
+                    let _ = std::fs::remove_file(&target.part);
+                    last_err = Some(OtaError::SizeMismatch {
+                        expected: manifest.size,
+                        actual: bytes,
+                    });
+                    eprintln!(
+                        "ota package size mismatch from {url}: got {bytes}, expected {}",
+                        manifest.size
+                    );
+                    continue;
+                }
+                let digest = sha256_file(&target.part)?;
+                if digest != manifest.sha256 {
+                    let _ = std::fs::remove_file(&target.part);
+                    last_err = Some(OtaError::DigestMismatch {
+                        expected: manifest.sha256.clone(),
+                        actual: digest,
+                    });
+                    eprintln!("ota package digest mismatch from {url}");
+                    continue;
+                }
+
+                progress(OtaProgress {
+                    stage: OtaStage::Staging,
+                    percent: 100,
+                    downloaded_bytes: bytes,
+                    total_bytes: Some(manifest.size),
+                    target_version: version.clone(),
+                    error: None,
+                });
+                std::fs::rename(&target.part, &target.verified)?;
+                progress(OtaProgress {
+                    stage: OtaStage::ReadyToApply,
+                    percent: 100,
+                    downloaded_bytes: bytes,
+                    total_bytes: Some(manifest.size),
+                    target_version: version,
+                    error: None,
+                });
+                return Ok(target.verified.clone());
+            }
+            Err(OtaError::Http(HttpError::Cancelled)) => {
+                return Err(OtaError::Http(HttpError::Cancelled));
+            }
+            Err(e) => {
+                eprintln!("ota package download failed on {url}: {e}");
+                last_err = Some(e);
+            }
+        }
     }
 
-    progress(OtaProgress {
-        stage: OtaStage::Verifying,
-        percent: 100,
-        downloaded_bytes: bytes,
-        total_bytes: Some(manifest.size),
-        target_version: version.clone(),
-        error: None,
-    });
-    if bytes != manifest.size {
-        let _ = std::fs::remove_file(&target.part);
-        return Err(OtaError::SizeMismatch {
-            expected: manifest.size,
-            actual: bytes,
-        });
-    }
-    let digest = sink.digest();
-    if digest != manifest.sha256 {
-        let _ = std::fs::remove_file(&target.part);
-        return Err(OtaError::DigestMismatch {
-            expected: manifest.sha256.clone(),
-            actual: digest,
-        });
-    }
-
-    progress(OtaProgress {
-        stage: OtaStage::Staging,
-        percent: 100,
-        downloaded_bytes: bytes,
-        total_bytes: Some(manifest.size),
-        target_version: version.clone(),
-        error: None,
-    });
-    // The verified package takes its final name in one step.
-    std::fs::rename(&target.part, &target.verified)?;
-    progress(OtaProgress {
-        stage: OtaStage::ReadyToApply,
-        percent: 100,
-        downloaded_bytes: bytes,
-        total_bytes: Some(manifest.size),
-        target_version: version,
-        error: None,
-    });
-    Ok(target.verified.clone())
+    Err(last_err.unwrap_or(OtaError::Status(0)))
 }
 
-/// A file that hashes what it writes.
+#[allow(clippy::too_many_arguments)]
+fn download_from_url(
+    client: &Client,
+    url: &Url,
+    manifest: &Manifest,
+    target: &PackageTarget,
+    cancel: &AtomicBool,
+    low_speed_bps: u64,
+    low_speed_window: Duration,
+    progress: &mut dyn FnMut(OtaProgress),
+) -> Result<u64, OtaError> {
+    let version = Some(manifest.version.clone());
+    let mut offset = std::fs::metadata(&target.part)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if offset >= manifest.size {
+        let _ = std::fs::remove_file(&target.part);
+        offset = 0;
+    }
+
+    let mut req = Request::get(url.clone());
+    if offset > 0 {
+        req = req.header("Range", &format!("bytes={offset}-"));
+    }
+
+    let (mut resp, _) = client.exchange(&req, |_| true)?;
+    let mut status = resp.status().as_u16();
+
+    // If the server rejects our Range (416), discard the stale .part and retry from 0.
+    if status == 416 && offset > 0 {
+        let _ = std::fs::remove_file(&target.part);
+        offset = 0;
+        let fresh_req = Request::get(url.clone());
+        let (fresh_resp, _) = client.exchange(&fresh_req, |_| true)?;
+        resp = fresh_resp;
+        status = resp.status().as_u16();
+    }
+
+    let mut sink = match status {
+        206 if offset > 0 => DigestWriter::resume(&target.part, offset)?,
+        200 => DigestWriter::new(&target.part)?,
+        _ => return Err(OtaError::Status(status)),
+    };
+
+    let content_len = resp.body().content_length();
+    if let Some(len) = content_len {
+        if sink.bytes + len > MAX_PACKAGE_BYTES {
+            return Err(OtaError::Http(HttpError::TooLarge(MAX_PACKAGE_BYTES)));
+        }
+    }
+
+    let mut reader = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_PACKAGE_BYTES)
+        .reader();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut monitor = LowSpeedMonitor::new(low_speed_bps, low_speed_window, Instant::now());
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = sink.finish();
+            return Err(OtaError::Http(HttpError::Cancelled));
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let _ = sink.finish();
+                return Err(OtaError::Io(e));
+            }
+        };
+        sink.write_all(&buf[..n])?;
+        if let Err(e) = monitor.record(n, Instant::now()) {
+            let _ = sink.finish();
+            return Err(e);
+        }
+        progress(OtaProgress {
+            stage: OtaStage::Downloading,
+            percent: OtaProgress::percent_of(sink.bytes, Some(manifest.size)),
+            downloaded_bytes: sink.bytes,
+            total_bytes: Some(manifest.size),
+            target_version: version.clone(),
+            error: None,
+        });
+    }
+
+    Ok(sink.finish()?)
+}
+
+/// A file that tracks bytes written to `.part`.
 struct DigestWriter {
     file: File,
-    hasher: Sha256,
     bytes: u64,
 }
 
@@ -722,14 +1121,16 @@ impl DigestWriter {
     fn new(path: &Path) -> std::io::Result<DigestWriter> {
         Ok(DigestWriter {
             file: File::create(path)?,
-            hasher: Sha256::new(),
             bytes: 0,
         })
     }
 
-    /// The digest of what was written, in lowercase hex.
-    fn digest(&self) -> String {
-        hex_lower(&self.hasher.clone().finalize())
+    fn resume(path: &Path, existing_bytes: u64) -> std::io::Result<DigestWriter> {
+        let file = OpenOptions::new().append(true).open(path)?;
+        Ok(DigestWriter {
+            file,
+            bytes: existing_bytes,
+        })
     }
 
     /// The file is closed and its bytes are on the disk.
@@ -743,7 +1144,6 @@ impl DigestWriter {
 impl Write for DigestWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.file.write(buf)?;
-        self.hasher.update(&buf[..n]);
         self.bytes += n as u64;
         Ok(n)
     }
@@ -1060,6 +1460,7 @@ mod tests {
         let text = manifest_text(&base, "1.2.3", &digest_of(bytes), bytes.len() as u64);
         let rules = Rules {
             prefix: Some(base),
+            prefixes: Vec::new(),
             allow_http: true,
         };
         let m = parse_manifest(&text, &rules).unwrap();
@@ -1071,6 +1472,7 @@ mod tests {
         let server = Server::start(|_| Reply::text(200, "MOYUE-OTA-1\n"));
         let rules = Rules {
             prefix: Some(format!("http://127.0.0.1:{}/", server.url("/").port())),
+            prefixes: Vec::new(),
             allow_http: true,
         };
         let url = server.url("/manifest.txt");
@@ -1086,6 +1488,7 @@ mod tests {
         let server = Server::start(move |_| Reply::text(200, &text));
         let rules = Rules {
             prefix: Some(base.to_string()),
+            prefixes: Vec::new(),
             allow_http: true,
         };
         let url = server.url("/manifest.txt");
@@ -1175,6 +1578,7 @@ mod tests {
         let server = Server::start(move |_| Reply::text(200, &text));
         let rules = Rules {
             prefix: Some(base.to_string()),
+            prefixes: Vec::new(),
             allow_http: true,
         };
         let url = server.url("/manifest.txt");
@@ -1203,5 +1607,183 @@ mod tests {
         assert_eq!(OtaProgress::percent_of(200, Some(100)), 100);
         // Without a size there is no share to show.
         assert_eq!(OtaProgress::percent_of(200, None), 0);
+    }
+
+    #[test]
+    fn origin_list_resolution_orders_direct_before_cloudflare_and_honors_overrides() {
+        assert_eq!(
+            resolve_origins(None, None, None),
+            vec![DIRECT_BASE_URL.to_string(), FALLBACK_BASE_URL.to_string()]
+        );
+        assert_eq!(
+            resolve_origins(None, None, Some("https://mirror.example.org/ota/chan/")),
+            vec!["https://mirror.example.org/ota/chan".to_string()]
+        );
+        assert_eq!(
+            resolve_origins(
+                None,
+                Some("https://a.example.org/ota/ , https://b.example.org/ota"),
+                Some("https://ignored.example.org/ota")
+            ),
+            vec![
+                "https://a.example.org/ota".to_string(),
+                "https://b.example.org/ota".to_string()
+            ]
+        );
+        assert_eq!(
+            resolve_origins(
+                Some("https://explicit.example.org/ota/"),
+                Some("https://a.example.org/ota"),
+                Some("https://b.example.org/ota")
+            ),
+            vec!["https://explicit.example.org/ota".to_string()]
+        );
+    }
+
+    #[test]
+    fn package_urls_rewrite_canonical_prefix_across_configured_origins() {
+        let pkg =
+            Url::parse("https://me.chen-cn.top/moyue/ota/chan/0DU-5.16.2.1.1/p.tar.gz").unwrap();
+        let origins = vec![DIRECT_BASE_URL.to_string(), FALLBACK_BASE_URL.to_string()];
+        let urls = package_urls_for_origins(&pkg, &origins);
+        assert_eq!(
+            urls.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec![
+                "https://ota-direct.chen-cn.top:8443/moyue/ota/chan/0DU-5.16.2.1.1/p.tar.gz",
+                "https://me.chen-cn.top/moyue/ota/chan/0DU-5.16.2.1.1/p.tar.gz",
+            ]
+        );
+    }
+
+    #[test]
+    fn manifest_and_package_fall_back_when_primary_origin_fails() {
+        let payload: Vec<u8> = (0..12_000u32).map(|i| (i % 251) as u8).collect();
+        let digest = digest_of(&payload);
+
+        let primary = Server::start(|_| Reply::text(503, "primary down"));
+        let served = payload.clone();
+        let secondary = Server::start(move |req| {
+            if req.path.ends_with("/manifest.txt") {
+                let base = "https://me.chen-cn.top/moyue/ota/chan/ko2-5.16/";
+                Reply::text(
+                    200,
+                    &manifest_text(base, "1.2.3", &digest, served.len() as u64),
+                )
+            } else {
+                Reply::typed(200, "application/gzip", &served)
+            }
+        });
+
+        let origins = vec![
+            format!(
+                "http://127.0.0.1:{}/moyue/ota/chan",
+                primary.url("/").port()
+            ),
+            format!(
+                "http://127.0.0.1:{}/moyue/ota/chan",
+                secondary.url("/").port()
+            ),
+        ];
+        let rules = Rules {
+            prefix: None,
+            prefixes: vec![
+                "https://me.chen-cn.top/moyue/ota/chan/ko2-5.16/".to_string(),
+                format!(
+                    "http://127.0.0.1:{}/moyue/ota/chan/ko2-5.16/",
+                    secondary.url("/").port()
+                ),
+            ],
+            allow_http: true,
+        };
+        let manifest = fetch_for_device_with_fallback(
+            &client(),
+            &origins,
+            &rules,
+            "oasis2",
+            "ko2-5.16",
+            "5.16",
+        )
+        .unwrap();
+        assert_eq!(manifest.version, "1.2.3");
+
+        let dir = std::env::temp_dir().join("aristotle-ota-fallback");
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = PackageTarget::in_dir(&dir, "package.tar.gz");
+        let cancel = AtomicBool::new(false);
+        let path = download_package_with_origins(
+            &client(),
+            &manifest,
+            &origins,
+            &target,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert_eq!(primary.requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn download_resumes_from_part_file_with_range_206_and_handles_200_restart() {
+        let payload: Vec<u8> = (0..10_000u32).map(|i| (i % 199) as u8).collect();
+        let split = 4096usize;
+        let served = payload.clone();
+        let server = Server::start(move |req| {
+            if let Some(range) = req.header("range") {
+                let start: usize = range
+                    .strip_prefix("bytes=")
+                    .and_then(|s| s.strip_suffix('-'))
+                    .and_then(|s| s.parse().ok())
+                    .unwrap();
+                Reply::typed(206, "application/gzip", &served[start..]).with_header(
+                    "Content-Range",
+                    &format!("bytes {}-{}/{}", start, served.len() - 1, served.len()),
+                )
+            } else {
+                Reply::typed(200, "application/gzip", &served)
+            }
+        });
+
+        let (manifest, _) = manifest_of(&server, &payload);
+        let dir = std::env::temp_dir().join("aristotle-ota-resume-206");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = PackageTarget::in_dir(&dir, "package.tar.gz");
+        std::fs::write(&target.part, &payload[..split]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let path = download_package(&client(), &manifest, &target, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        let reqs = server.requests.lock().unwrap();
+        assert_eq!(
+            reqs[0].header("range"),
+            Some(format!("bytes={split}-").as_str())
+        );
+
+        // Now test a server that ignores Range and replies 200 OK from byte 0.
+        let served2 = payload.clone();
+        let full_server = Server::start(move |_| Reply::typed(200, "application/gzip", &served2));
+        let (manifest2, _) = manifest_of(&full_server, &payload);
+        let dir2 = std::env::temp_dir().join("aristotle-ota-resume-200");
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let target2 = PackageTarget::in_dir(&dir2, "package.tar.gz");
+        std::fs::write(&target2.part, &payload[..split]).unwrap();
+        let path2 =
+            download_package(&client(), &manifest2, &target2, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(std::fs::read(&path2).unwrap(), payload);
+    }
+
+    #[test]
+    fn low_speed_monitor_triggers_meltdown_when_sustained_below_threshold() {
+        let t0 = Instant::now();
+        let mut monitor = LowSpeedMonitor::new(LOW_SPEED_LIMIT_BPS, Duration::from_secs(15), t0);
+        // Before 15s, even 1 KB does not trigger.
+        assert!(monitor.record(1024, t0 + Duration::from_secs(10)).is_ok());
+        // At 15s with only 2 KB total (~136 B/s < 20 KB/s), melt-down triggers.
+        let err = monitor
+            .record(1024, t0 + Duration::from_secs(15))
+            .unwrap_err();
+        assert!(matches!(err, OtaError::LowSpeed { .. }));
     }
 }

@@ -26,7 +26,7 @@
 pub mod book;
 #[cfg(all(test, feature = "crengine"))]
 mod book_tests;
-#[cfg(feature = "crengine")]
+#[cfg(any(feature = "crengine", feature = "moyue-engine"))]
 pub mod crengine;
 pub mod fixed;
 pub mod formatting_progress;
@@ -35,10 +35,14 @@ mod kf8;
 pub mod lang;
 pub mod locator;
 pub mod mobi;
+#[cfg(feature = "moyue-engine")]
+pub mod moyue;
 pub mod notes;
 pub mod page;
 pub mod partial;
 pub mod position;
+#[cfg(feature = "moyue-engine")]
+pub mod preview;
 pub mod restyle;
 pub mod richtext;
 #[cfg(feature = "hal")]

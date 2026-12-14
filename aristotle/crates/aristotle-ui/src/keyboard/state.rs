@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! State management for the screen keyboard and input method.
 
-use super::pinyin;
+use super::pinyin::{self, PinyinScheme};
 
 /// Keyboard input mode: Chinese (pinyin) or English (direct text).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -32,8 +32,10 @@ pub enum Shift {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyboardState {
     pub mode: InputMode,
+    /// Active Chinese pinyin scheme (Full / Xiaohe / Ziranma).
+    pub scheme: PinyinScheme,
     pub page: KeyboardPage,
-    /// Uncommitted pinyin syllable string (e.g. "hong").
+    /// Uncommitted pinyin syllable string (e.g. "hong" or Shuangpin "vs").
     pub pinyin: String,
     /// Text already committed to the input field.
     pub committed: String,
@@ -41,8 +43,10 @@ pub struct KeyboardState {
     pub cand_page: usize,
     /// Number of candidates displayed per page (default: 7).
     pub cands_per_page: usize,
-    /// Cached candidates for the current pinyin string.
-    pub all_candidates: Vec<char>,
+    /// Cached phrase and single-character candidates for the current pinyin string.
+    pub all_candidates: Vec<String>,
+    /// Predictive association candidates shown after committing text.
+    pub associations: Vec<String>,
     /// Uppercase state for English letter input.
     pub shift: Shift,
 }
@@ -60,12 +64,14 @@ impl KeyboardState {
     pub fn new() -> Self {
         Self {
             mode: InputMode::Chinese,
+            scheme: PinyinScheme::Full,
             page: KeyboardPage::Letters,
             pinyin: String::new(),
             committed: String::new(),
             cand_page: 0,
             cands_per_page: Self::DEFAULT_CANDS_PER_PAGE,
             all_candidates: Vec::new(),
+            associations: Vec::new(),
             shift: Shift::Off,
         }
     }
@@ -82,23 +88,41 @@ impl KeyboardState {
         if !self.committed.is_empty() {
             self.committed.clone()
         } else if !self.all_candidates.is_empty() {
-            self.all_candidates[0].to_string()
+            self.all_candidates[0].clone()
         } else {
             self.pinyin.clone()
         }
     }
 
-    /// Total number of candidate pages for the current pinyin.
-    pub fn total_cand_pages(&self) -> usize {
-        if self.all_candidates.is_empty() {
-            0
+    /// Returns true when the candidate bar is displaying predictive associations
+    /// (i.e. Chinese mode, no uncommitted pinyin, and non-empty associations).
+    pub fn is_showing_associations(&self) -> bool {
+        self.mode == InputMode::Chinese && self.pinyin.is_empty() && !self.associations.is_empty()
+    }
+
+    /// Total number of active candidate entries (pinyin candidates or associations).
+    pub fn total_candidate_count(&self) -> usize {
+        if !self.all_candidates.is_empty() {
+            self.all_candidates.len()
+        } else if self.is_showing_associations() {
+            self.associations.len()
         } else {
-            self.all_candidates.len().div_ceil(self.cands_per_page)
+            0
         }
     }
 
-    /// The slice of candidates visible on the current page.
-    pub fn current_candidates(&self) -> &[char] {
+    /// Total number of candidate pages for the current pinyin or associations.
+    pub fn total_cand_pages(&self) -> usize {
+        let total = self.total_candidate_count();
+        if total == 0 {
+            0
+        } else {
+            total.div_ceil(self.cands_per_page)
+        }
+    }
+
+    /// The slice of pinyin candidates visible on the current page.
+    pub fn current_candidates(&self) -> &[String] {
         if self.all_candidates.is_empty() {
             &[]
         } else {
@@ -109,6 +133,31 @@ impl KeyboardState {
                 let end = (start + self.cands_per_page).min(self.all_candidates.len());
                 &self.all_candidates[start..end]
             }
+        }
+    }
+
+    /// Labels visible on the current candidate page (pinyin chars or association words).
+    pub fn current_candidate_labels(&self) -> Vec<String> {
+        if !self.all_candidates.is_empty() {
+            self.current_candidates().to_vec()
+        } else if self.is_showing_associations() {
+            let start = self.cand_page * self.cands_per_page;
+            if start >= self.associations.len() {
+                Vec::new()
+            } else {
+                let end = (start + self.cands_per_page).min(self.associations.len());
+                self.associations[start..end].to_vec()
+            }
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn refresh_associations(&mut self) {
+        if self.mode == InputMode::Chinese && self.pinyin.is_empty() && !self.committed.is_empty() {
+            self.associations = pinyin::associations(&self.committed);
+        } else {
+            self.associations.clear();
         }
     }
 
@@ -126,12 +175,14 @@ impl KeyboardState {
             && self.page == KeyboardPage::Letters
             && ch.is_ascii_alphabetic()
         {
+            self.associations.clear();
             self.pinyin.push(ch.to_ascii_lowercase());
-            self.all_candidates = pinyin::candidates(&self.pinyin);
+            self.all_candidates = pinyin::candidates_for_scheme(&self.pinyin, self.scheme);
             self.cand_page = 0;
             return;
         }
         // Direct commitment (English mode or Symbol page or non-letter key).
+        self.associations.clear();
         if ch.is_ascii_alphabetic() && self.shift != Shift::Off {
             self.committed.push(ch.to_ascii_uppercase());
             if self.shift == Shift::Once {
@@ -144,21 +195,24 @@ impl KeyboardState {
 
     /// Handles space key press.
     ///
-    /// In Chinese mode with candidates: commits the first candidate.
+    /// In Chinese mode with candidates: commits the first candidate and loads associations.
     /// In Chinese mode with uncommitted pinyin but no candidates: commits pinyin directly.
     /// Otherwise: appends a space character.
     pub fn press_space(&mut self) {
         if self.mode == InputMode::Chinese && !self.all_candidates.is_empty() {
-            self.committed.push(self.all_candidates[0]);
+            self.committed.push_str(&self.all_candidates[0]);
             self.pinyin.clear();
             self.all_candidates.clear();
             self.cand_page = 0;
+            self.refresh_associations();
         } else if !self.pinyin.is_empty() {
             self.committed.push_str(&self.pinyin);
             self.pinyin.clear();
             self.all_candidates.clear();
+            self.associations.clear();
             self.cand_page = 0;
         } else {
+            self.associations.clear();
             self.committed.push(' ');
         }
     }
@@ -172,27 +226,42 @@ impl KeyboardState {
             self.all_candidates = if self.pinyin.is_empty() {
                 Vec::new()
             } else {
-                pinyin::candidates(&self.pinyin)
+                pinyin::candidates_for_scheme(&self.pinyin, self.scheme)
             };
             self.cand_page = 0;
+            if self.pinyin.is_empty() {
+                self.refresh_associations();
+            }
         } else if !self.committed.is_empty() {
             self.committed.pop();
+            self.cand_page = 0;
+            self.refresh_associations();
         }
     }
 
-    /// Picks a candidate by index on the current candidate page (0-based).
+    /// Picks a candidate (pinyin character or predictive association) by 0-based index on the current page.
     pub fn pick_candidate(&mut self, index_on_page: usize) -> bool {
         let global_idx = self.cand_page * self.cands_per_page + index_on_page;
-        if global_idx < self.all_candidates.len() {
-            let chosen = self.all_candidates[global_idx];
-            self.committed.push(chosen);
-            self.pinyin.clear();
-            self.all_candidates.clear();
-            self.cand_page = 0;
-            true
-        } else {
-            false
+        if !self.all_candidates.is_empty() {
+            if global_idx < self.all_candidates.len() {
+                let chosen = self.all_candidates[global_idx].clone();
+                self.committed.push_str(&chosen);
+                self.pinyin.clear();
+                self.all_candidates.clear();
+                self.cand_page = 0;
+                self.refresh_associations();
+                return true;
+            }
+            return false;
         }
+        if self.is_showing_associations() && global_idx < self.associations.len() {
+            let chosen = self.associations[global_idx].clone();
+            self.committed.push_str(&chosen);
+            self.cand_page = 0;
+            self.refresh_associations();
+            return true;
+        }
+        false
     }
 
     pub fn prev_cand_page(&mut self) {
@@ -217,7 +286,30 @@ impl KeyboardState {
                 self.cand_page = 0;
             }
             self.mode = mode;
+            if mode == InputMode::English {
+                self.associations.clear();
+            } else {
+                self.refresh_associations();
+            }
         }
+    }
+
+    /// Sets the Chinese pinyin scheme (Full / Xiaohe / Ziranma) and ensures Chinese mode.
+    pub fn set_scheme(&mut self, scheme: PinyinScheme) {
+        self.mode = InputMode::Chinese;
+        if self.scheme != scheme {
+            self.scheme = scheme;
+            self.cand_page = 0;
+            if !self.pinyin.is_empty() {
+                self.all_candidates = pinyin::candidates_for_scheme(&self.pinyin, self.scheme);
+            }
+        }
+    }
+
+    /// Cycles the Chinese pinyin scheme: Full -> Xiaohe -> Ziranma -> Full.
+    pub fn cycle_scheme(&mut self) {
+        let next = self.scheme.next();
+        self.set_scheme(next);
     }
 
     /// Cycles the shift key: off → next letter uppercase → caps lock → off.
@@ -248,6 +340,7 @@ impl KeyboardState {
         self.committed.clear();
         self.cand_page = 0;
         self.all_candidates.clear();
+        self.associations.clear();
         self.page = KeyboardPage::Letters;
     }
 }
@@ -268,7 +361,7 @@ mod tests {
         }
         assert_eq!(state.pinyin, "hong");
         assert!(!state.all_candidates.is_empty());
-        assert_eq!(state.all_candidates[0], '红');
+        assert_eq!(state.all_candidates[0], "红");
 
         // Pick 1st candidate "红"
         assert!(state.pick_candidate(0));
@@ -281,7 +374,7 @@ mod tests {
             state.press_key(c);
         }
         assert_eq!(state.pinyin, "lou");
-        assert_eq!(state.all_candidates[0], '楼');
+        assert_eq!(state.all_candidates[0], "楼");
 
         // Space selects 1st candidate
         state.press_space();
@@ -387,5 +480,91 @@ mod tests {
         state.prev_cand_page();
         assert_eq!(state.cand_page, 0);
         assert_eq!(state.current_candidates(), &page0[..]);
+    }
+
+    #[test]
+    fn xiaohe_and_ziranma_shuangpin_expansion() {
+        let mut state = KeyboardState::new();
+        state.set_scheme(PinyinScheme::Xiaohe);
+
+        // Xiaohe: u + l -> shuang
+        state.press_key('u');
+        state.press_key('l');
+        assert!(
+            state.all_candidates.iter().any(|c| c == "双"),
+            "Xiaohe 'ul' should produce '双', got {:?}",
+            &state.all_candidates[..state.all_candidates.len().min(10)]
+        );
+        state.clear();
+
+        // Xiaohe: v + s -> zhong
+        state.set_scheme(PinyinScheme::Xiaohe);
+        state.press_key('v');
+        state.press_key('s');
+        assert!(
+            state.all_candidates.iter().any(|c| c == "中"),
+            "Xiaohe 'vs' should produce '中'"
+        );
+        state.clear();
+
+        // Ziranma: u + d -> shuang
+        state.set_scheme(PinyinScheme::Ziranma);
+        state.press_key('u');
+        state.press_key('d');
+        assert!(
+            state.all_candidates.iter().any(|c| c == "双"),
+            "Ziranma 'ud' should produce '双'"
+        );
+        state.clear();
+
+        // Ziranma: l + b -> lou
+        state.set_scheme(PinyinScheme::Ziranma);
+        state.press_key('l');
+        state.press_key('b');
+        assert!(
+            state.all_candidates.iter().any(|c| c == "楼"),
+            "Ziranma 'lb' should produce '楼'"
+        );
+    }
+
+    #[test]
+    fn predictive_association_and_return_to_pinyin() {
+        let mut state = KeyboardState::new();
+        state.set_scheme(PinyinScheme::Xiaohe);
+
+        // Type 'v' 's' -> 'zhong' -> pick '中'
+        state.press_key('v');
+        state.press_key('s');
+        let zhong_idx = state
+            .all_candidates
+            .iter()
+            .position(|c| c == "中")
+            .expect("'中' should be in candidates");
+        state.cand_page = zhong_idx / state.cands_per_page;
+        assert!(state.pick_candidate(zhong_idx % state.cands_per_page));
+        assert_eq!(state.committed, "中");
+
+        // Associations should automatically appear (e.g. "国", "文", ...)
+        assert!(state.is_showing_associations());
+        assert!(
+            state.associations.iter().any(|s| s == "国"),
+            "Expected '国' in associations after '中', got {:?}",
+            state.associations
+        );
+
+        // Pick association "国"
+        let guo_idx = state
+            .associations
+            .iter()
+            .position(|s| s == "国")
+            .expect("'国' association");
+        state.cand_page = guo_idx / state.cands_per_page;
+        assert!(state.pick_candidate(guo_idx % state.cands_per_page));
+        assert_eq!(state.committed, "中国");
+
+        // Typing a new letter switches back to pinyin candidates
+        state.press_key('h');
+        assert!(!state.is_showing_associations());
+        assert!(!state.all_candidates.is_empty());
     }
 }

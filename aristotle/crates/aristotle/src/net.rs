@@ -38,6 +38,8 @@ pub const JIANGUOYUN_IMPORT: &str = "jianguoyun.json";
 
 /// What a worker thread finished, for the main loop.
 pub enum Done {
+    /// Work completed for the separate primary cloud account.
+    Moyue(crate::moyue::Done),
     /// Log in or register.
     Login {
         register: bool,
@@ -73,6 +75,11 @@ pub enum Done {
     Ota {
         generation: u64,
         report: crate::ota::Report,
+    },
+    /// Background proxy connectivity probe finished.
+    ProxyTest {
+        generation: u64,
+        result: Result<u64, String>,
     },
     /// Background Readest startup token pre-warm finished.
     ReadestPrewarmed {
@@ -252,9 +259,13 @@ pub(crate) enum BookSourceDone {
 
 /// Z-Library worker messages, consumed by the Z-Library screen controller.
 pub(crate) enum ZLibraryDone {
+    /// Entry list fetched from the cloud service (or its local fallback).
+    Entries {
+        token: u64,
+        entries: Vec<aristotle_net::zlibrary::ZLibraryEntry>,
+    },
     Session {
         token: u64,
-        new_device_token: Option<String>,
         result: Result<
             aristotle_net::zlibrary::ZLibrarySession,
             aristotle_net::zlibrary::ZLibraryError,
@@ -262,15 +273,11 @@ pub(crate) enum ZLibraryDone {
     },
     Login {
         token: u64,
-        new_device_token: Option<String>,
+        credentials: Option<aristotle_net::zlibrary::ZLibraryCredentials>,
         result: Result<
             aristotle_net::zlibrary::ZLibrarySession,
             aristotle_net::zlibrary::ZLibraryError,
         >,
-    },
-    Logout {
-        token: u64,
-        result: Result<(), aristotle_net::zlibrary::ZLibraryError>,
     },
     Search {
         token: u64,
@@ -330,6 +337,7 @@ pub struct Net {
     /// account is fine. One store for the whole app means the refresh happens
     /// once, and a request that finishes late reads the newest session.
     pub readest_session: inkread_core::sync::SessionStore,
+    pub moyue_session: inkread_core::sync::SessionStore,
     tx: Sender<Done>,
     rx: Receiver<Done>,
     running: usize,
@@ -357,10 +365,14 @@ impl Net {
         let readest_session = inkread_core::sync::SessionStore::with_session(
             accounts.readest.as_ref().map(|s| s.to_session()),
         );
+        let moyue_session = inkread_core::sync::SessionStore::with_session(
+            accounts.moyue_cloud.as_ref().map(|s| s.to_session()),
+        );
         let mut net = Net {
             paths,
             accounts,
             readest_session,
+            moyue_session,
             tx,
             rx,
             running: 0,

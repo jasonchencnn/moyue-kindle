@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use aristotle_i18n::{tf, tr, Msg};
 use aristotle_render::style::{
-    FitMode, FixedLayout, PageDirection, Style, Underline, UnderlineScope,
+    CjkScript, FitMode, FixedLayout, PageDirection, Style, Underline, UnderlineScope,
 };
 use aristotle_ui::screens::library::{CoverMode, LibraryLayout, View};
 use aristotle_ui::screens::reader::Settings;
@@ -179,6 +179,76 @@ pub struct BookFixedPrefs {
     /// Per-book screen orientation index (`0..=3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orientation: Option<usize>,
+}
+
+/// Per-book typography overrides, keyed by the book hash.
+///
+/// Every field is optional so a `reader.json` written by an older build, or
+/// a book that only ever changed one control, still loads: a missing field
+/// falls back to the global preference.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BookTypeset {
+    /// Latin reading font family name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_latin: Option<String>,
+    /// Prepared directory of that family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_latin_dir: Option<String>,
+    /// UI face index of that family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_latin_ui: Option<usize>,
+    /// CJK reading font family name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_cjk: Option<String>,
+    /// Prepared directory of that family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_cjk_dir: Option<String>,
+    /// UI face index of that family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_cjk_ui: Option<usize>,
+    /// Body font size in half-points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_half_pt: Option<u16>,
+    /// Line spacing in percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_spacing_pct: Option<u16>,
+    /// Page margin in 300-DPI reference pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_ref_px: Option<u16>,
+    /// First-line indent in tenths of an em.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cjk_indent_tenths: Option<u8>,
+    /// Paragraph gap in tenths of an em.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cjk_gap_tenths: Option<u8>,
+    /// Extra letter/character spacing in hundredths of an em (`-10..=50`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter_spacing_hundredths: Option<i16>,
+    /// CJK script conversion index (`0` simplified, `1` traditional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cjk_script: Option<usize>,
+    /// Writing direction (`0` horizontal, `1` vertical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writing_mode: Option<usize>,
+    /// Whether fine typesetting is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fine_typesetting: Option<bool>,
+    /// Whether embedded book fonts are allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_fonts: Option<bool>,
+    /// Body text weight (`100..=900`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_weight: Option<u16>,
+    /// Text guide style index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<usize>,
+    /// Text guide span index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline_scope: Option<usize>,
+    /// High-contrast black-and-white mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bw_enhance: Option<bool>,
 }
 
 fn default_latin_font() -> String {
@@ -422,6 +492,12 @@ pub struct Prefs {
     /// Whether the Readest cloud library and reader sync buttons are enabled.
     #[serde(default = "default_true")]
     pub enable_readest: bool,
+    /// Automatically upload local book files as well as their progress.
+    #[serde(default)]
+    pub auto_sync_to_moyue_cloud: bool,
+    /// Automatically push progress regardless of where a book came from.
+    #[serde(default)]
+    pub auto_sync_any_source_progress_to_moyue_cloud: bool,
     /// Whether the WeRead library and reader sync buttons are enabled.
     ///
     /// Off by default: WeRead's risk control makes the channel unreliable,
@@ -489,9 +565,12 @@ pub struct Prefs {
     /// Whether the home screen shows the quotation of the day.
     #[serde(default = "yes")]
     pub home_quote: bool,
-    /// Whether the desk cat fishes from the reading card.
+    /// Whether the desk pet is shown on the reading card.
     #[serde(default = "yes")]
     pub home_pet: bool,
+    /// Selected desk pet index into `aristotle_ui::screens::home::pet::PetKind::ALL`.
+    #[serde(default)]
+    pub home_pet_index: usize,
     /// Briefly dim the frontlight during flashing full refreshes in night mode.
     #[serde(default = "yes")]
     pub night_dim_refresh: bool,
@@ -527,6 +606,10 @@ pub struct Prefs {
     /// `None` preserves legacy `cjk_gap` index.
     #[serde(default)]
     pub cjk_gap_tenths: Option<u8>,
+    /// Fine-grained extra letter/character spacing in hundredths of an em
+    /// (`-10..=50`, step `5` = `0.05em`). `None` defaults to `0` (`0.00em`).
+    #[serde(default)]
+    pub letter_spacing_hundredths: Option<i16>,
     /// CJK punctuation trim: true: 开, false: 关
     #[serde(default = "yes")]
     pub cjk_trim: bool,
@@ -578,6 +661,11 @@ pub struct Prefs {
     /// horizontally, the way it always did.
     #[serde(default)]
     pub writing_mode: usize,
+    /// High-contrast black-and-white text enhancement for faint or coloured
+    /// text on e-ink. A render option, per book like the rest of the
+    /// typography; a `reader.json` from before it existed reads as off.
+    #[serde(default)]
+    pub bw_enhance: bool,
     /// Reader header and footer ("bars") configuration.
     #[serde(default)]
     pub reader_bars: ReaderBarPrefs,
@@ -632,9 +720,19 @@ pub struct Prefs {
     /// The reader's own large-model translation service (DICT-002).
     #[serde(default)]
     pub translate_llm: TranslateLlmPrefs,
+    /// Global HTTP / SOCKS5 proxy configuration.
+    #[serde(default)]
+    pub network_proxy: aristotle_net::ProxyConfig,
+    /// Optional custom Z-Library entry URL (e.g. a self-hosted Worker or private mirror).
+    #[serde(default)]
+    pub zlibrary_custom_entry: String,
     /// Per-book fixed-layout / comic settings and screen orientation, keyed by book id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub book_fixed: BTreeMap<String, BookFixedPrefs>,
+    /// Per-book typography (fonts, size, spacing, margins, writing direction,
+    /// fine typesetting and black-and-white mode), keyed by book hash.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub book_typeset: BTreeMap<String, BookTypeset>,
 }
 
 /// Compute a deterministic salted hash for a local 4-digit app PIN.
@@ -804,6 +902,8 @@ impl Default for Prefs {
             daily_goal_minutes: default_daily_goal(),
             clippings: true,
             enable_readest: true,
+            auto_sync_to_moyue_cloud: false,
+            auto_sync_any_source_progress_to_moyue_cloud: false,
             enable_weread: false,
             weread_default_off_migrated: true,
             enable_jianguoyun: true,
@@ -820,6 +920,7 @@ impl Default for Prefs {
             home_stats: true,
             home_quote: true,
             home_pet: true,
+            home_pet_index: 0,
             night_dim_refresh: true,
             refresh_interval: 1,
             quote_mode: QuoteMode::AllRandom,
@@ -831,6 +932,7 @@ impl Default for Prefs {
             cjk_script: 0,
             cjk_gap: 2,
             cjk_gap_tenths: None,
+            letter_spacing_hundredths: None,
             cjk_trim: true,
             library_destination: None,
             fonts_destination: None,
@@ -859,7 +961,11 @@ impl Default for Prefs {
             show_battery_pct: true,
             tts: crate::tts::TtsPrefs::default(),
             translate_llm: TranslateLlmPrefs::default(),
+            network_proxy: aristotle_net::ProxyConfig::default(),
+            zlibrary_custom_entry: String::new(),
             book_fixed: BTreeMap::new(),
+            book_typeset: BTreeMap::new(),
+            bw_enhance: false,
         }
     }
 }
@@ -918,7 +1024,26 @@ impl Prefs {
         true
     }
 
+    /// Enabling file sync also enables progress sync.
+    pub fn set_moyue_auto(&mut self, enabled: bool) {
+        self.auto_sync_to_moyue_cloud = enabled;
+        if enabled {
+            self.auto_sync_any_source_progress_to_moyue_cloud = true;
+        }
+    }
+
+    /// Disabling progress sync also disables full sync.
+    pub fn set_moyue_progress_auto(&mut self, enabled: bool) {
+        self.auto_sync_any_source_progress_to_moyue_cloud = enabled;
+        if !enabled {
+            self.auto_sync_to_moyue_cloud = false;
+        }
+    }
+
     fn clamped(mut self) -> Prefs {
+        if self.auto_sync_to_moyue_cloud {
+            self.set_moyue_auto(true);
+        }
         self.size = self.size.min(FONT_PT.len() - 1);
         if let Some(half_pt) = self.font_size_half_pt {
             self.font_size_half_pt = Some(
@@ -960,6 +1085,10 @@ impl Prefs {
         self.cjk_gap = self.cjk_gap.min(2);
         if let Some(tenths) = self.cjk_gap_tenths {
             self.cjk_gap_tenths = Some(aristotle_ui::screens::typeset::gap_tenths_clamped(tenths));
+        }
+        if let Some(hundredths) = self.letter_spacing_hundredths {
+            self.letter_spacing_hundredths =
+                Some(aristotle_ui::screens::typeset::letter_spacing_hundredths_clamped(hundredths));
         }
         self.underline = self.underline.min(2);
         self.underline_scope = self.underline_scope.min(1);
@@ -1049,6 +1178,117 @@ impl Prefs {
             .unwrap_or_else(|| aristotle_screen::Orientation::from_index(self.orientation).index())
     }
 
+    /// The current typography as a per-book snapshot.
+    pub fn typeset_snapshot(&self) -> BookTypeset {
+        BookTypeset {
+            font_latin: Some(self.font_latin.clone()),
+            font_latin_dir: self.font_dir.clone(),
+            font_latin_ui: Some(self.font_ui),
+            font_cjk: Some(self.font_cjk.clone()),
+            font_cjk_dir: self.font_cjk_dir.clone(),
+            font_cjk_ui: Some(self.font_cjk_ui),
+            font_size_half_pt: Some(self.font_size_half_pt()),
+            line_spacing_pct: Some(self.spacing_pct()),
+            margin_ref_px: Some(self.margin_ref_px()),
+            cjk_indent_tenths: Some(self.cjk_indent_tenths()),
+            cjk_gap_tenths: Some(self.cjk_gap_tenths()),
+            letter_spacing_hundredths: Some(self.letter_spacing_hundredths()),
+            cjk_script: Some(self.cjk_script.min(1)),
+            writing_mode: Some(
+                aristotle_render::style::WritingMode::from_index(self.writing_mode).index(),
+            ),
+            fine_typesetting: Some(self.fine_typesetting),
+            embedded_fonts: Some(self.embedded_fonts),
+            font_weight: Some(self.font_weight),
+            underline: Some(self.underline.min(2)),
+            underline_scope: Some(self.underline_scope.min(1)),
+            bw_enhance: Some(self.bw_enhance),
+        }
+    }
+
+    /// Remember the typography in force for `book_id`.
+    pub fn remember_book_typeset(&mut self, book_id: &str) {
+        if book_id.is_empty() {
+            return;
+        }
+        self.book_typeset
+            .insert(book_id.to_string(), self.typeset_snapshot());
+    }
+
+    /// Load `book_id`'s own typography over the globals.
+    ///
+    /// Returns whether the book had a saved snapshot. A missing field keeps
+    /// the current global value, so an older snapshot still applies.
+    pub fn apply_book_typeset(&mut self, book_id: &str) -> bool {
+        let Some(saved) = self.book_typeset.get(book_id).cloned() else {
+            return false;
+        };
+        if let Some(v) = saved.font_latin {
+            self.font_latin = v;
+            // A snapshot that names a font owns its directory too: clearing
+            // it must not leave the previous book's user font in force.
+            self.font_dir = saved.font_latin_dir;
+        }
+        if let Some(v) = saved.font_latin_ui {
+            self.font_ui = v;
+        }
+        if let Some(v) = saved.font_cjk {
+            self.font_cjk = v;
+            self.font_cjk_dir = saved.font_cjk_dir;
+        }
+        if let Some(v) = saved.font_cjk_ui {
+            self.font_cjk_ui = v;
+        }
+        if let Some(v) = saved.font_size_half_pt {
+            self.font_size_half_pt =
+                Some(aristotle_ui::screens::typeset::font_size_half_pt_clamped(v));
+        }
+        if let Some(v) = saved.line_spacing_pct {
+            self.line_spacing_pct = Some(aristotle_ui::screens::typeset::spacing_pct_clamped(v));
+        }
+        if let Some(v) = saved.margin_ref_px {
+            self.margin_ref_px = Some(aristotle_ui::screens::typeset::margin_ref_px_clamped(v));
+        }
+        if let Some(v) = saved.cjk_indent_tenths {
+            self.cjk_indent_tenths = Some(aristotle_ui::screens::typeset::indent_tenths_clamped(v));
+        }
+        if let Some(v) = saved.cjk_gap_tenths {
+            self.cjk_gap_tenths = Some(aristotle_ui::screens::typeset::gap_tenths_clamped(v));
+        }
+        if let Some(v) = saved.letter_spacing_hundredths {
+            self.letter_spacing_hundredths =
+                Some(aristotle_ui::screens::typeset::letter_spacing_hundredths_clamped(v));
+        }
+        if let Some(v) = saved.cjk_script {
+            self.cjk_script = v.min(1);
+        }
+        if let Some(v) = saved.writing_mode {
+            self.writing_mode = aristotle_render::style::WritingMode::from_index(v).index();
+        }
+        if let Some(v) = saved.fine_typesetting {
+            self.fine_typesetting = v;
+        }
+        if let Some(v) = saved.embedded_fonts {
+            self.embedded_fonts = v;
+        }
+        if let Some(v) = saved.font_weight {
+            self.font_weight = v.clamp(
+                aristotle_ui::screens::typeset::WEIGHT_MIN,
+                aristotle_ui::screens::typeset::WEIGHT_MAX,
+            );
+        }
+        if let Some(v) = saved.underline {
+            self.underline = v.min(2);
+        }
+        if let Some(v) = saved.underline_scope {
+            self.underline_scope = v.min(1);
+        }
+        if let Some(v) = saved.bw_enhance {
+            self.bw_enhance = v;
+        }
+        true
+    }
+
     /// Current body font size in half-points (`12..=38`, step `0.5pt`) for the typeset stepper.
     pub fn font_size_half_pt(&self) -> u16 {
         self.font_size_half_pt.unwrap_or_else(|| {
@@ -1097,6 +1337,13 @@ impl Prefs {
         })
     }
 
+    /// Current extra letter spacing in hundredths of an em (`-10..=50`, step `0.05em`).
+    pub fn letter_spacing_hundredths(&self) -> i16 {
+        self.letter_spacing_hundredths
+            .map(aristotle_ui::screens::typeset::letter_spacing_hundredths_clamped)
+            .unwrap_or(aristotle_ui::screens::typeset::LETTER_SPACING_DEFAULT_HUNDREDTHS)
+    }
+
     /// The page style for these preferences.
     pub fn style(&self) -> Style {
         let p = self.clone().clamped();
@@ -1122,6 +1369,7 @@ impl Prefs {
         }
         s.font_family = p.font_latin.clone();
         s.cjk_font_family = p.font_cjk.clone();
+        s.cjk_font_dir = p.font_cjk_dir.clone();
         s.cjk_indent = aristotle_ui::screens::typeset::indent_chars(p.cjk_indent);
         s.cjk_indent_em = p
             .cjk_indent_tenths
@@ -1130,10 +1378,15 @@ impl Prefs {
             .cjk_gap_tenths
             .map(aristotle_ui::screens::typeset::gap_em_from_tenths)
             .unwrap_or_else(|| aristotle_ui::screens::typeset::gap_ratio(p.cjk_gap));
+        s.letter_spacing = aristotle_ui::screens::typeset::letter_spacing_em_from_hundredths(
+            p.letter_spacing_hundredths(),
+        );
+        s.cjk_script = CjkScript::from_index(p.cjk_script);
         s.fine_typesetting = p.fine_typesetting;
         s.embedded_fonts = p.embedded_fonts;
         s.font_weight = p.font_weight;
         s.writing_mode = aristotle_render::style::WritingMode::from_index(p.writing_mode);
+        s.bw_enhance = p.bw_enhance;
         s.apply_bar_config(p.reader_bars.to_config());
         if let Some(dir) = p.font_dir.filter(|_| p.font_latin != fonts::DEFAULT_LATIN) {
             s.font_dir = dir;
@@ -1212,6 +1465,144 @@ impl Prefs {
 mod tests {
     use super::*;
     use aristotle_ui::screens::settings::SLEEP_MINUTES;
+
+    #[test]
+    fn per_book_typeset_survives_reload_and_does_not_leak_between_books() {
+        let mut prefs = Prefs::default();
+        prefs.font_size_half_pt = Some(20);
+        prefs.writing_mode = 0;
+        prefs.fine_typesetting = true;
+        prefs.font_latin = "User Serif".into();
+        prefs.font_dir = Some("/fonts/user-serif".into());
+        prefs.remember_book_typeset("book-a");
+
+        prefs.font_size_half_pt = Some(30);
+        prefs.writing_mode = 1;
+        prefs.fine_typesetting = false;
+        prefs.bw_enhance = true;
+        prefs.font_latin = "Literata".into();
+        prefs.font_dir = None;
+        prefs.remember_book_typeset("book-b");
+
+        let json = serde_json::to_string(&prefs).unwrap();
+        let mut reloaded: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded.book_typeset.len(), 2);
+
+        // Book A comes back with its own size, direction and fine setting.
+        reloaded.font_size_half_pt = Some(12);
+        reloaded.writing_mode = 0;
+        reloaded.bw_enhance = false;
+        assert!(reloaded.apply_book_typeset("book-a"));
+        assert_eq!(reloaded.font_size_half_pt, Some(20));
+        assert_eq!(reloaded.writing_mode, 0);
+        assert!(reloaded.fine_typesetting);
+        assert!(!reloaded.bw_enhance);
+        assert_eq!(reloaded.font_dir.as_deref(), Some("/fonts/user-serif"));
+
+        // Book B keeps black-and-white mode and the vertical direction.
+        assert!(reloaded.apply_book_typeset("book-b"));
+        assert_eq!(reloaded.font_size_half_pt, Some(30));
+        assert_eq!(reloaded.writing_mode, 1);
+        assert!(!reloaded.fine_typesetting);
+        assert!(reloaded.bw_enhance);
+        // Book B's default face clears A's prepared font directory.
+        assert!(reloaded.font_dir.is_none());
+
+        // A book never opened has no entry and keeps the globals.
+        assert!(!reloaded.apply_book_typeset("book-c"));
+        assert_eq!(reloaded.font_size_half_pt, Some(30));
+    }
+
+    #[test]
+    fn black_and_white_mode_reaches_the_render_style() {
+        let mut prefs = Prefs::default();
+        assert!(!prefs.style().bw_enhance);
+        prefs.bw_enhance = true;
+        assert!(prefs.style().bw_enhance);
+    }
+
+    #[test]
+    fn letter_spacing_and_cjk_script_persist_clamp_and_map_to_style() {
+        // Older reader.json without letter_spacing_hundredths defaults cleanly to 0.00em.
+        let old: Prefs = serde_json::from_str(r#"{"size":3}"#).unwrap().clamped();
+        assert_eq!(old.letter_spacing_hundredths, None);
+        assert_eq!(old.letter_spacing_hundredths(), 0);
+        assert!((old.style().letter_spacing - 0.0).abs() < 1e-6);
+        assert_eq!(old.style().cjk_script, CjkScript::Simplified);
+
+        // Out-of-range values are clamped.
+        let high: Prefs = serde_json::from_str(r#"{"letter_spacing_hundredths":999}"#)
+            .unwrap()
+            .clamped();
+        assert_eq!(high.letter_spacing_hundredths, Some(50));
+        assert!((high.style().letter_spacing - 0.50).abs() < 1e-6);
+
+        let low: Prefs = serde_json::from_str(r#"{"letter_spacing_hundredths":-999}"#)
+            .unwrap()
+            .clamped();
+        assert_eq!(low.letter_spacing_hundredths, Some(-10));
+        assert!((low.style().letter_spacing + 0.10).abs() < 1e-6);
+
+        // Round-trip + per-book BookTypeset isolation.
+        let mut prefs = Prefs::default();
+        prefs.letter_spacing_hundredths = Some(25);
+        prefs.cjk_script = 1;
+        prefs.remember_book_typeset("book-ls");
+        assert!((prefs.style().letter_spacing - 0.25).abs() < 1e-6);
+        assert_eq!(prefs.style().cjk_script, CjkScript::Traditional);
+
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains(r#""letter_spacing_hundredths":25"#), "{json}");
+        let mut reloaded: Prefs = serde_json::from_str(&json).unwrap();
+        reloaded.letter_spacing_hundredths = Some(0);
+        reloaded.cjk_script = 0;
+        assert!(reloaded.apply_book_typeset("book-ls"));
+        assert_eq!(reloaded.letter_spacing_hundredths, Some(25));
+        assert_eq!(reloaded.cjk_script, 1);
+        assert!((reloaded.style().letter_spacing - 0.25).abs() < 1e-6);
+        assert_eq!(reloaded.style().cjk_script, CjkScript::Traditional);
+    }
+
+    #[test]
+    fn moyue_sync_defaults_off_and_linked_preferences_survive_reload() {
+        let dir = crate::testdir("moyue-prefs");
+        let mut prefs = Prefs::load(&dir);
+        assert!(!prefs.auto_sync_to_moyue_cloud);
+        assert!(!prefs.auto_sync_any_source_progress_to_moyue_cloud);
+
+        prefs.set_moyue_progress_auto(true);
+        assert!(!prefs.auto_sync_to_moyue_cloud);
+        prefs.set_moyue_progress_auto(false);
+        prefs.set_moyue_auto(true);
+        prefs.save(&dir).unwrap();
+        let mut prefs = Prefs::load(&dir);
+        assert!(prefs.auto_sync_to_moyue_cloud);
+        assert!(prefs.auto_sync_any_source_progress_to_moyue_cloud);
+
+        prefs.set_moyue_auto(false);
+        assert!(prefs.auto_sync_any_source_progress_to_moyue_cloud);
+        prefs.set_moyue_auto(true);
+        prefs.set_moyue_progress_auto(false);
+        prefs.save(&dir).unwrap();
+        let prefs = Prefs::load(&dir);
+        assert!(!prefs.auto_sync_to_moyue_cloud);
+        assert!(!prefs.auto_sync_any_source_progress_to_moyue_cloud);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn moyue_sync_normalizes_legacy_or_inconsistent_preferences() {
+        let old = serde_json::from_str::<Prefs>(r#"{"size":3}"#)
+            .unwrap()
+            .clamped();
+        assert!(!old.auto_sync_to_moyue_cloud);
+        assert!(!old.auto_sync_any_source_progress_to_moyue_cloud);
+        let inconsistent = serde_json::from_str::<Prefs>(
+            r#"{"auto_sync_to_moyue_cloud":true,"auto_sync_any_source_progress_to_moyue_cloud":false}"#,
+        ).unwrap().clamped();
+        assert!(inconsistent.auto_sync_to_moyue_cloud);
+        assert!(inconsistent.auto_sync_any_source_progress_to_moyue_cloud);
+    }
 
     /// Whether `minutes` is one of the delays the settings screen offers.
     fn offered_sleep(minutes: Option<u32>) -> bool {
@@ -1303,6 +1694,7 @@ mod tests {
             home_stats: true,
             home_quote: true,
             home_pet: true,
+            home_pet_index: 0,
             night_dim_refresh: true,
             refresh_interval: 1,
             quote_mode: QuoteMode::AllRandom,
@@ -1314,6 +1706,7 @@ mod tests {
             cjk_script: 0,
             cjk_gap: 2,
             cjk_gap_tenths: None,
+            letter_spacing_hundredths: None,
             cjk_trim: true,
             library_destination: None,
             fonts_destination: None,
@@ -2040,5 +2433,31 @@ mod tests {
         assert_eq!(old.sleep_minutes, 30);
         assert_eq!(old.translate_llm, TranslateLlmPrefs::default());
         assert!(!old.translate_llm.enabled);
+    }
+
+    #[test]
+    fn network_proxy_and_zlibrary_entry_round_trip_and_default_on_old_prefs() {
+        let old: Prefs = serde_json::from_str(r#"{"size":3,"sleep_minutes":30}"#).unwrap();
+        assert!(!old.network_proxy.enabled);
+        assert!(old.network_proxy.url.is_empty());
+        assert_eq!(
+            old.network_proxy.scope,
+            aristotle_net::ProxyScope::ExternalOnly
+        );
+        assert!(old.zlibrary_custom_entry.is_empty());
+
+        let prefs = Prefs {
+            network_proxy: aristotle_net::ProxyConfig {
+                enabled: true,
+                url: "socks5://192.168.1.10:1080".into(),
+                scope: aristotle_net::ProxyScope::All,
+            },
+            zlibrary_custom_entry: "https://zlib.example.com".into(),
+            ..Prefs::default()
+        };
+        let encoded = serde_json::to_string(&prefs).unwrap();
+        let decoded: Prefs = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.network_proxy, prefs.network_proxy);
+        assert_eq!(decoded.zlibrary_custom_entry, "https://zlib.example.com");
     }
 }

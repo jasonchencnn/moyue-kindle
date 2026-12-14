@@ -34,6 +34,7 @@ pub mod jianguoyun;
 pub mod kosync;
 pub mod lan_input;
 pub mod localtime;
+pub mod moyue;
 pub mod opds;
 pub mod ota;
 pub mod policy;
@@ -51,7 +52,10 @@ mod testserver;
 pub use auth::Credentials;
 pub use booksource::BookSourceTransport;
 pub use cloud::download_book;
-pub use http::{Client, Error, Request, Timeouts};
+pub use http::{
+    global_proxy, set_global_proxy, test_proxy_connectivity, Client, Error, ProxyConfig,
+    ProxyScope, Request, Timeouts,
+};
 pub use jianguoyun::JianguoyunTransport;
 pub use policy::Policy;
 pub use readest::ReadestTransport;

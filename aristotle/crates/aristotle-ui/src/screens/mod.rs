@@ -26,6 +26,7 @@ pub mod mine;
 pub mod network;
 pub mod ota;
 pub mod pin_lock;
+pub mod proxy_settings;
 pub mod quick_panel;
 pub mod quote_add;
 pub mod quotes;
@@ -109,3 +110,5 @@ pub fn segmented(
     }
     t.add(Node::row(0).border(3, INK, 18), row)
 }
+
+pub mod moyue;

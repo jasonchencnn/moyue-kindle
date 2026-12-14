@@ -42,6 +42,8 @@ pub mod action {
     pub const RECENT: ActionId = 10;
     /// The button that asks for another quotation.
     pub const NEXT_QUOTE: ActionId = 20;
+    /// The desk pet: tapping it cycles through the built-in desk pets.
+    pub const PET: ActionId = 21;
 }
 
 /// The side of the dots that show the page of the recent block.
@@ -124,8 +126,10 @@ pub struct Home<'a> {
     pub stats: Option<Stats>,
     /// The quotation, when the card of it is on.
     pub quote: Option<&'a quotes::QuoteItem>,
-    /// Whether the desk cat fishes from the reading card.
+    /// Whether the desk pet is shown on the reading card.
     pub pet: bool,
+    /// Which desk pet illustration is shown when [`Self::pet`] is on.
+    pub pet_kind: pet::PetKind,
 }
 
 /// The words of the quotation card.
@@ -144,12 +148,17 @@ pub struct QuoteNodes {
 pub struct HomeUi {
     /// The card of the book being read, when there is one.
     pub card: Option<NodeId>,
+    /// The dark "Continue reading >" button inside the reading card, used to
+    /// anchor the desk pet snugly onto its top edge.
+    pub continue_btn: Option<NodeId>,
     /// The area the blocks of the screen live in.
     pub content: NodeId,
     /// The navigation bar at the foot of the screen.
     pub nav: NodeId,
-    /// The desk cat, when it is on.
+    /// The desk pet, when it is on.
     pub pet: Option<NodeId>,
+    /// The stack slot holding the positioned tap target for the desk pet.
+    pet_hit: Option<NodeId>,
     /// The time of the clock card, when there is one.
     pub clock: Option<NodeId>,
     /// The time in the status bar, when the clock card is off.
@@ -238,10 +247,12 @@ impl HomeUi {
         // statistics, the books opened lately and the quotation.
         let mut blocks = Vec::new();
         let mut card = None;
+        let mut continue_btn = None;
         if let Some(b) = home.reading {
-            let c = reading_card(&mut t, text, s, &ty, b, spec);
+            let (c, btn) = reading_card(&mut t, text, s, &ty, b, spec);
             blocks.push(c);
             card = Some(c);
+            continue_btn = Some(btn);
         } else {
             // Nothing to continue: the screen says so rather than leaving a
             // hole where the card would be.
@@ -314,26 +325,31 @@ impl HomeUi {
         let nav = crate::nav::build(&mut t, s, crate::nav::Tab::Home);
         let main = t.add(Node::column(0), [status, inner, nav.root]);
 
-        // The desk cat draws over the whole screen: the cat on the reading
-        // card, the line down the margin and the fish in the navigation
-        // bar.
-        let pet_node = if home.pet {
-            Some(t.custom(pet::Pet::new()))
+        // The desk pet draws over the whole screen: the main figure on the
+        // reading card and its optional accessory in the right margin. A
+        // dedicated positioned hit slot sits above it so tapping the pet hits
+        // `action::PET` without falling through to `action::RESUME`.
+        let (pet_node, pet_hit) = if home.pet {
+            let p = t.custom(pet::Pet::with_kind(home.pet_kind));
+            let hit = t.add(Node::new(Kind::Stack), []);
+            (Some(p), Some(hit))
         } else {
-            None
+            (None, None)
         };
-        let root = match pet_node {
-            Some(p) => t.add(Node::new(Kind::Stack), [main, p]),
-            None => main,
+        let root = match (pet_node, pet_hit) {
+            (Some(p), Some(hit)) => t.add(Node::new(Kind::Stack), [main, p, hit]),
+            _ => main,
         };
         t.set_root(root);
         (
             t,
             HomeUi {
                 card,
+                continue_btn,
                 content,
                 nav: nav.root,
                 pet: pet_node,
+                pet_hit,
                 clock,
                 status_time,
                 quote: quote_nodes,
@@ -386,6 +402,7 @@ impl HomeUi {
             );
             tree.set_root(themed.root);
             view.pet = None;
+            view.pet_hit = None;
             view.themed = Some(themed);
         }
         (tree, view)
@@ -417,15 +434,82 @@ impl HomeUi {
         let content = t.rect(self.content);
         let nav = t.rect(self.nav);
         let card_rect = self.card.map(|c| t.rect(c));
-        let Some(widget) = t.widget_mut::<pet::Pet>(id) else {
-            return;
+        let btn_rect = self.continue_btn.map(|b| t.rect(b));
+        let mine_right = mine_content_right(t, nav, self.density);
+        let hit_rect = {
+            let Some(widget) = t.widget_mut::<pet::Pet>(id) else {
+                return;
+            };
+            match card_rect {
+                Some(card_rect) => {
+                    widget.active = true;
+                    widget.geometry = match btn_rect {
+                        Some(btn) if !btn.is_empty() => pet::Geometry::for_card_kind_anchored(
+                            widget.kind,
+                            content,
+                            card_rect,
+                            btn,
+                            nav.right(),
+                            nav,
+                            mine_right,
+                            self.density,
+                        ),
+                        _ => pet::Geometry::for_card_kind(
+                            widget.kind,
+                            content,
+                            card_rect,
+                            nav.right(),
+                            nav.y,
+                            self.density,
+                        ),
+                    };
+                    widget.hit_rect()
+                }
+                None => {
+                    widget.active = false;
+                    Rect::default()
+                }
+            }
         };
-        let Some(card_rect) = card_rect else {
-            widget.active = false;
+        self.sync_pet_hit(t, hit_rect);
+    }
+
+    /// Switches the desk pet to `kind`, recalculates its geometry and tap
+    /// target, and invalidates the pet overlay so old and new regions repaint
+    /// without ghosting.
+    pub fn set_pet_kind(&self, t: &mut Tree, kind: pet::PetKind) {
+        let Some(id) = self.pet else { return };
+        {
+            let Some(widget) = t.widget_mut::<pet::Pet>(id) else {
+                return;
+            };
+            widget.kind = kind;
+        }
+        self.place_pet(t);
+        t.invalidate(id, crate::tree::Refresh::Auto);
+    }
+
+    fn sync_pet_hit(&self, t: &mut Tree, hit_rect: Rect) {
+        let Some(slot) = self.pet_hit else { return };
+        if hit_rect.is_empty() {
+            t.set_children(slot, Vec::new());
+            t.set_hidden(slot, true);
             return;
+        }
+        t.set_hidden(slot, false);
+        let screen = t.rect(slot);
+        let clipped = if screen.is_empty() {
+            hit_rect
+        } else {
+            hit_rect.intersect(&screen).unwrap_or_default()
         };
-        widget.geometry =
-            pet::Geometry::for_card(content, card_rect, nav.right(), nav.y, self.density);
+        let mut target_node = Node::plain().action(action::PET).feedback(Feedback::None);
+        target_node.rect = clipped;
+        let target = t.add(target_node, []);
+        let mut pos_node = Node::new(Kind::Positioned(hit_rect));
+        pos_node.rect = if screen.is_empty() { hit_rect } else { screen };
+        let positioned = t.add(pos_node, [target]);
+        t.set_children(slot, vec![positioned]);
     }
 
     /// Changes the time the clock card shows. Only the word changes, so
@@ -669,6 +753,7 @@ fn chip(t: &mut Tree, ty: &Type, text: &str, pad_x: i32, pad_y: i32) -> NodeId {
 
 /// The card of the book being read: the cover, the title, where it
 /// stopped, how far it has come, and the way back into it.
+/// Returns `(card_node, continue_button_node)`.
 fn reading_card(
     t: &mut Tree,
     text: &mut TextEngine,
@@ -676,7 +761,7 @@ fn reading_card(
     ty: &Type,
     b: &Book,
     spec: &HomeSpec,
-) -> NodeId {
+) -> (NodeId, NodeId) {
     let r = &spec.reading;
 
     // The chip that says what the card is.
@@ -759,9 +844,9 @@ fn reading_card(
     // The button that goes back into the book, in the corner of the card.
     // Its column is as wide as the button, so the words of a language
     // with longer words stay on one line.
-    let (button, button_w) = resume_button(t, text, s, ty, spec);
+    let (button_fixed, button_inner, button_w) = resume_button(t, text, s, ty, spec);
     let spacer = t.spacer(1);
-    let button_col = t.add(Node::column(0).cross(Cross::End), [spacer, button]);
+    let button_col = t.add(Node::column(0).cross(Cross::End), [spacer, button_fixed]);
     let button_col = t.add(
         Node::new(Kind::Fixed {
             w: Some(r.button_col.max(button_w)),
@@ -780,25 +865,26 @@ fn reading_card(
 
     // The card is a light gray box with round corners, and the whole of
     // it opens the book.
-    t.add(
+    let card = t.add(
         Node::new(Kind::Padding(Insets::all(r.pad)))
             .bg(CARD_BG)
             .border(0, CARD_BG, r.radius)
             .action(action::RESUME)
             .feedback(Feedback::Invert),
         [row],
-    )
+    );
+    (card, button_inner)
 }
 
 /// The black button that goes back into the book being read. It returns
-/// the button and its width in reference pixels.
+/// `(fixed_wrapper, dark_button_node, ref_width)`.
 fn resume_button(
     t: &mut Tree,
     text: &mut TextEngine,
     s: &Styles,
     ty: &Type,
     spec: &HomeSpec,
-) -> (NodeId, i32) {
+) -> (NodeId, NodeId, i32) {
     let r = &spec.reading;
     let label = tr(Msg::HomeContinue);
     let style = ty.button.clone().gray(PAPER);
@@ -821,7 +907,38 @@ fn resume_button(
     );
     // The words, the gap, the chevron and the padding on both sides.
     let width = ref_w + 12 + 28 + 2 * r.button_pad_x;
-    (t.fixed(Some(width), Some(r.button_h), Some(button)), width)
+    (
+        t.fixed(Some(width), Some(r.button_h), Some(button)),
+        button,
+        width,
+    )
+}
+
+/// Finds the rightmost pixel edge of the bottom nav bar's `Mine` tab icon and
+/// label so the bottom-right pet cameo never overlaps it.
+fn mine_content_right(t: &Tree, nav: Rect, density: crate::geom::Density) -> i32 {
+    let mut right = 0;
+    let mine_label = tr(Msg::NavMine);
+    for i in 0..t.len() {
+        let id = NodeId(i as u32);
+        let r = t.rect(id);
+        if r.is_empty() || r.y < nav.y {
+            continue;
+        }
+        match &t.node(id).kind {
+            Kind::Icon {
+                icon: Icon::User, ..
+            } => right = right.max(r.right()),
+            Kind::Text { para, .. } if para.text() == mine_label => right = right.max(r.right()),
+            _ => {}
+        }
+    }
+    if right > 0 {
+        right
+    } else {
+        let dpi_scale = density.dpi() as f32 / 300.0;
+        nav.x + (nav.w * 5 / 6) + (26.0 * dpi_scale).round() as i32
+    }
 }
 
 /// The row of three statistics: what was read today, the days in a row
@@ -1128,9 +1245,12 @@ impl Widget for Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geom::Screen;
+    use crate::canvas::Canvas;
+    use crate::geom::{Point, Screen};
     use crate::text::{FamilyId, FontData, Fonts, TextEngine};
+    use crate::tree::Hit;
     use crate::ui::Ui;
+    use std::path::{Path, PathBuf};
 
     /// The fonts of the test: Literata and the Chinese fixture behind it,
     /// so the Chinese words have real glyphs.
@@ -1153,6 +1273,24 @@ mod tests {
             .add_family("Noto Sans SC", [Some(cjk), None, None, None])
             .expect("the fixture has a regular face");
         f.add_fallback(chinese);
+        // The fixture carries only a small subset of characters. Add a host
+        // CJK fallback when available so exported reference PNGs render full
+        // Chinese text cleanly.
+        for path in [
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+        ] {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let Ok(face) = f.add_face(FontData::Shared(std::sync::Arc::new(bytes))) else {
+                continue;
+            };
+            if let Some(family) = f.add_family("Test CJK", [Some(face), None, None, None]) {
+                f.add_fallback(family);
+                break;
+            }
+        }
         let _ = latin;
         f
     }
@@ -1190,6 +1328,7 @@ mod tests {
             }),
             quote: Some(&quotes::QUOTES[0]),
             pet: true,
+            pet_kind: pet::PetKind::FishingCat,
         }
     }
 
@@ -1204,15 +1343,19 @@ mod tests {
         ]
     }
 
-    fn build(home: &Home) -> (Ui, HomeUi) {
+    fn build_at(home: &Home, size: Size, dpi: u16) -> (Ui, HomeUi) {
+        let profile = Screen::new(size.w as u32, size.h as u32, dpi).expect("the panel is valid");
         let mut text = TextEngine::new(fonts());
-        let styles = Styles::new(FamilyId(0));
-        let profile = Screen::new(W, H, DPI).unwrap();
-        let (tree, ids) = HomeUi::build(&mut text, &styles, home, W as i32);
+        let styles = Styles::new(FamilyId(0)).with_density(profile.density);
+        let (tree, ids) = HomeUi::build_for_size(&mut text, &styles, home, size);
         let mut ui = Ui::with_screen(tree, text, profile);
         ui.layout();
         ids.place_pet(&mut ui.tree);
         (ui, ids)
+    }
+
+    fn build(home: &Home) -> (Ui, HomeUi) {
+        build_at(home, Size::new(W as i32, H as i32), DPI)
     }
 
     /// The reading card draws the book's own cover whenever the model has
@@ -1354,11 +1497,156 @@ mod tests {
         let home = sample(&books);
         let (mut ui, ids) = build(&home);
         let id = ids.pet.expect("the pet is there");
+        let btn = ui
+            .tree
+            .rect(ids.continue_btn.expect("continue button is there"));
         let pet = ui.tree.widget_mut::<pet::Pet>(id).expect("the pet widget");
         assert!(pet.active);
-        assert_eq!(pet.geometry.cat, Rect::new(923, 354, 287, 280));
-        assert_eq!(pet.geometry.line, Rect::new(1208, 363, 2, 1528 - 363));
-        assert_eq!(pet.geometry.fish, Rect::new(1169, 1526, 79, 150));
+        let delta = pet.geometry.cat.bottom() - btn.y;
+        assert!(
+            (-2..=6).contains(&delta),
+            "FishingCat bottom {} should sit flush on Continue reading button top {} (delta={delta})",
+            pet.geometry.cat.bottom(),
+            btn.y
+        );
+        assert!(pet.geometry.line.h > 0, "FishingCat line should be visible");
+        assert!(
+            pet.geometry.fish.right() <= 1264,
+            "FishingCat fish should stay on screen"
+        );
+    }
+
+    #[test]
+    fn fb16_all_four_pets_bind_button_and_avoid_overlaps_on_three_screens() {
+        let screens = [
+            ("KO2", 1264, 1680, 300),
+            ("PW4", 1072, 1448, 300),
+            ("PW2", 758, 1024, 212),
+        ];
+        for (name, w, h, dpi) in screens {
+            let books = books();
+            let home = sample(&books);
+            let (mut ui, ids) = build_at(&home, Size::new(w, h), dpi);
+            let card_rect = ui.tree.rect(ids.card.expect("card is present"));
+            let btn_rect = ui
+                .tree
+                .rect(ids.continue_btn.expect("continue_btn is present"));
+            let (_, mine_right) = find_mine_icon_and_content_right(&ui.tree)
+                .unwrap_or_else(|| panic!("{name}: Mine tab not found"));
+            let pet_id = ids.pet.expect("pet is present");
+
+            // Find Reading now chip & book title rects to verify zero overlap.
+            let reading_now_label = tr(Msg::HomeReadingNow);
+            let mut left_info_right = card_rect.x + card_rect.w / 2;
+            for i in 0..ui.tree.len() {
+                let nid = NodeId(i as u32);
+                if let Kind::Text { para, .. } = &ui.tree.node(nid).kind {
+                    let txt = para.text();
+                    if txt == reading_now_label || txt == books[0].title {
+                        let r = ui.tree.rect(nid);
+                        if r.y >= card_rect.y && r.bottom() <= card_rect.bottom() {
+                            left_info_right = left_info_right.max(r.right());
+                        }
+                    }
+                }
+            }
+
+            for kind in pet::PetKind::ALL {
+                ids.set_pet_kind(&mut ui.tree, kind);
+                ui.layout();
+                let widget = ui.tree.widget::<pet::Pet>(pet_id).expect("pet widget");
+                let g = widget.geometry;
+
+                // 1. Bottom flush with Continue reading button top edge [-2, +6].
+                let delta = g.cat.bottom() - btn_rect.y;
+                assert!(
+                    (-2..=6).contains(&delta),
+                    "{name} {kind:?}: main bottom {} vs btn.y {} (delta={delta})",
+                    g.cat.bottom(),
+                    btn_rect.y
+                );
+
+                // 2. Zero overlap with left title / Reading now / cover, and never
+                //    covers button label text (hit rect ends at or above btn.y).
+                assert!(
+                    g.cat.x >= left_info_right - 4,
+                    "{name} {kind:?}: main {:?} overlaps left book info (right={left_info_right})",
+                    g.cat
+                );
+                assert!(
+                    widget.hit_rect().bottom() <= btn_rect.y,
+                    "{name} {kind:?}: hit_rect {:?} enters button {:?}",
+                    widget.hit_rect(),
+                    btn_rect
+                );
+
+                // 3. Cameo clear of Mine icon/label and inside screen bounds.
+                assert!(
+                    g.fish.x > mine_right && g.fish.right() <= w && g.fish.bottom() <= h,
+                    "{name} {kind:?}: cameo {:?} overlaps mine_right={mine_right} or leaves {w}x{h}",
+                    g.fish
+                );
+
+                // 4. Tap routing: pet -> PET, button -> RESUME, quote -> NEXT_QUOTE.
+                let hit = widget.hit_rect();
+                let pet_pt = Point {
+                    x: hit.x + hit.w / 2,
+                    y: hit.y + hit.h / 2,
+                };
+                let Hit::Target(pet_node) = ui.tree.hit(pet_pt) else {
+                    panic!("{name} {kind:?}: pet center missed");
+                };
+                assert_eq!(ui.tree.node(pet_node).action, Some(action::PET));
+
+                let btn_pt = Point {
+                    x: btn_rect.x + btn_rect.w / 2,
+                    y: btn_rect.y + btn_rect.h / 2,
+                };
+                let Hit::Target(btn_node) = ui.tree.hit(btn_pt) else {
+                    panic!("{name} {kind:?}: button center missed");
+                };
+                assert_eq!(ui.tree.node(btn_node).action, Some(action::RESUME));
+
+                let q_btn = (0..ui.tree.len())
+                    .map(|i| NodeId(i as u32))
+                    .find(|&id| ui.tree.node(id).action == Some(action::NEXT_QUOTE))
+                    .expect("NEXT_QUOTE button");
+                let qr = ui.tree.rect(q_btn);
+                let q_pt = Point {
+                    x: qr.x + qr.w / 2,
+                    y: qr.y + qr.h / 2,
+                };
+                let Hit::Target(q_node) = ui.tree.hit(q_pt) else {
+                    panic!("{name} {kind:?}: quote button missed");
+                };
+                assert_eq!(ui.tree.node(q_node).action, Some(action::NEXT_QUOTE));
+            }
+        }
+    }
+
+    #[test]
+    fn export_fb16_qa_screenshots() {
+        let out_dir =
+            PathBuf::from("/Volumes/jasonchen/MyVault/Projects/readest墨水屏/_control/qa/FB-16");
+        let jobs: [(&str, i32, i32, u16, pet::PetKind); 6] = [
+            ("ko2_pet_cat.png", 1264, 1680, 300, pet::PetKind::FishingCat),
+            ("ko2_pet_totoro.png", 1264, 1680, 300, pet::PetKind::Totoro),
+            ("ko2_pet_owl.png", 1264, 1680, 300, pet::PetKind::ScholarOwl),
+            ("ko2_pet_crane.png", 1264, 1680, 300, pet::PetKind::InkCrane),
+            ("pw2_pet_totoro.png", 758, 1024, 212, pet::PetKind::Totoro),
+            ("pw4_pet_owl.png", 1072, 1448, 300, pet::PetKind::ScholarOwl),
+        ];
+        let books = books();
+        for (file, w, h, dpi, kind) in jobs {
+            let mut home = sample(&books);
+            home.pet = true;
+            home.pet_kind = kind;
+            let (mut ui, _) = build_at(&home, Size::new(w, h), dpi);
+            ui.render();
+            let path = out_dir.join(file);
+            save_png(ui.screen(), &path)
+                .unwrap_or_else(|e| panic!("failed to save {}: {e}", path.display()));
+        }
     }
 
     #[test]
@@ -1373,5 +1661,494 @@ mod tests {
             !pet.active,
             "the cat sits on the card of the book being read"
         );
+    }
+
+    #[test]
+    fn tapping_the_desk_pet_hits_pet_action_without_stealing_resume_or_quote() {
+        for (name, w, h, dpi) in [("KO2", 1264, 1680, 300), ("PW2", 758, 1024, 212)] {
+            let books = books();
+            let home = sample(&books);
+            let (mut ui, ids) = build_at(&home, Size::new(w, h), dpi);
+            let pet_id = ids.pet.expect("the pet is there");
+            let hit_rect = ui
+                .tree
+                .widget::<pet::Pet>(pet_id)
+                .expect("the pet widget")
+                .hit_rect();
+            assert!(!hit_rect.is_empty(), "{name}: pet hit_rect is empty");
+
+            let pet_center = Point {
+                x: hit_rect.x + hit_rect.w / 2,
+                y: hit_rect.y + hit_rect.h / 2,
+            };
+            let Hit::Target(node) = ui.tree.hit(pet_center) else {
+                panic!("{name}: pet center {pet_center:?} did not hit a target");
+            };
+            assert_eq!(
+                ui.tree.node(node).action,
+                Some(action::PET),
+                "{name}: pet center should hit action::PET, not RESUME"
+            );
+
+            // The reading card's cover area still hits RESUME.
+            let card = ui.tree.rect(ids.card.expect("the card is there"));
+            let cover_pt = Point {
+                x: card.x + 24,
+                y: card.y + 24,
+            };
+            let Hit::Target(cover_node) = ui.tree.hit(cover_pt) else {
+                panic!("{name}: reading card cover {cover_pt:?} did not hit a target");
+            };
+            assert_eq!(
+                ui.tree.node(cover_node).action,
+                Some(action::RESUME),
+                "{name}: cover area should still hit action::RESUME"
+            );
+
+            // The Continue reading button hits RESUME.
+            let btn_rect = find_continue_btn_rect(&ui.tree)
+                .unwrap_or_else(|| panic!("{name}: Continue reading button not found"));
+            let btn_center = Point {
+                x: btn_rect.x + btn_rect.w / 2,
+                y: btn_rect.y + btn_rect.h / 2,
+            };
+            let Hit::Target(btn_hit) = ui.tree.hit(btn_center) else {
+                panic!("{name}: Continue reading button {btn_center:?} did not hit a target");
+            };
+            assert_eq!(
+                ui.tree.node(btn_hit).action,
+                Some(action::RESUME),
+                "{name}: Continue reading button should hit action::RESUME"
+            );
+
+            // The bottom quote card's refresh button still hits NEXT_QUOTE.
+            let q_btn = (0..ui.tree.len())
+                .map(|i| NodeId(i as u32))
+                .find(|&id| ui.tree.node(id).action == Some(action::NEXT_QUOTE))
+                .unwrap_or_else(|| panic!("{name}: NEXT_QUOTE button not found"));
+            let q_rect = ui.tree.rect(q_btn);
+            let q_center = Point {
+                x: q_rect.x + q_rect.w / 2,
+                y: q_rect.y + q_rect.h / 2,
+            };
+            let Hit::Target(q_hit) = ui.tree.hit(q_center) else {
+                panic!("{name}: quote refresh button {q_center:?} did not hit a target");
+            };
+            assert_eq!(
+                ui.tree.node(q_hit).action,
+                Some(action::NEXT_QUOTE),
+                "{name}: quote refresh button should still hit action::NEXT_QUOTE"
+            );
+
+            ui.render();
+        }
+    }
+
+    #[test]
+    fn cycling_all_four_desk_pets_updates_hit_rect_without_panic() {
+        for (name, w, h, dpi) in [("KO2", 1264, 1680, 300), ("PW2", 758, 1024, 212)] {
+            let books = books();
+            let home = sample(&books);
+            let (mut ui, ids) = build_at(&home, Size::new(w, h), dpi);
+            ui.render();
+
+            let mut cur = pet::PetKind::FishingCat;
+            for _ in 0..pet::PetKind::COUNT {
+                cur = cur.next();
+                ids.set_pet_kind(&mut ui.tree, cur);
+                ui.layout();
+                let damage = ui.render();
+                assert!(
+                    !damage.is_empty(),
+                    "{name}: switching to {cur:?} produced no damage"
+                );
+
+                let pet_id = ids.pet.expect("the pet is there");
+                let widget = ui.tree.widget::<pet::Pet>(pet_id).expect("the pet widget");
+                assert_eq!(widget.kind, cur);
+                let hit_rect = widget.hit_rect();
+                assert!(
+                    !hit_rect.is_empty(),
+                    "{name}: {cur:?} produced an empty hit_rect"
+                );
+                assert!(
+                    hit_rect.x >= 0
+                        && hit_rect.y >= 0
+                        && hit_rect.right() <= w
+                        && hit_rect.bottom() <= h,
+                    "{name}: {cur:?} hit_rect {hit_rect:?} is out of screen bounds {w}x{h}"
+                );
+                let center = Point {
+                    x: hit_rect.x + hit_rect.w / 2,
+                    y: hit_rect.y + hit_rect.h / 2,
+                };
+                let Hit::Target(node) = ui.tree.hit(center) else {
+                    panic!("{name}: {cur:?} center {center:?} did not hit a target");
+                };
+                assert_eq!(
+                    ui.tree.node(node).action,
+                    Some(action::PET),
+                    "{name}: {cur:?} center did not hit action::PET"
+                );
+            }
+            assert_eq!(cur, pet::PetKind::FishingCat);
+        }
+    }
+
+    /// Locates the dark "Continue reading >" button node inside the reading card.
+    fn find_continue_btn_rect(tree: &Tree) -> Option<Rect> {
+        (0..tree.len()).map(|i| NodeId(i as u32)).find_map(|id| {
+            let n = tree.node(id);
+            if n.action == Some(action::RESUME) && n.bg == Some(INK) {
+                Some(tree.rect(id))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Locates the rightmost edge of the `Mine` tab's icon and label inside the
+    /// bottom nav bar so `zone_c_nav_right` never overlaps the `Mine` label.
+    fn find_mine_icon_and_content_right(tree: &Tree) -> Option<(Rect, i32)> {
+        let icon_rect = (0..tree.len()).map(|i| NodeId(i as u32)).find_map(|id| {
+            let n = tree.node(id);
+            if matches!(
+                n.kind,
+                Kind::Icon {
+                    icon: Icon::User,
+                    ..
+                }
+            ) {
+                Some(tree.rect(id))
+            } else {
+                None
+            }
+        })?;
+        let mine_label = tr(Msg::NavMine);
+        let label_right = (0..tree.len())
+            .map(|i| NodeId(i as u32))
+            .find_map(|id| match &tree.node(id).kind {
+                Kind::Text { para, .. } if para.text() == mine_label => Some(tree.rect(id).right()),
+                _ => None,
+            })
+            .unwrap_or(icon_rect.right());
+        Some((icon_rect, icon_rect.right().max(label_right)))
+    }
+
+    fn draw_dashed_rect(
+        canvas: &mut Canvas,
+        rect: Rect,
+        dash: i32,
+        gap: i32,
+        thickness: i32,
+        gray: u8,
+    ) {
+        if rect.w <= 0 || rect.h <= 0 || thickness <= 0 {
+            return;
+        }
+        let step = (dash + gap).max(1);
+        let x0 = rect.x;
+        let y0 = rect.y;
+        let x1 = rect.right();
+        let y1 = rect.bottom();
+
+        let mut x = x0;
+        while x < x1 {
+            let seg = dash.min(x1 - x);
+            canvas.fill(Rect::new(x, y0, seg, thickness), gray);
+            canvas.fill(Rect::new(x, (y1 - thickness).max(y0), seg, thickness), gray);
+            x += step;
+        }
+        let mut y = y0;
+        while y < y1 {
+            let seg = dash.min(y1 - y);
+            canvas.fill(Rect::new(x0, y, thickness, seg), gray);
+            canvas.fill(Rect::new((x1 - thickness).max(x0), y, thickness, seg), gray);
+            y += step;
+        }
+    }
+
+    fn glyph_5x7(ch: char) -> [u8; 7] {
+        match ch {
+            'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+            'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+            'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+            'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+            'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+            'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+            'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+            'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+            'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+            'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+            '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+            _ => [0x00; 7],
+        }
+    }
+
+    fn draw_tag(canvas: &mut Canvas, x: i32, y: i32, label: &str, scale: i32) {
+        let char_w = 6 * scale;
+        let pad = 3 * scale;
+        let w = label.chars().count() as i32 * char_w - scale + 2 * pad;
+        let h = 7 * scale + 2 * pad;
+        let max_x = (canvas.width as i32 - w).max(0);
+        let max_y = (canvas.height as i32 - h).max(0);
+        let bx = x.clamp(0, max_x);
+        let by = y.clamp(0, max_y);
+        canvas.fill(Rect::new(bx, by, w, h), PAPER);
+        draw_dashed_rect(canvas, Rect::new(bx, by, w, h), w, 0, 1, INK);
+        for (i, ch) in label.chars().enumerate() {
+            let bits = glyph_5x7(ch);
+            let gx = bx + pad + i as i32 * char_w;
+            for (row, &mask) in bits.iter().enumerate() {
+                for col in 0..5 {
+                    if (mask & (1 << (4 - col))) != 0 {
+                        canvas.fill(
+                            Rect::new(
+                                gx + col * scale,
+                                by + pad + row as i32 * scale,
+                                scale,
+                                scale,
+                            ),
+                            INK,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn rect_json(r: Rect) -> String {
+        format!(
+            r#"{{"x": {}, "y": {}, "w": {}, "h": {}, "right": {}, "bottom": {}}}"#,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            r.right(),
+            r.bottom()
+        )
+    }
+
+    /// Renders pet-free home screens at KO2, PW4 and PW2 resolutions, overlays
+    /// clear dashed reference boxes for pet safe zones, and exports the PNGs
+    /// together with `zones_metrics.json`.
+    #[test]
+    fn export_pet_safe_zone_maps() {
+        let primary = std::env::var_os("FB13_ZONES_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(
+                    "/Volumes/jasonchen/MyVault/Projects/readest墨水屏/_control/qa/FB-14/zones",
+                )
+            });
+        let fallback =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../docs/tasks/FB-13/zones");
+
+        let targets: [(&str, &str, i32, i32, u16); 3] = [
+            ("ko2", "ko2_blank_zones.png", 1264, 1680, 300),
+            ("pw4", "pw4_blank_zones.png", 1072, 1448, 300),
+            ("pw2", "pw2_blank_zones.png", 758, 1024, 212),
+        ];
+
+        let mut entries = Vec::new();
+        for (key, file, w, h, dpi) in targets {
+            let books = books();
+            let mut home = sample(&books);
+            home.pet = false;
+            let (mut ui, ids) = build_at(&home, Size::new(w, h), dpi);
+            ui.render();
+
+            let reading_card_rect = ui.tree.rect(ids.card.expect("reading card is present"));
+            let continue_btn_rect = find_continue_btn_rect(&ui.tree)
+                .unwrap_or_else(|| panic!("{key}: continue button not found"));
+            let nav_rect = ui.tree.rect(ids.nav);
+            let (mine_icon_rect, mine_content_right) = find_mine_icon_and_content_right(&ui.tree)
+                .unwrap_or_else(|| panic!("{key}: Mine icon not found"));
+
+            // Zone A: directly above the Continue reading button, bottom flush
+            // with `continue_btn.y`, top flush with `reading_card.y`. Starts at
+            // `continue_btn.x` so it stays clear of the book title/chip on the
+            // left while gently overflowing the card's right edge.
+            let right_margin = (w - reading_card_rect.right()).max(0);
+            let right_overflow = (right_margin / 3).min(36);
+            let zone_a_x = continue_btn_rect.x;
+            let zone_a_right = (reading_card_rect.right() + right_overflow).min(w);
+            let zone_a_w = (zone_a_right - zone_a_x).max(0);
+            let zone_a_above_btn = Rect::new(
+                zone_a_x,
+                reading_card_rect.y,
+                zone_a_w,
+                (continue_btn_rect.y - reading_card_rect.y).max(0),
+            );
+
+            // Zone B: vertical right-margin corridor from reading_card.right()
+            // to screen_w, spanning reading_card.y..nav.y.
+            let zone_b_right_margin = Rect::new(
+                reading_card_rect.right(),
+                reading_card_rect.y,
+                (w - reading_card_rect.right()).max(0),
+                (nav_rect.y - reading_card_rect.y).max(0),
+            );
+
+            // Zone C: bottom-right easter egg area inside nav bar, clear of
+            // the Mine icon/label to screen_w, y in nav.y..screen_h.
+            let zone_c_x = (mine_content_right + 6).min(w);
+            let zone_c_nav_right = Rect::new(
+                zone_c_x,
+                nav_rect.y,
+                (w - zone_c_x).max(0),
+                (h - nav_rect.y).max(0),
+            );
+
+            assert!(!zone_a_above_btn.is_empty(), "{key}: zone_a is empty");
+            assert!(!zone_b_right_margin.is_empty(), "{key}: zone_b is empty");
+            assert!(!zone_c_nav_right.is_empty(), "{key}: zone_c is empty");
+
+            // Draw clear reference outlines onto a cloned framebuffer.
+            let mut annotated = ui.screen().clone();
+            let scale = if dpi >= 300 { 2 } else { 1 };
+            let line_w = if dpi >= 300 { 3 } else { 2 };
+
+            // Reading card outline (mid-gray dashed).
+            draw_dashed_rect(&mut annotated, reading_card_rect, 10, 6, line_w, 0x70);
+            draw_tag(
+                &mut annotated,
+                reading_card_rect.x + 8,
+                reading_card_rect.y + 8,
+                "CARD",
+                scale,
+            );
+
+            // Continue button outline (dark solid halo outside the button).
+            let btn_halo = Rect::new(
+                (continue_btn_rect.x - 3).max(0),
+                (continue_btn_rect.y - 3).max(0),
+                continue_btn_rect.w + 6,
+                continue_btn_rect.h + 6,
+            );
+            draw_dashed_rect(
+                &mut annotated,
+                btn_halo,
+                btn_halo.w.max(btn_halo.h),
+                0,
+                line_w,
+                0x20,
+            );
+            draw_tag(
+                &mut annotated,
+                continue_btn_rect.x,
+                (continue_btn_rect.bottom() + 4).min(h - 24),
+                "BTN",
+                scale,
+            );
+
+            // Zone A (above Continue button).
+            draw_dashed_rect(&mut annotated, zone_a_above_btn, 12, 6, line_w, 0x20);
+            draw_tag(
+                &mut annotated,
+                zone_a_above_btn.x + 6,
+                zone_a_above_btn.y + 6,
+                "ZONE_A",
+                scale,
+            );
+
+            // Zone B (right margin corridor).
+            draw_dashed_rect(&mut annotated, zone_b_right_margin, 8, 6, line_w, 0x30);
+            draw_tag(
+                &mut annotated,
+                zone_b_right_margin.x + 4,
+                zone_b_right_margin.y + zone_b_right_margin.h / 2,
+                "ZONE_B",
+                scale,
+            );
+
+            // Zone C (bottom-right nav bar).
+            draw_dashed_rect(&mut annotated, zone_c_nav_right, 6, 5, line_w, 0x30);
+            draw_tag(
+                &mut annotated,
+                zone_c_nav_right.x + 6,
+                zone_c_nav_right.y + 6,
+                "ZONE_C",
+                scale,
+            );
+
+            let out_path = primary.join(file);
+            if let Err(error) = save_png(&annotated, &out_path) {
+                let fallback_path = fallback.join(file);
+                eprintln!(
+                    "FB-13: {key}: cannot write {} ({error}); wrote {} instead",
+                    out_path.display(),
+                    fallback_path.display()
+                );
+                save_png(&annotated, &fallback_path)
+                    .unwrap_or_else(|e| panic!("{}: {e}", fallback_path.display()));
+            }
+
+            entries.push(format!(
+                concat!(
+                    "  \"{key}\": {{\n",
+                    "    \"screen\": {{\"w\": {w}, \"h\": {h}, \"dpi\": {dpi}}},\n",
+                    "    \"reading_card_rect\": {reading_card},\n",
+                    "    \"continue_btn_rect\": {continue_btn},\n",
+                    "    \"nav_rect\": {nav},\n",
+                    "    \"mine_icon_rect\": {mine_icon},\n",
+                    "    \"zone_a_above_btn\": {zone_a},\n",
+                    "    \"zone_b_right_margin\": {zone_b},\n",
+                    "    \"zone_c_nav_right\": {zone_c}\n",
+                    "  }}"
+                ),
+                key = key,
+                w = w,
+                h = h,
+                dpi = dpi,
+                reading_card = rect_json(reading_card_rect),
+                continue_btn = rect_json(continue_btn_rect),
+                nav = rect_json(nav_rect),
+                mine_icon = rect_json(mine_icon_rect),
+                zone_a = rect_json(zone_a_above_btn),
+                zone_b = rect_json(zone_b_right_margin),
+                zone_c = rect_json(zone_c_nav_right),
+            ));
+        }
+
+        let json_text = format!("{{\n{}\n}}", entries.join(",\n"));
+        eprintln!("FB-13 zones_metrics.json:\n{json_text}");
+
+        let json_path = primary.join("zones_metrics.json");
+        let write_primary = json_path
+            .parent()
+            .map(std::fs::create_dir_all)
+            .transpose()
+            .and_then(|_| std::fs::write(&json_path, format!("{json_text}\n")));
+        if let Err(error) = write_primary {
+            let fallback_path = fallback.join("zones_metrics.json");
+            eprintln!(
+                "FB-13: cannot write {} ({error}); wrote {} instead",
+                json_path.display(),
+                fallback_path.display()
+            );
+            if let Some(parent) = fallback_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .unwrap_or_else(|e| panic!("{}: {e}", parent.display()));
+            }
+            std::fs::write(&fallback_path, format!("{json_text}\n"))
+                .unwrap_or_else(|e| panic!("{}: {e}", fallback_path.display()));
+        }
+    }
+
+    fn save_png(c: &Canvas, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut q = c.clone();
+        q.quantize16();
+        let file = std::fs::File::create(path)?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), q.width, q.height);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .and_then(|mut w| w.write_image_data(&q.packed()))
+            .map_err(std::io::Error::other)
     }
 }

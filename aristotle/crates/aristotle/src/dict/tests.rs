@@ -21,6 +21,18 @@ pub fn write_dict(
     entries: &[(&str, &str)],
     syns: &[(&str, &str)],
 ) -> PathBuf {
+    write_dict_seq(dir, stem, entries, syns, "h")
+}
+
+/// [`write_dict`] with an explicit `sametypesequence`: the bundled default
+/// dictionaries use `m` (plain text), the Wiktionary fixtures `h` (HTML).
+pub fn write_dict_seq(
+    dir: &Path,
+    stem: &str,
+    entries: &[(&str, &str)],
+    syns: &[(&str, &str)],
+    sequence: &str,
+) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let mut entries: Vec<(&str, &str)> = entries.to_vec();
     entries.sort_by_key(|(w, _)| (w.to_lowercase(), w.to_string()));
@@ -80,7 +92,7 @@ pub fn write_dict(
     let mut ifo = std::fs::File::create(p(".ifo")).unwrap();
     write!(
         ifo,
-        "StarDict's dict ifo file\nversion=3.0.0\nbookname=Test {stem}\nwordcount={}\nsynwordcount={}\nidxfilesize={}\nidxoffsetbits=32\nsametypesequence=h\n",
+        "StarDict's dict ifo file\nversion=3.0.0\nbookname=Test {stem}\nwordcount={}\nsynwordcount={}\nidxfilesize={}\nidxoffsetbits=32\nsametypesequence={sequence}\n",
         entries.len(),
         syns.len(),
         idx.len()
@@ -384,8 +396,11 @@ fn indexes_on_demand() {
     let root = crate::testdir("dict-pending");
     let (dicts, cache) = fixtures(&root);
     let mut d = Dictionaries::discover(&[dicts], &cache, None);
+    // Before the fold index exists, the direct `.idx` scan answers the
+    // word and the lookup still reports that indexing is running.
     let l = d.lookup("ψυχή", Some("pl"));
-    assert!(l.indexing && l.found.is_none());
+    assert!(l.indexing);
+    assert_eq!(headwords(&l), ["ψυχή"]);
     let missing = d.missing_indexes();
     assert_eq!(missing.len(), 4);
     build_indexes(&missing);
@@ -441,4 +456,235 @@ fn real_dictionaries() {
         );
         assert!(l.found.is_some(), "{w}");
     }
+}
+
+/// The two dictionaries the release bundle ships (`data/dicts`): an
+/// English-Chinese one and a Chinese character/idiom one, both plain text
+/// (`sametypesequence=m`), like ECDICT and the Xinhua export.
+fn bundled_defaults(root: &Path) -> PathBuf {
+    let dicts = root.join("data/dicts");
+    write_dict_seq(
+        &dicts.join("ecdict-en-zh"),
+        "ecdict-en-zh",
+        &[
+            ("hello", "你好；喂"),
+            ("dictionary", "词典；字典"),
+            ("world", "世界；地球"),
+        ],
+        &[],
+        "m",
+    );
+    write_dict_seq(
+        &dicts.join("xinhua-zh-zh"),
+        "xinhua-zh-zh",
+        &[
+            ("世", "拼音：shì 部首：一 笔画：5"),
+            ("界", "拼音：jiè 部首：田 笔画：9"),
+            ("世界", "shìjiè 天地之间；地球上所有地方"),
+        ],
+        &[],
+        "m",
+    );
+    dicts
+}
+
+#[test]
+fn the_bundled_defaults_answer_before_and_after_indexing() {
+    let root = crate::testdir("dict-bundled");
+    let dicts = bundled_defaults(&root);
+    let mut d = Dictionaries::discover(
+        &[dicts],
+        &root.join("cache"),
+        Some(root.join("dictionaries.json")),
+    );
+    assert_eq!(d.dicts.len(), 2);
+    assert_eq!(d.missing_indexes().len(), 2, "a fresh install has no index");
+
+    // Before the background index exists: an exact scan of the sorted .idx
+    // still finds the word, so the first long press is not a dead end.
+    let l = d.lookup("hello", Some("en"));
+    assert!(l.indexing, "the index is still being built");
+    assert_eq!(headwords(&l), ["hello"]);
+    let text = as_rich_text(l.found.as_ref().unwrap(), false).text();
+    assert!(text.contains("你好"), "{text}");
+
+    // Capitalised input is folded during the same scan.
+    let l = d.lookup("Hello", Some("en"));
+    assert_eq!(headwords(&l), ["hello"]);
+
+    // A Chinese word entry and a single character, both from the default
+    // Chinese dictionary.
+    let l = d.lookup("世界", Some("zh"));
+    assert_eq!(headwords(&l), ["世界"]);
+    let l = d.lookup("界", Some("zh"));
+    assert_eq!(headwords(&l), ["界"]);
+
+    // Once the indexes are built, the fold index gives the same answers
+    // without the direct scan.
+    for m in d.missing_indexes() {
+        build_indexes(&[m]);
+    }
+    let l = d.lookup("dictionary", Some("en"));
+    assert!(!l.indexing);
+    assert_eq!(headwords(&l), ["dictionary"]);
+    assert!(as_rich_text(l.found.as_ref().unwrap(), false)
+        .text()
+        .contains("词典"));
+}
+
+#[test]
+fn the_default_dictionary_is_tried_first_and_remembered() {
+    let root = crate::testdir("dict-default");
+    let dicts = bundled_defaults(&root);
+    let cache = root.join("cache");
+    let state = root.join("dictionaries.json");
+    let mut d = Dictionaries::discover(&[dicts.clone()], &cache, Some(state.clone()));
+    // Without a choice the English word goes to the English dictionary.
+    assert_eq!(d.dicts[d.order_for("en", "zh")[0]].id, "ecdict-en-zh");
+    d.set_default("xinhua-zh-zh");
+    // The default wins even for a Latin-script word the other dictionary
+    // would answer, which is what the manager's default badge promises.
+    assert_eq!(d.dicts[d.order_for("en", "zh")[0]].id, "xinhua-zh-zh");
+    // Reopening keeps the persisted choice.
+    let reopened = Dictionaries::discover(&[dicts], &cache, Some(state));
+    assert_eq!(
+        reopened.dicts[reopened.order_for("en", "zh")[0]].id,
+        "xinhua-zh-zh"
+    );
+}
+
+#[test]
+fn a_default_saved_in_reader_json_is_honoured() {
+    let root = crate::testdir("dict-default-prefs");
+    let dicts = bundled_defaults(&root);
+    let library = root.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    // The app stores the manager's label, with the en dash `label()` uses.
+    std::fs::write(
+        library.join("reader.json"),
+        r#"{"default_dictionary":"en–zh"}"#,
+    )
+    .unwrap();
+    let d = Dictionaries::discover(
+        &[dicts],
+        &root.join("cache"),
+        Some(library.join("dictionaries.json")),
+    );
+    assert_eq!(d.dicts[d.order_for("zh", "zh")[0]].id, "ecdict-en-zh");
+}
+
+#[test]
+fn the_search_dirs_cover_kindle_and_kobo() {
+    assert!(SEARCH_DIRS.contains(&"/mnt/us/dictionaries"));
+    assert!(SEARCH_DIRS.contains(&"/mnt/us/koreader/data/dict"));
+    assert!(SEARCH_DIRS.contains(&"/mnt/onboard/dictionaries"));
+    assert!(SEARCH_DIRS.contains(&"/mnt/onboard/.adds/koreader/data/dict"));
+    assert!(SEARCH_DIRS.contains(&"/mnt/sd/.adds/koreader/data/dict"));
+}
+
+#[test]
+fn a_word_absent_from_the_default_dictionaries_gets_suggestions() {
+    let root = crate::testdir("dict-default-miss");
+    let dicts = bundled_defaults(&root);
+    let mut d = Dictionaries::discover(
+        &[dicts],
+        &root.join("cache"),
+        Some(root.join("dictionaries.json")),
+    );
+    for m in d.missing_indexes() {
+        build_indexes(&[m]);
+    }
+    let l = d.lookup("dictionnary", Some("en"));
+    assert!(l.found.is_none());
+    assert!(
+        l.suggestions.iter().any(|s| s == "dictionary"),
+        "{:?}",
+        l.suggestions
+    );
+}
+
+#[test]
+fn a_default_chosen_while_the_service_runs_applies_to_the_next_lookup() {
+    let root = crate::testdir("dict-default-hot");
+    let dicts = bundled_defaults(&root);
+    let library = root.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let mut d = Dictionaries::discover(
+        &[dicts],
+        &root.join("cache"),
+        Some(library.join("dictionaries.json")),
+    );
+    assert_eq!(d.dicts[d.order_for("en", "zh")[0]].id, "ecdict-en-zh");
+    // The settings page saves the choice in reader.json; the running
+    // service re-reads it on the next lookup (the 1 s throttle is bypassed
+    // here, as it would expire between a tap and the next long press).
+    std::fs::write(
+        library.join("reader.json"),
+        r#"{"default_dictionary":"zh–zh"}"#,
+    )
+    .unwrap();
+    d.prefs_checked = None;
+    let l = d.lookup("hello", Some("en"));
+    assert_eq!(d.dicts[l.order[0]].id, "xinhua-zh-zh");
+}
+
+#[test]
+fn stardict_multi_field_and_ipa_entities_preserve_full_ipa() {
+    // sametypesequence = "tm" (phonetic + plain meaning)
+    let raw_tm = b"\xCB\x88eks\xC9\x99mp\xC9\x99l\0n. \xE4\xBE\x8B\xE5\xAD\x90; [ˈrɪðəm] /ˈfəʊnətɪks/";
+    let parsed_tm = parse_stardict_entry(raw_tm, "tm");
+    let joined_tm: String = parsed_tm
+        .blocks
+        .iter()
+        .flat_map(|b| b.runs.iter().map(|r| r.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        joined_tm.contains("/ˈeksəmpəl/"),
+        "expected phonetic field in tm: {joined_tm}"
+    );
+    assert!(
+        joined_tm.contains("例子")
+            && joined_tm.contains("[ˈrɪðəm]")
+            && joined_tm.contains("/ˈfəʊnətɪks/"),
+        "expected meaning field in tm: {joined_tm}"
+    );
+
+    // sametypesequence = "th" (phonetic + HTML with numeric/hex IPA entities)
+    let raw_th = b"[\xCE\xB8\xC9\xAA\xC5\x8Bk]\0<b>v.</b> &#x2c8;f&#601;&#x28a;n&#601;t&#x26a;ks &amp; &#x2cc;&#x2d0;&#x254;&#x251;&#xe6;&#xf0;&#x283;&#x292;";
+    let parsed_th = parse_stardict_entry(raw_th, "th");
+    let joined_th: String = parsed_th
+        .blocks
+        .iter()
+        .flat_map(|b| b.runs.iter().map(|r| r.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        joined_th.contains("[θɪŋk]"),
+        "expected bracketed IPA kept: {joined_th}"
+    );
+    for ch in ['ˈ', 'ˌ', 'ː', 'ə', 'ɪ', 'ʊ', 'ɔ', 'ɑ', 'æ', 'ŋ', 'θ', 'ð', 'ʃ', 'ʒ'] {
+        assert!(
+            joined_th.contains(ch),
+            "missing IPA char '{ch}' in {joined_th}"
+        );
+    }
+
+    // XDXF <tr> transcription tag
+    let raw_x = b"<k>phonetics</k><tr>&#x2c8;f&#601;&#x28a;n&#601;t&#x26a;ks</tr><def>n. \xE8\xAF\xAD\xE9\x9F\xB3\xE5\xAD\xA6</def>";
+    let parsed_x = parse_stardict_entry(raw_x, "x");
+    let joined_x: String = parsed_x
+        .blocks
+        .iter()
+        .flat_map(|b| b.runs.iter().map(|r| r.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        joined_x.contains("/ˈfəʊnətɪks/"),
+        "expected XDXF <tr> formatted as /.../: {joined_x}"
+    );
+    assert!(
+        joined_x.contains("语音学"),
+        "expected XDXF definition: {joined_x}"
+    );
 }

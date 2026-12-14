@@ -19,6 +19,7 @@
 mod error;
 mod interaction;
 mod layout;
+mod paper;
 mod toc;
 
 #[cfg(feature = "crengine")]
@@ -34,12 +35,14 @@ pub use layout::{
     MAX_PAGE_DIMENSION_PX, MIN_DPI, MIN_FONT_SIZE_PX, MIN_FONT_WEIGHT, MIN_LINE_SPACING_PERCENT,
     MIN_PAGE_DIMENSION_PX,
 };
+pub use paper::PaperTheme;
 pub use toc::TocEntry;
 
 /// 像素矩形。
 ///
 /// 与 [`GrayBuffer`] 同一坐标系：左上角是原点，右边与下边是开区间。
 pub use inkread_platform::Rect;
+pub use inkread_platform::RgbaBuffer;
 
 use std::path::Path;
 
@@ -203,6 +206,20 @@ pub trait Document: Send {
         buffer: &mut GrayBuffer,
         options: &RenderOptions,
     ) -> Result<()>;
+
+    /// Render page `page` as tinted RGBA8888, reusing the caller's gray buffer.
+    /// The scratch buffer must match the current layout dimensions.
+    fn render_page_rgba(
+        &mut self,
+        page: u32,
+        scratch: &mut GrayBuffer,
+        options: &RenderOptions,
+        theme: PaperTheme,
+    ) -> Result<RgbaBuffer> {
+        self.render_page_with_options(page, scratch, options)?;
+        let (paper, ink) = theme.colors();
+        Ok(RgbaBuffer::from_gray_tinted(scratch, paper, ink))
+    }
 
     /// 查询当前文档是否支持局部重排。
     ///

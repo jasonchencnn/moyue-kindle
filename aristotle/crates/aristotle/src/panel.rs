@@ -35,7 +35,6 @@
 //! only place the input loop waits for the panel.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -43,8 +42,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use aristotle_hal::display::Display;
+use aristotle_hal::display::{Display, SYNC_TIMEOUT};
 use aristotle_hal::framebuffer::{Framebuffer, Rect as FbRect, Waveform as FbWaveform};
+use aristotle_hal::platform::Platform;
 use aristotle_render::page::Page;
 use aristotle_ui::ui::{Damage, Ui};
 use aristotle_ui::{Rect, Waveform};
@@ -62,6 +62,12 @@ pub fn night_page(page: &Page, night: bool) -> Cow<'_, Page> {
     } else {
         Cow::Borrowed(page)
     }
+}
+
+/// Whether closing the current UI surface back to the reading page must use
+/// a full de-ghosting [`FLASH`] waveform (`GC16`/`GCK16`).
+fn should_deghost_on_close(label: &str) -> bool {
+    matches!(label, "menu closed" | "overlay closed")
 }
 
 /// The stock UI's full flashing refresh (GC16 equivalent on the PW4).
@@ -190,7 +196,6 @@ pub fn plan(
 struct Completions {
     track: Sender<u32>,
     done: Receiver<(u32, Instant)>,
-    seen: HashMap<u32, Instant>,
 }
 
 impl Completions {
@@ -202,40 +207,14 @@ impl Completions {
             .name("page-completions".into())
             .spawn(move || {
                 for marker in pending {
-                    // On error the driver forgot the marker: report it anyway.
+                    // Retire the marker even if the completion wait fails.
                     let _ = waiter.wait(marker);
                     if finished.send((marker, Instant::now())).is_err() {
                         break;
                     }
                 }
             })?;
-        Ok(Completions {
-            track,
-            done,
-            seen: HashMap::new(),
-        })
-    }
-
-    fn collect(&mut self) {
-        for (m, t) in self.done.try_iter() {
-            self.seen.insert(m, t);
-        }
-    }
-
-    /// When `marker` finished, blocking until it has.
-    fn wait(&mut self, marker: u32) -> Instant {
-        loop {
-            if let Some(t) = self.seen.remove(&marker) {
-                return t;
-            }
-            match self.done.recv_timeout(Duration::from_secs(3)) {
-                Ok((m, t)) => {
-                    self.seen.insert(m, t);
-                }
-                // A lost marker must not hang the reader.
-                Err(_) => return Instant::now(),
-            }
-        }
+        Ok(Completions { track, done })
     }
 }
 
@@ -428,7 +407,7 @@ pub struct Device {
     pub turn: FbWaveform,
     /// Night mode and how it inverts, `None` by day.
     night: Option<NightMethod>,
-    /// Full-screen full-mode updates submitted so far (pages and flashes).
+    /// Full-screen full-mode updates requested so far (pages and flashes).
     full_updates: u64,
     ghosts: GhostBudget,
     /// Software rotation in quarter-turns clockwise (`0..=3`).
@@ -486,11 +465,24 @@ impl Device {
     /// the UI (`Ui::set_night`) and book pages are inverted here on their way
     /// to the framebuffer; with [`NightMethod::Hardware`] every update from
     /// now on carries the EPDC inversion flag and nothing is inverted in
-    /// memory. Either way the caller follows with a full refresh.
-    pub fn set_night(&mut self, night: Option<NightMethod>) {
-        self.wait_idle();
-        self.fb.set_hw_invert(night == Some(NightMethod::Hardware));
-        self.night = night;
+    /// memory. MTK uses software inversion. Returns the effective mode so the
+    /// caller can update its UI and follow with a full refresh.
+    pub fn set_night(&mut self, night: Option<NightMethod>) -> Option<NightMethod> {
+        let platform = self.fb.platform();
+        crate::perf!("panel: set_night begin platform={platform:?} requested={night:?}");
+        let effective = if platform == Platform::Mtk {
+            // No driver state change. The full refresh will drain existing
+            // updates before copying the new canvas to the framebuffer.
+            night.map(|_| NightMethod::Software)
+        } else {
+            self.wait_idle();
+            night
+        };
+        self.fb
+            .set_hw_invert(effective == Some(NightMethod::Hardware));
+        self.night = effective;
+        crate::perf!("panel: set_night end platform={platform:?} effective={effective:?}");
+        effective
     }
 
     /// Whether our pixels must be inverted in memory (software night).
@@ -534,11 +526,19 @@ impl Device {
             match req {
                 Request::FullScreen(wf) => {
                     // Full-screen, full-mode: clears ghosting.
-                    self.blit_ui_wait(ui, all)?;
+                    self.wait_idle();
+                    self.blit_ui(ui, all);
                     let all = self.fb.full_screen();
-                    let m = self.fb.update(all, wf, true)?;
+                    if self.fb.platform() == Platform::Mtk && wf == FLASH {
+                        // Submit GC16 on the same worker as touch feedback. If
+                        // waiting timed out, the flash still queues behind the
+                        // earlier submit and its ioctl cannot block the UI.
+                        self.display.damage_full(all, wf, &[]);
+                    } else {
+                        let m = self.fb.update(all, wf, true)?;
+                        self.track(m, if wf == FLASH { "flash" } else { "page (ui)" });
+                    }
                     self.full_updates += 1;
-                    self.track(m, if wf == FLASH { "flash" } else { "page (ui)" });
                 }
                 Request::Partial(wf) => {
                     // No wait: the driver latched the last page when it
@@ -618,7 +618,11 @@ impl Device {
             let phys = map_logical_rect(src_rect, pw, ph, self.soft_rotate);
             self.fb.blit(&buf, dst_w, fb_rect(phys));
         }
-        let wf = if flash { FLASH } else { self.turn };
+        let wf = if flash || should_deghost_on_close(label) {
+            FLASH
+        } else {
+            self.turn
+        };
         let m = self.fb.update(rect, wf, true)?;
         self.full_updates += 1;
         self.ghosts.reset();
@@ -626,7 +630,7 @@ impl Device {
         Ok(waited)
     }
 
-    /// How many full-screen full-mode updates went out so far, so a caller
+    /// How many full-screen full-mode updates were requested, so a caller
     /// can tell whether an action redrew the whole screen.
     pub fn full_updates(&self) -> u64 {
         self.full_updates
@@ -680,33 +684,42 @@ impl Device {
         }
     }
 
-    /// Block until the panel is idle: the last page update finished and the
-    /// display thread has nothing queued or in flight. Returns the wait.
+    /// Wait for the last page and queued updates with one shared deadline.
     fn wait_idle(&mut self) -> Duration {
         let t = Instant::now();
-        self.finish_page();
+        let deadline = t + SYNC_TIMEOUT;
+        let platform = self.fb.platform();
+        crate::perf!("panel: wait_idle begin platform={platform:?}");
         self.display.sync();
-        let deadline = t + Duration::from_secs(3);
-        while (self.display.busy() || self.sequencer.busy()) && Instant::now() < deadline {
-            self.display.drain_shown();
-            thread::sleep(Duration::from_millis(2));
+        loop {
+            self.poll();
+            let page = self.page.as_ref().map(|p| p.marker);
+            let display = self.display.busy();
+            let sequence = self.sequencer.busy();
+            if page.is_none() && !display && !sequence {
+                crate::perf!(
+                    "panel: wait_idle end platform={platform:?} elapsed={:?}",
+                    t.elapsed()
+                );
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                eprintln!(
+                    "aristotle: warning: panel wait_idle timed out after {SYNC_TIMEOUT:?} (platform={platform:?}, page_marker={page:?}, display_busy={display}, sequence_busy={sequence})"
+                );
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(2)));
         }
         t.elapsed()
     }
 
-    fn finish_page(&mut self) {
-        if let Some(p) = self.page.take() {
-            let done = self.completions.wait(p.marker);
-            log_shown(&p, done);
-        }
-    }
-
     /// Log pages that reached the panel meanwhile; call from the loop.
     pub fn poll(&mut self) {
-        self.completions.collect();
         self.display.drain_shown();
-        if let Some(p) = &self.page {
-            if let Some(done) = self.completions.seen.remove(&p.marker) {
+        for (marker, done) in self.completions.done.try_iter() {
+            if self.page.as_ref().is_some_and(|p| p.marker == marker) {
                 let p = self.page.take().expect("checked");
                 log_shown(&p, done);
             }
@@ -728,12 +741,6 @@ impl Device {
             let phys = map_logical_rect(r, pw, ph, self.soft_rotate);
             self.fb.blit(&buf, dst_w, fb_rect(phys));
         }
-    }
-
-    fn blit_ui_wait(&mut self, ui: &Ui, rect: Rect) -> io::Result<()> {
-        self.wait_idle();
-        self.blit_ui(ui, rect);
-        Ok(())
     }
 }
 
@@ -903,7 +910,11 @@ impl Memory {
                 self.pixels[dst..dst + dst_w].copy_from_slice(&buf[src..src + dst_w]);
             }
         }
-        let mode = if flash { FLASH.0 } else { self.turn.0 };
+        let mode = if flash || should_deghost_on_close(label) {
+            FLASH.0
+        } else {
+            self.turn.0
+        };
         self.ghosts.reset();
         self.record(self.all(), mode, label);
     }
@@ -925,10 +936,13 @@ impl Panel {
     }
 
     /// See [`Device::set_night`].
-    pub fn set_night(&mut self, night: Option<NightMethod>) {
+    pub fn set_night(&mut self, night: Option<NightMethod>) -> Option<NightMethod> {
         match self {
             Panel::Device(d) => d.set_night(night),
-            Panel::Memory(m) => m.night = night,
+            Panel::Memory(m) => {
+                m.night = night;
+                night
+            }
         }
     }
 
@@ -1064,7 +1078,7 @@ impl Panel {
         }
     }
 
-    /// Block until every submitted panel update has completed.
+    /// Wait up to three seconds for queued and submitted updates to finish.
     pub fn wait_idle(&mut self) -> Duration {
         match self {
             Panel::Device(d) => d.wait_idle(),

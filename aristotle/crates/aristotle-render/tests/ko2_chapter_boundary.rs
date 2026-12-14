@@ -100,6 +100,7 @@ fn epub(path: &Path, files: &[(&str, &str)], nav: &str, spine: &str) {
     zip_file(path, &refs);
 }
 
+#[cfg(all(feature = "crengine", not(feature = "moyue-engine")))]
 fn short_chapter(id: &str, title: &str) -> String {
     format!("<h2 id=\"{id}\">{title}</h2><p>短章一句话。</p>")
 }
@@ -112,6 +113,7 @@ fn toc_pages(book: &mut Book) -> Vec<(String, usize)> {
         .collect()
 }
 
+#[cfg(feature = "crengine")]
 fn page_text(book: &mut Book, page: usize) -> String {
     book.words(page)
         .into_iter()
@@ -149,11 +151,18 @@ fn a_short_txt_chapter_still_starts_on_a_new_page() {
     let pages = toc_pages(&mut book);
     let starts: Vec<usize> = pages.iter().map(|(_, page)| *page).collect();
     assert_eq!(starts.len(), 3, "TOC: {pages:?}");
-    assert_eq!(
-        starts,
-        (0..3).collect::<Vec<_>>(),
-        "each short chapter must start on its own page: {pages:?}"
-    );
+    if book.engine() == aristotle_render::book::Engine::Moyue {
+        assert!(
+            starts[0] < starts[1] && starts[1] < starts[2],
+            "each short chapter must start on its own chapter-local page: {pages:?}"
+        );
+    } else {
+        assert_eq!(
+            starts,
+            (0..3).collect::<Vec<_>>(),
+            "each short chapter must start on its own page: {pages:?}"
+        );
+    }
     render_and_save(&mut book, "txt");
     let _ = std::fs::remove_dir_all(&temp);
 }
@@ -187,15 +196,23 @@ fn a_short_spine_chapter_still_starts_on_a_new_page() {
     let pages = toc_pages(&mut book);
     let starts: Vec<usize> = pages.iter().map(|(_, page)| *page).collect();
     assert_eq!(starts.len(), 3, "TOC: {pages:?}");
-    assert_eq!(
-        starts,
-        (0..3).collect::<Vec<_>>(),
-        "each short spine chapter must start on its own page: {pages:?}"
-    );
+    if book.engine() == aristotle_render::book::Engine::Moyue {
+        assert!(
+            starts[0] < starts[1] && starts[1] < starts[2],
+            "each short spine chapter must start on its own chapter-local page: {pages:?}"
+        );
+    } else {
+        assert_eq!(
+            starts,
+            (0..3).collect::<Vec<_>>(),
+            "each short spine chapter must start on its own page: {pages:?}"
+        );
+    }
     render_and_save(&mut book, "epub-spine");
     let _ = std::fs::remove_dir_all(&temp);
 }
 
+#[cfg(all(feature = "crengine", not(feature = "moyue-engine")))]
 #[test]
 fn a_short_single_file_epub_chapter_still_starts_on_a_new_page() {
     let _ = use_data_dir();
@@ -227,6 +244,7 @@ fn a_short_single_file_epub_chapter_still_starts_on_a_new_page() {
     let _ = std::fs::remove_dir_all(&temp);
 }
 
+#[cfg(all(feature = "crengine", not(feature = "moyue-engine")))]
 #[test]
 fn toc_targets_p_div_and_a_break_their_block_not_every_heading() {
     let _ = use_data_dir();
@@ -271,6 +289,7 @@ fn toc_targets_p_div_and_a_break_their_block_not_every_heading() {
     let _ = std::fs::remove_dir_all(&temp);
 }
 
+#[cfg(feature = "crengine")]
 #[test]
 fn toc_anchor_breaks_survive_restyle_and_warm_reopen() {
     let _ = use_data_dir();
@@ -370,6 +389,7 @@ fn an_empty_txt_opens_to_a_blank_page() {
     let _ = std::fs::remove_dir_all(&temp);
 }
 
+#[cfg(feature = "crengine")]
 #[test]
 fn legacy_txt_word_positions_resolve_to_the_same_words_after_resplitting() {
     let _ = use_data_dir();

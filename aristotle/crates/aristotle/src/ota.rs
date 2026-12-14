@@ -31,8 +31,16 @@ use aristotle_screen::model::device_code;
 
 pub use aristotle_net::ota::Check;
 
-/// Where the releases of the devices live.
-pub const BASE_URL: &str = "https://me.chen-cn.top/moyue/ota/chan";
+/// Where the releases of the devices live (canonical Cloudflare origin).
+pub const BASE_URL: &str = ota::FALLBACK_BASE_URL;
+
+/// Ordered OTA base URLs: direct Oracle 8443 first, Cloudflare fallback second,
+/// honoring `OTA_BASE_URLS` and `OTA_BASE_URL` overrides.
+pub fn base_urls(base_url: Option<&str>) -> Vec<String> {
+    let urls_env = std::env::var("OTA_BASE_URLS").ok();
+    let url_env = std::env::var("OTA_BASE_URL").ok();
+    ota::resolve_origins(base_url, urls_env.as_deref(), url_env.as_deref())
+}
 
 /// The name of the file that hands the package over to the updater.
 pub const HANDOVER_FILE: &str = "handover.conf";
@@ -158,33 +166,49 @@ pub fn ota_dir(data: &Path) -> PathBuf {
     }
 }
 
-/// The rules a manifest of this device must follow.
-fn rules(channel: &str) -> Rules {
-    Rules::device(format!("{BASE_URL}/{channel}/"))
+/// The rules a manifest of this device must follow across the configured origins.
+fn rules(channel: &str, origins: &[String]) -> Rules {
+    let mut prefixes: Vec<String> = origins
+        .iter()
+        .map(|origin| format!("{}/{channel}/", origin.trim_end_matches('/')))
+        .collect();
+    let canonical = format!("{}/{channel}/", BASE_URL.trim_end_matches('/'));
+    if !prefixes.contains(&canonical) {
+        prefixes.push(canonical);
+    }
+    Rules::device_any(prefixes)
 }
 
 /// Reads the manifest of the newest release this device may have.
 ///
-/// The channels are tried in order; a channel that is not there moves to the
-/// next one, and any other failure is a real failure. A manifest that is
-/// not for this device is refused: a package built for another model would
-/// not run here.
+/// The channels are tried in order; for each channel, configured origins are
+/// tried in order (direct first, Cloudflare fallback second). A channel that
+/// is not there (404 across origins) moves to the next one, and any other
+/// failure is a real failure. A manifest that is not for this device is
+/// refused: a package built for another model would not run here.
 pub fn check(client: &Client, code: &str, firmware: &str) -> Result<Manifest, ota::OtaError> {
+    check_with_base_url(client, code, firmware, None)
+}
+
+/// Like [`check`], with an optional explicit single-origin `base_url` override.
+pub fn check_with_base_url(
+    client: &Client,
+    code: &str,
+    firmware: &str,
+    base_url: Option<&str>,
+) -> Result<Manifest, ota::OtaError> {
+    let origins = base_urls(base_url);
     let mut last: Option<ota::OtaError> = None;
     for channel in channels(code, firmware) {
-        let url = format!("{BASE_URL}/{channel}/manifest.txt");
-        let url = match aristotle_net::url::Url::parse(&url) {
-            Ok(url) => url,
-            Err(e) => {
-                return Err(ota::OtaError::Manifest(
-                    aristotle_net::ota::ManifestError::BadValue {
-                        field: "channel",
-                        detail: format!("{channel} is not a usable address: {e}"),
-                    },
-                ))
-            }
-        };
-        match ota::fetch_for_device(client, &url, &rules(&channel), code, &channel, firmware) {
+        let channel_rules = rules(&channel, &origins);
+        match ota::fetch_for_device_with_fallback(
+            client,
+            &origins,
+            &channel_rules,
+            code,
+            &channel,
+            firmware,
+        ) {
             Ok(manifest) => return Ok(manifest),
             Err(ota::OtaError::Status(404)) => last = Some(ota::OtaError::Status(404)),
             Err(e) => return Err(e),
@@ -195,7 +219,8 @@ pub fn check(client: &Client, code: &str, firmware: &str) -> Result<Manifest, ot
     }))
 }
 
-/// Downloads and verifies the package of a release.
+/// Downloads and verifies the package of a release across configured origins,
+/// with HTTP `Range` resume and low-speed melt-down fallback.
 pub fn download(
     client: &Client,
     manifest: &Manifest,
@@ -203,6 +228,19 @@ pub fn download(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(OtaProgress),
 ) -> Result<PathBuf, ota::OtaError> {
+    download_with_base_url(client, manifest, dir, None, cancel, progress)
+}
+
+/// Like [`download`], with an optional explicit single-origin `base_url` override.
+pub fn download_with_base_url(
+    client: &Client,
+    manifest: &Manifest,
+    dir: &Path,
+    base_url: Option<&str>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(OtaProgress),
+) -> Result<PathBuf, ota::OtaError> {
+    let origins = base_urls(base_url);
     let name = manifest
         .package
         .path()
@@ -210,7 +248,7 @@ pub fn download(
         .find(|part| !part.is_empty())
         .unwrap_or("package.tar.gz");
     let target = PackageTarget::in_dir(dir, name);
-    ota::download_package(client, manifest, &target, cancel, progress)
+    ota::download_package_with_origins(client, manifest, &origins, &target, cancel, progress)
 }
 
 /// Writes the handover that lets the device's updater take over.

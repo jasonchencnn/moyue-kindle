@@ -48,15 +48,20 @@ use crate::session::{Prepared, Session, Source, OPEN_GATE};
 use crate::snapshot::{self, Key, Snapshot};
 
 /// How many books, by recency, get a snapshot ahead of time for Plato.
-pub const CANDIDATES: usize = 5;
+/// Kept small to limit background CPU and battery drain on e-ink devices.
+pub const CANDIDATES: usize = 2;
 
 /// How long the library must be left alone before a Plato job starts.
-pub const QUIET: Duration = Duration::from_secs(2);
+pub const QUIET: Duration = Duration::from_secs(5);
 
 /// How long the library must be left alone before a crengine job starts.
 /// A full-book crengine layout takes 5–9 seconds, so quiet time is longer
 /// to avoid firing during transient browsing.
-pub const QUIET_CRENGINE: Duration = Duration::from_secs(3);
+pub const QUIET_CRENGINE: Duration = Duration::from_secs(8);
+
+/// Minimum cooldown between consecutive prewarm jobs to prevent sustained
+/// high CPU usage while idling on the library screen.
+pub const COOLDOWN_BETWEEN_JOBS: Duration = Duration::from_secs(10);
 
 pub struct Job {
     pub title: String,
@@ -70,16 +75,21 @@ pub struct Prewarm {
     /// Books tried in this run, by id, style, UI language and position.
     tried: HashSet<String>,
     quiet_since: Instant,
+    /// Exact next deadline for `deadline()` so waiting for `QUIET_CRENGINE`
+    /// or `COOLDOWN_BETWEEN_JOBS` never returns a past timestamp (0ms busy-wait).
+    wait_until: Instant,
     /// Set when no candidate was left; cleared by input.
     exhausted: bool,
 }
 
 impl Default for Prewarm {
     fn default() -> Self {
+        let now = Instant::now();
         Prewarm {
             handoff: Handoff::new(),
             tried: HashSet::new(),
-            quiet_since: Instant::now(),
+            quiet_since: now,
+            wait_until: now + QUIET,
             exhausted: false,
         }
     }
@@ -91,7 +101,9 @@ impl Prewarm {
     /// very book. If the reader opens another book or leaves the screen,
     /// `on_open` or `cancel` handles it with priority boost.
     pub fn input(&mut self) {
-        self.quiet_since = Instant::now();
+        let now = Instant::now();
+        self.quiet_since = now;
+        self.wait_until = now + QUIET;
         self.exhausted = false;
     }
 
@@ -108,6 +120,7 @@ impl Prewarm {
             job.worker.cancel();
             crate::pagecache::restore_priority(job.worker.tid());
         }
+        self.exhausted = true;
     }
 
     /// When [`Prewarm::tick`] next has something to do, for the poll timeout.
@@ -115,7 +128,7 @@ impl Prewarm {
         if self.handoff.is_prewarming() || self.exhausted {
             None
         } else {
-            Some(self.quiet_since + QUIET)
+            Some(self.wait_until)
         }
     }
 
@@ -141,6 +154,12 @@ impl Prewarm {
                     if let Err(e) = make_snapshot(&data_dir, &key, prepared, &title) {
                         eprintln!("aristotle: prewarm: {title}: {e:#}");
                     }
+                    // Cooldown before considering the next candidate to avoid
+                    // back-to-back CPU bursts.
+                    let now = Instant::now();
+                    self.quiet_since = now;
+                    self.wait_until = now + COOLDOWN_BETWEEN_JOBS;
+                    return;
                 }
                 Some(Err(e)) => {
                     let title = job.title.clone();
@@ -149,6 +168,10 @@ impl Prewarm {
                     if !was_abandoned {
                         eprintln!("aristotle: prewarm: {title}: {e:#}");
                     }
+                    let now = Instant::now();
+                    self.quiet_since = now;
+                    self.wait_until = now + COOLDOWN_BETWEEN_JOBS;
+                    return;
                 }
                 None => {
                     return;
@@ -158,6 +181,10 @@ impl Prewarm {
         if self.exhausted {
             return;
         }
+        let now = Instant::now();
+        if now < self.wait_until {
+            return;
+        }
         for (idx, rec) in candidates(lib).iter().enumerate() {
             let is_cr = is_crengine(rec);
             // crengine policy: only prewarm the "continue reading" book (top candidate)
@@ -165,7 +192,9 @@ impl Prewarm {
                 continue;
             }
             let required_quiet = if is_cr { QUIET_CRENGINE } else { QUIET };
-            if self.quiet_since.elapsed() < required_quiet {
+            let target = self.quiet_since + required_quiet;
+            if now < target {
+                self.wait_until = target;
                 return;
             }
             let Some((src, key)) = job_for(lib, rec, style, mobi_cache, secs_per_page, underline)
@@ -201,10 +230,14 @@ pub fn is_crengine(rec: &BookRecord) -> bool {
 }
 
 fn format_uses_crengine(format: aristotle_library::Format) -> bool {
-    matches!(
-        format,
-        aristotle_library::Format::Epub | aristotle_library::Format::Txt
-    ) && aristotle_render::book::epub_engine_is_crengine()
+    use aristotle_library::Format;
+    use aristotle_render::book::{epub_engine_is_crengine, horizontal_epub_engine, Engine};
+
+    match format {
+        Format::Epub => horizontal_epub_engine() == Engine::Crengine,
+        Format::Txt => epub_engine_is_crengine(),
+        _ => false,
+    }
 }
 
 /// The source (without background pagination) and the key of a snapshot
@@ -412,9 +445,20 @@ mod tests {
         );
         assert_eq!(
             format_uses_crengine(aristotle_library::Format::Epub),
-            enabled
+            aristotle_render::book::horizontal_epub_engine()
+                == aristotle_render::book::Engine::Crengine
         );
         assert!(!format_uses_crengine(aristotle_library::Format::Mobi));
         assert!(!format_uses_crengine(aristotle_library::Format::Pdf));
+    }
+
+    #[test]
+    fn cancel_marks_prewarm_exhausted_until_next_input() {
+        let mut p = Prewarm::default();
+        assert!(p.deadline().is_some());
+        p.cancel();
+        assert!(p.deadline().is_none());
+        p.input();
+        assert!(p.deadline().is_some());
     }
 }

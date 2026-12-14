@@ -754,3 +754,53 @@ fn fixed_layout_typeset_sheet_is_sound_across_sizes_and_languages() {
         });
     }
 }
+
+#[test]
+fn typeset_font_chips_show_chinese_friendly_names() {
+    use aristotle_ui::screens::typeset::FontOption;
+
+    let fonts = [
+        ("Noto Sans SC", "思源黑体"),
+        ("LXGW WenKai Lite", "霞鹜文楷"),
+        ("Zhuque Fangsong", "朱雀仿宋"),
+    ];
+    let view = TypesetView {
+        cjk_fonts: fonts
+            .iter()
+            .map(|(name, _)| FontOption {
+                name: (*name).into(),
+                sample_font: FamilyId(0),
+            })
+            .collect(),
+        ..TypesetView::default()
+    };
+
+    aristotle_i18n::with_language("zh", || {
+        assert_eq!(typeset::display_font_name("LXGW WenKai Lite"), "霞鹜文楷");
+        assert_eq!(typeset::display_font_name("Noto Sans SC"), "思源黑体");
+        for (name, w, h, dpi) in [
+            ("six-inch-167", 600, 800, 167),
+            ("pw4-300", 1072, 1448, 300),
+        ] {
+            let ui = build_view(w, h, dpi, true, &view);
+            for (_, chinese) in fonts {
+                assert!(
+                    has_text(&ui, chinese),
+                    "{name}: font chip label {chinese:?} is missing"
+                );
+            }
+            assert!(!has_text(&ui, "Noto Sans SC"));
+            assert_controls_sound(&ui, &format!("{name} zh font chips"));
+        }
+    });
+
+    aristotle_i18n::with_language("en", || {
+        assert_eq!(
+            typeset::display_font_name("LXGW WenKai Lite"),
+            "LXGW WenKai Lite"
+        );
+        let ui = build_view(1072, 1448, 300, true, &view);
+        assert!(has_text(&ui, "Noto Sans SC"));
+        assert!(!has_text(&ui, "思源黑体"));
+    });
+}

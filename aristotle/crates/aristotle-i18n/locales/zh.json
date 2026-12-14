@@ -408,7 +408,8 @@
     "account_guest_hint": "登录 Readest 同步进度与笔记",
     "account_login": "登录",
     "account_sync": "同步",
-    "account_signed_in": "已登录 · 上次同步 {time}"
+    "account_signed_in": "已登录 · 上次同步 {time}",
+    "account_sign_out": "退出登录"
   },
   "coming_soon": {
     "body": "这个功能还在做，即将推出。"
@@ -685,6 +686,7 @@
     "underline_solid": "实线",
     "underline_dotted": "点线",
     "underline_scope": "划线范围",
+    "bw_enhance": "黑白模式",
     "scope_text": "文字划线",
     "scope_full": "整行划线",
     "trim": "标点挤压",
@@ -1313,6 +1315,13 @@
     "catalog_hint": "搜索并下载 Z-Library 电子书",
     "login_title": "登录 Z-Library",
     "login_hint": "请使用个人 Z-Library 账号登录以检索和下载书籍。",
+    "entries_title": "选择 Z-Library 入口",
+    "entry": "入口：{entry}",
+    "entry_change": "更换入口",
+    "entry_refresh": "刷新入口",
+    "entry_loading": "正在获取可用入口…",
+    "entry_failed": "无法获取入口列表，已使用本地入口",
+    "entry_unknown": "状态未知",
     "email": "邮箱",
     "email_placeholder": "输入 Z-Library 邮箱",
     "password": "密码",
@@ -1348,5 +1357,35 @@
     "next_page": "下一页",
     "page_of": "第 {page}/{total} 页",
     "refresh": "刷新"
+  },
+  "proxy_settings": {
+    "title": "网络代理",
+    "entry_off": "未开启",
+    "entry_external": "已开启 · 仅外网书源",
+    "entry_all": "已开启 · 全部网络",
+    "enable_label": "启用自定义代理",
+    "enable_on": "开启",
+    "enable_off": "关闭",
+    "url_label": "代理地址",
+    "url_placeholder": "http://192.168.1.x:7890",
+    "scope_label": "生效范围",
+    "scope_external": "仅外网书源（Z-Library 等）",
+    "scope_all": "全部网络（自动跳过局域网）",
+    "zlib_entry_label": "Z-Library 自定义入口（可选）",
+    "zlib_entry_default": "默认公共加速节点",
+    "test_btn": "测试代理连通性",
+    "testing": "正在测试...",
+    "test_ok": "连接成功（{ms} ms）",
+    "test_fail": "连接失败：{err}",
+    "tip": "提示：Wi-Fi 传书等局域网连接始终自动跳过代理。可在手机或电脑代理工具中开启「允许局域网连接」后填入对应 IP 与端口。",
+    "edit_proxy_title": "编辑代理地址",
+    "edit_proxy_placeholder": "http://192.168.1.x:7890 或 socks5://192.168.1.x:1080",
+    "edit_zlib_title": "编辑 Z-Library 自定义入口",
+    "edit_zlib_placeholder": "https://your-mirror.example.com（留空恢复默认）",
+    "invalid_url": "代理地址无效：{err}",
+    "invalid_zlib_url": "入口地址无效：请填写 http:// 或 https:// 开头的完整网址",
+    "saved": "代理设置已保存。",
+    "need_url_to_enable": "请先设置有效的代理地址后再开启。",
+    "save": "保存"
   }
 }

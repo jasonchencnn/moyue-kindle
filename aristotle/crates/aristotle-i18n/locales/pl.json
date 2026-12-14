@@ -416,7 +416,8 @@
     "account_guest_hint": "Zaloguj, by synchronizować z Readest",
     "account_login": "Zaloguj",
     "account_sync": "Synchronizuj",
-    "account_signed_in": "Zalogowano · ostatnia synchronizacja {time}"
+    "account_signed_in": "Zalogowano · ostatnia synchronizacja {time}",
+    "account_sign_out": "Wyloguj się"
   },
   "coming_soon": {
     "body": "Ta funkcja jest w budowie; wkrótce będzie dostępna."
@@ -693,6 +694,7 @@
     "underline_solid": "Ciągła",
     "underline_dotted": "Kropkowana",
     "underline_scope": "Zakres linii",
+    "bw_enhance": "Tryb cz.-b.",
     "scope_text": "Tylko tekst",
     "scope_full": "Cała linia",
     "trim": "Ścieśnianie",
@@ -1321,6 +1323,13 @@
     "catalog_hint": "Szukaj i pobieraj książki z Z-Library",
     "login_title": "Zaloguj się do Z-Library",
     "login_hint": "Użyj własnego konta Z-Library, aby szukać i pobierać książki.",
+    "entries_title": "Wybierz wejście Z-Library",
+    "entry": "Wejście: {entry}",
+    "entry_change": "Zmień wejście",
+    "entry_refresh": "Odśwież wejścia",
+    "entry_loading": "Pobieranie wejść…",
+    "entry_failed": "Nie udało się pobrać listy wejść; użyto lokalnych",
+    "entry_unknown": "Stan nieznany",
     "email": "E-mail",
     "email_placeholder": "Wpisz e-mail Z-Library",
     "password": "Hasło",
@@ -1356,5 +1365,35 @@
     "next_page": "Dalej",
     "page_of": "Strona {page} z {total}",
     "refresh": "Odśwież"
+  },
+  "proxy_settings": {
+    "title": "Proxy sieciowe",
+    "entry_off": "Wyłączone",
+    "entry_external": "Włączone · Źródła zewn.",
+    "entry_all": "Włączone · Cała sieć",
+    "enable_label": "Włącz własne proxy",
+    "enable_on": "Włączone",
+    "enable_off": "Wyłączone",
+    "url_label": "Adres proxy",
+    "url_placeholder": "http://192.168.1.x:7890",
+    "scope_label": "Zakres proxy",
+    "scope_external": "Tylko źródła zewn. (Z-Library itp.)",
+    "scope_all": "Cały ruch (z pominięciem LAN)",
+    "zlib_entry_label": "Własny adres Z-Library (opcjonalnie)",
+    "zlib_entry_default": "Domyślny węzeł publiczny",
+    "test_btn": "Testuj połączenie proxy",
+    "testing": "Testowanie...",
+    "test_ok": "Połączono ({ms} ms)",
+    "test_fail": "Błąd połączenia: {err}",
+    "tip": "Wskazówka: transfer Wi-Fi w sieci LAN zawsze omija proxy. Włącz „Zezwalaj na połączenia LAN” w aplikacji proxy i wpisz jej IP oraz port.",
+    "edit_proxy_title": "Edytuj adres proxy",
+    "edit_proxy_placeholder": "http://192.168.1.x:7890 lub socks5://192.168.1.x:1080",
+    "edit_zlib_title": "Edytuj własny adres Z-Library",
+    "edit_zlib_placeholder": "https://twoj-mirror.example.com (puste = domyślny)",
+    "invalid_url": "Nieprawidłowy adres proxy: {err}",
+    "invalid_zlib_url": "Nieprawidłowy adres: musi zaczynać się od http:// lub https://",
+    "saved": "Zapisano ustawienia proxy.",
+    "need_url_to_enable": "Najpierw wpisz prawidłowy adres proxy.",
+    "save": "Zapisz"
   }
 }

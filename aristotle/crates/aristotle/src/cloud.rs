@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 pub const CACHE_FILE: &str = "cloud-library.json";
 /// Persisted Readest-originated book hashes (downloaded or pulled from Readest).
 pub const CHANNEL_HASHES_FILE: &str = "readest-channel.json";
+const DOWNLOAD_HASHES_FILE: &str = "readest-downloads.json";
 /// The longest a downloaded book may be, matching the OPDS downloader.
 pub const MAX_BOOK: u64 = download::MAX_BOOK;
 /// Free space to leave on the userstore after a download.
@@ -73,6 +74,8 @@ pub struct CloudState {
     pub loaded: bool,
     /// Lowercased hashes of books downloaded or tracked via Readest cloud.
     pub channel_hashes: HashSet<String>,
+    /// Actual Readest downloads, including files moved after admission.
+    pub download_hashes: HashSet<String>,
 }
 
 /// Cache schema version: v2 stores normalized `reading_status` alongside
@@ -113,16 +116,21 @@ pub fn channel_hashes_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CHANNEL_HASHES_FILE)
 }
 
+/// Remove all persisted Readest cloud cache files from `data_dir`.
+pub fn clear_disk_cache(data_dir: &Path) {
+    let _ = fs::remove_file(cache_path(data_dir));
+    let _ = fs::remove_file(channel_hashes_path(data_dir));
+    let _ = fs::remove_file(data_dir.join(DOWNLOAD_HASHES_FILE));
+}
+
 impl CloudState {
     /// Load cached Readest cloud shelf and explicit Readest download hashes at
     /// startup so cover badges reflect channel provenance before Cloud is opened.
     pub fn preload_cache(&mut self, data_dir: &Path) {
-        if let Ok(bytes) = fs::read(channel_hashes_path(data_dir)) {
-            if let Ok(hashes) = serde_json::from_slice::<Vec<String>>(&bytes) {
-                self.channel_hashes
-                    .extend(hashes.into_iter().map(|h| h.to_ascii_lowercase()));
-            }
-        }
+        self.channel_hashes
+            .extend(load_hashes(&channel_hashes_path(data_dir)));
+        self.download_hashes
+            .extend(load_hashes(&data_dir.join(DOWNLOAD_HASHES_FILE)));
         if !self.loaded {
             if let Some((cached_at, user_id, books)) = load_cache(&cache_path(data_dir)) {
                 for b in &books {
@@ -145,16 +153,33 @@ impl CloudState {
             return;
         }
         if self.channel_hashes.insert(hash.to_ascii_lowercase()) {
-            let mut list: Vec<&str> = self.channel_hashes.iter().map(String::as_str).collect();
-            list.sort_unstable();
-            if let Ok(json) = serde_json::to_vec(&list) {
-                let path = channel_hashes_path(data_dir);
-                let tmp = path.with_extension("json.tmp");
-                if fs::write(&tmp, json).is_ok() {
-                    let _ = fs::rename(&tmp, path);
-                }
-            }
+            save_hashes(&channel_hashes_path(data_dir), &self.channel_hashes);
         }
+    }
+
+    fn record_download(&mut self, data_dir: &Path, hash: &str) {
+        self.record_channel_hash(data_dir, hash);
+        if self.download_hashes.insert(hash.to_ascii_lowercase()) {
+            save_hashes(&data_dir.join(DOWNLOAD_HASHES_FILE), &self.download_hashes);
+        }
+    }
+}
+
+fn load_hashes(path: &Path) -> HashSet<String> {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|hash| hash.to_ascii_lowercase())
+        .collect()
+}
+
+fn save_hashes(path: &Path, hashes: &HashSet<String>) {
+    let mut list: Vec<&str> = hashes.iter().map(String::as_str).collect();
+    list.sort_unstable();
+    if let Ok(json) = serde_json::to_vec(&list) {
+        let _ = aristotle_library::index::write_atomic(path, &json);
     }
 }
 
@@ -373,7 +398,7 @@ use crate::net::{self, Done};
 use crate::{App, Flow, Screen};
 use aristotle_render::plato_core::anyhow::Error;
 use aristotle_ui::screens::cloud::{
-    CloudBook as CloudViewBook, CloudBookState, CloudFilter, CloudRows, CloudView,
+    CloudBook as CloudViewBook, CloudBookState, CloudFilter, CloudRows, CloudView, MoyuePanel,
 };
 use aristotle_ui::tree::{NodeId, Refresh};
 use aristotle_ui::ui::UiEvent;
@@ -414,21 +439,55 @@ impl App {
             self.sync_cloud_books_from_library();
         }
 
+        self.with_library_channels(|app| app.render_cloud_shelf(refresh, page, false))
+    }
+
+    pub(crate) fn render_cloud_shelf(
+        &mut self,
+        refresh: Refresh,
+        page: usize,
+        moyue: bool,
+    ) -> Result<(), Error> {
         let facts = Facts::status(&self.battery);
         let status = facts.status_line();
-        let last_sync = self.cloud.last_sync.or_else(|| {
-            self.net
-                .accounts
-                .readest
+        let channels = self.channel_visibility();
+        let moyue_origin = moyue.then(|| self.moyue.origin_label());
+        let moyue_email = moyue
+            .then(|| {
+                self.net
+                    .accounts
+                    .moyue_cloud
+                    .as_ref()
+                    .map(|a| a.email.clone())
+            })
+            .flatten();
+        let moyue_quota = moyue
+            .then(|| self.moyue.quota.map(|q| (q.used_bytes, q.quota_bytes)))
+            .flatten();
+        let moyue_pair_code = moyue
+            .then(|| self.moyue.pairing.as_ref().map(|p| p.pair_code.clone()))
+            .flatten();
+        let moyue_pair_loading = moyue && self.moyue.pair_loading;
+        let moyue_pair_message = moyue.then(|| self.moyue.pair_message.clone()).flatten();
+        let moyue_syncing = moyue && self.moyue.writing.is_some();
+        let (state, account) = if moyue {
+            (&mut self.moyue.shelf, &self.net.accounts.moyue_cloud)
+        } else {
+            (&mut self.cloud, &self.net.accounts.readest)
+        };
+        let signed_in = account.is_some();
+        let last_sync = state.last_sync.or_else(|| {
+            account
                 .as_ref()
                 .and_then(|r| r.last_sync_time)
+                .map(|ms| ms / 1000)
         });
         let last_sync_label = last_sync.map(time_label);
-        let filter = self.cloud.filter;
-        let downloading = self.cloud.downloading.clone();
-        let failed = self.cloud.failed.clone();
-        let download_progress = self.cloud.download_progress;
-        let books = self.cloud.books.clone();
+        let filter = state.filter;
+        let downloading = state.downloading.clone();
+        let failed = state.failed.clone();
+        let download_progress = state.download_progress;
+        let books = state.books.clone();
 
         let mut ui_books = Vec::with_capacity(books.len());
         for b in &books {
@@ -476,24 +535,36 @@ impl App {
             book_count: books.len(),
             local_books_count: self.lib.books().len(),
             last_sync: last_sync_label.as_deref(),
-            offline: self.cloud.offline,
+            offline: state.offline,
             filter,
-            loading: self.cloud.loading,
-            message: self.cloud.message.as_deref(),
+            loading: state.loading,
+            message: state.message.as_deref(),
             books: &ui_books,
         };
         let width = self.ui.bounds().w;
-        let channels = self.channel_visibility();
-        let (tree, cloud) = CloudView::build_for_width_with_options(
-            &mut self.ui.text,
-            &self.styles,
-            &view,
-            width,
-            channels,
-            self.cloud.alpha_filter,
-        );
+        let (tree, cloud) = if moyue {
+            let panel = MoyuePanel {
+                origin_label: moyue_origin.as_deref().unwrap_or("me.chen-cn.top"),
+                account_email: moyue_email.as_deref(),
+                quota: moyue_quota,
+                pair_code: moyue_pair_code.as_deref(),
+                pair_loading: moyue_pair_loading,
+                pair_message: moyue_pair_message.as_deref(),
+                syncing: moyue_syncing,
+            };
+            CloudView::build_moyue_panel(&self.styles, &view, channels, state.alpha_filter, &panel)
+        } else {
+            CloudView::build_for_width_with_options(
+                &mut self.ui.text,
+                &self.styles,
+                &view,
+                width,
+                channels,
+                state.alpha_filter,
+            )
+        };
         // The row actions of this screen belong to this list, in this order.
-        self.cloud.rows = cloud.row_books.clone();
+        state.rows = cloud.row_books.clone();
         self.ui.set_tree_with(tree, refresh);
         self.ui.layout();
         if page > 0 {
@@ -501,7 +572,11 @@ impl App {
             self.ui.layout();
         }
         cloud.sync(&mut self.ui.tree);
-        self.screen = Screen::Cloud(Box::new(cloud));
+        self.screen = if moyue {
+            Screen::MoyueCloud(Box::new(cloud))
+        } else {
+            Screen::Cloud(Box::new(cloud))
+        };
         self.render_ui()
     }
 
@@ -626,7 +701,7 @@ impl App {
                     self.show_library(Refresh::Clean)?;
                 } else if id == a::LOGIN {
                     self.cancel_cloud_on_leave();
-                    self.show_mine(Refresh::Clean)?;
+                    self.show_readest_login(Refresh::Clean)?;
                 } else if id == a::WEREAD {
                     self.cancel_cloud_on_leave();
                     self.open_weread()?;
@@ -887,7 +962,7 @@ impl App {
                 // Index only the file the reader asked for: the background
                 // walk refreshes known books and admits this path alone
                 // (UX-112).
-                self.cloud.record_channel_hash(self.lib.data_dir(), &hash);
+                self.cloud.record_download(self.lib.data_dir(), &hash);
                 self.admit_explicit_file(&path);
                 self.cloud.failed = None;
                 self.cloud.message = Some(downloaded_ready(&title));

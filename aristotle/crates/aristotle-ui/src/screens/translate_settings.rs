@@ -159,6 +159,10 @@ impl FieldEditor {
                 self.keyboard.set_mode(InputMode::English);
                 true
             }
+            kb_action::SCHEME_FULL
+            | kb_action::SCHEME_XIAOHE
+            | kb_action::SCHEME_ZIRANMA
+            | kb_action::SCHEME_CYCLE => crate::keyboard::handle_action(&mut self.keyboard, id),
             kb_action::TOGGLE_PAGE => {
                 self.keyboard.toggle_page();
                 true
@@ -369,6 +373,7 @@ fn build_main_body(t: &mut Tree, s: &Styles, v: &TranslateSettingsView<'_>, m: i
         tr(Msg::TranslateLlmScanQr),
         action::SCAN_QR,
         true,
+        false,
     ));
 
     if !v.enabled {
@@ -403,8 +408,22 @@ fn build_editor_body(t: &mut Tree, s: &Styles, ed: &FieldEditor, m: i32) -> Node
         ed.field.is_secret(),
     );
 
-    let cancel_btn = pill_btn(t, s, tr(Msg::CommonCancel), action::FIELD_CANCEL, false);
-    let save_btn = pill_btn(t, s, tr(Msg::TranslateLlmSave), action::FIELD_SAVE, true);
+    let cancel_btn = pill_btn(
+        t,
+        s,
+        tr(Msg::CommonCancel),
+        action::FIELD_CANCEL,
+        false,
+        true,
+    );
+    let save_btn = pill_btn(
+        t,
+        s,
+        tr(Msg::TranslateLlmSave),
+        action::FIELD_SAVE,
+        true,
+        true,
+    );
     let btn_gap = t.gap(12, 1);
     let btn_row = t.add(
         Node::row(0).cross(Cross::Center),
@@ -479,7 +498,14 @@ fn build_qr_body(t: &mut Tree, s: &Styles, url: &str, m: i32, screen_height: i32
     let url_center = t.align(0.5, 0.5, url_lbl);
     let url_fixed = t.fixed(None, Some(52), Some(url_center));
 
-    let close_btn = pill_btn(t, s, tr(Msg::TranslateLlmQrClose), action::QR_CLOSE, false);
+    let close_btn = pill_btn(
+        t,
+        s,
+        tr(Msg::TranslateLlmQrClose),
+        action::QR_CLOSE,
+        false,
+        false,
+    );
     let close_row = t.add(Node::row(0), [close_btn]);
 
     let col = t.add(
@@ -525,7 +551,14 @@ fn toggle_row(t: &mut Tree, s: &Styles, title: &str, sub: &str, on: bool, act: A
     )
 }
 
-fn pill_btn(t: &mut Tree, s: &Styles, text: &str, act: ActionId, filled: bool) -> NodeId {
+fn pill_btn(
+    t: &mut Tree,
+    s: &Styles,
+    text: &str,
+    act: ActionId,
+    filled: bool,
+    grow: bool,
+) -> NodeId {
     let l = t.label(
         text,
         s.font_sm().bold().gray(if filled { PAPER } else { INK }),
@@ -535,10 +568,15 @@ fn pill_btn(t: &mut Tree, s: &Styles, text: &str, act: ActionId, filled: bool) -
         w: None,
         h: Some(MIN_TARGET),
     })
-    .flex(1)
     .border(2, INK, 14)
     .action(act)
     .feedback(Feedback::Invert);
+    if grow {
+        // In a row the buttons share the width; in a column a flex child
+        // would also eat the remaining height (the 400 px black slab the
+        // audit caught).
+        node = node.flex(1);
+    }
     node = if filled { node.bg(INK) } else { node.bg(PAPER) };
     t.add(node, [c])
 }

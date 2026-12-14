@@ -100,6 +100,39 @@ impl UnderlineScope {
     }
 }
 
+/// Simplified / Traditional Chinese script conversion mode for body text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CjkScript {
+    /// Leave the book's source characters unchanged.
+    #[default]
+    Original,
+    /// Convert Traditional Chinese characters to Simplified Chinese.
+    Simplified,
+    /// Convert Simplified Chinese characters to Traditional Chinese.
+    Traditional,
+}
+
+impl CjkScript {
+    /// Every explicit script choice offered by the typeset picker (`0`: 简体, `1`: 繁体).
+    pub const ALL: [CjkScript; 2] = [CjkScript::Simplified, CjkScript::Traditional];
+
+    /// Turn a picker index (`0`: 简体, `1`: 繁体) into a script conversion mode.
+    pub fn from_index(index: usize) -> CjkScript {
+        match index {
+            1 => CjkScript::Traditional,
+            _ => CjkScript::Simplified,
+        }
+    }
+
+    /// The picker's index (`0`: 简体, `1`: 繁体).
+    pub fn index(self) -> usize {
+        match self {
+            CjkScript::Traditional => 1,
+            CjkScript::Original | CjkScript::Simplified => 0,
+        }
+    }
+}
+
 /// The direction the text runs in.
 ///
 /// [`WritingMode::Horizontal`] is the layout of every engine Aristotle had
@@ -277,6 +310,8 @@ pub struct Style {
     pub font_dir: String,
     /// CJK (Chinese) font family for body text, passed to crengine as fallback face.
     pub cjk_font_family: String,
+    /// Prepared directory for the selected CJK family in the Rust EPUB engine.
+    pub cjk_font_dir: Option<String>,
     /// Body font size in points.
     pub font_size: f32,
     /// Line height in ems.
@@ -288,6 +323,16 @@ pub struct Style {
     /// (scaled by `dpi / 300.0`). When `Some`, [`Style::margin_px`] uses this
     /// instead of converting [`Style::margin_mm`].
     pub margin_px_override: Option<i32>,
+    /// Optional per-side left margin override in 300-DPI reference pixels.
+    pub margin_left_px: Option<i32>,
+    /// Optional per-side right margin override in 300-DPI reference pixels.
+    pub margin_right_px: Option<i32>,
+    /// Optional per-side top margin override in 300-DPI reference pixels.
+    pub margin_top_px: Option<i32>,
+    /// Optional per-side bottom margin override in 300-DPI reference pixels.
+    pub margin_bottom_px: Option<i32>,
+    /// Extra letter/character spacing in ems (`0.0` uses the font's natural advance).
+    pub letter_spacing: f32,
     /// Distance in pixels from the top of the screen to the top of the
     /// text block; the header lives above it.
     pub text_top: u32,
@@ -337,6 +382,11 @@ pub struct Style {
     pub bar_config: aristotle_screen::ReaderBarConfig,
     /// Layout options for fixed-layout / comic books (`Engine::Fixed`: CBZ, PDF).
     pub fixed_layout: FixedLayout,
+    /// High-contrast B&W text enhancement mode for e-ink readability on colored
+    /// or faint text.
+    pub bw_enhance: bool,
+    /// Simplified / Traditional Chinese script conversion applied during layout.
+    pub cjk_script: CjkScript,
 }
 
 impl Style {
@@ -383,10 +433,16 @@ impl Style {
             font_family: "Literata".to_string(),
             font_dir: "serif".to_string(),
             cjk_font_family: "Noto Sans SC".to_string(),
+            cjk_font_dir: None,
             font_size: 10.0,
             line_height: 1.3,
             margin_mm: 5,
             margin_px_override: None,
+            margin_left_px: None,
+            margin_right_px: None,
+            margin_top_px: None,
+            margin_bottom_px: None,
+            letter_spacing: 0.0,
             text_top: 104,
             text_bottom: 100,
             chrome_size: 7.0,
@@ -401,17 +457,57 @@ impl Style {
             writing_mode: WritingMode::Horizontal,
             bar_config: aristotle_screen::ReaderBarConfig::default(),
             fixed_layout: FixedLayout::default(),
+            bw_enhance: false,
+            cjk_script: CjkScript::Original,
         }
+    }
+
+    /// Scale a 300-DPI reference pixel value to this style's panel DPI.
+    fn scale_ref_px(&self, ref_px: i32) -> i32 {
+        ((ref_px.max(0) as f32) * self.dpi as f32 / 300.0).round() as i32
     }
 
     /// The margin in pixels, using the fine-grained pixel override when set
     /// (scaled from 300-DPI reference pixels), otherwise rounded from `margin_mm`.
     pub fn margin_px(&self) -> i32 {
         if let Some(ref_px) = self.margin_px_override {
-            ((ref_px.max(0) as f32) * self.dpi as f32 / 300.0).round() as i32
+            self.scale_ref_px(ref_px)
         } else {
             (self.margin_mm as f32 * self.dpi as f32 / 25.4).round() as i32
         }
+    }
+
+    /// Effective left margin in device pixels.
+    pub fn margin_left_px(&self) -> i32 {
+        self.margin_left_px
+            .map(|px| self.scale_ref_px(px))
+            .unwrap_or_else(|| self.margin_px())
+    }
+
+    /// Effective right margin in device pixels.
+    pub fn margin_right_px(&self) -> i32 {
+        self.margin_right_px
+            .map(|px| self.scale_ref_px(px))
+            .unwrap_or_else(|| self.margin_px())
+    }
+
+    /// Effective top margin in device pixels.
+    pub fn margin_top_px(&self) -> i32 {
+        self.margin_top_px
+            .map(|px| self.scale_ref_px(px))
+            .unwrap_or_else(|| self.margin_px())
+    }
+
+    /// Effective bottom margin in device pixels.
+    pub fn margin_bottom_px(&self) -> i32 {
+        self.margin_bottom_px
+            .map(|px| self.scale_ref_px(px))
+            .unwrap_or_else(|| self.margin_px())
+    }
+
+    /// Whether explicit vertical (top/bottom) margin overrides are active.
+    pub fn has_vertical_margin_override(&self) -> bool {
+        self.margin_top_px.is_some() || self.margin_bottom_px.is_some()
     }
 
     /// Effective CJK first-line indent in ems.

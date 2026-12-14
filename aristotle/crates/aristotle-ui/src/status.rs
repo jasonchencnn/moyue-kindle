@@ -9,7 +9,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use crate::geom::{Insets, Rect, Size, MIN_TARGET};
+use crate::geom::{Rect, Size, MIN_TARGET};
 use crate::icons::Icon;
 use crate::text::{Align, Paragraph, TextStyle};
 use crate::theme::INK;
@@ -304,6 +304,10 @@ pub struct StatusBar {
     pub root: NodeId,
     /// The time on the left, when the bar shows one.
     pub time: Option<NodeId>,
+    /// The battery icon on the right, when battery data is present.
+    pub battery: Option<NodeId>,
+    /// The battery percentage label on the right, when shown.
+    pub battery_pct: Option<NodeId>,
     /// The loading area in the middle.
     pub loading: LoadingNodes,
 }
@@ -345,21 +349,24 @@ pub fn status_bar_with_pct(
     let loading = loading_area(t, small);
 
     // Keep the battery at the right edge and the button available even without battery data.
+    // Keep the quick-panel trigger flush with `STATUS_H` so its hit box never
+    // overflows into the first row of buttons on screens below.
     let button = crate::screens::icon_button(t, Icon::PullDown, 34, action::QUICK_PANEL);
-    let button = t.fixed(Some(MIN_TARGET), Some(MIN_TARGET), Some(button));
-    // The button's hit area extends below the band without shifting the
-    // visual layout of the rest of the screen.
-    let quick = t.pad(Insets::new(0, 0, STATUS_H - MIN_TARGET, 0), button);
+    let quick = t.fixed(Some(MIN_TARGET), Some(STATUS_H), Some(button));
     let mut right_nodes = vec![quick];
+    let mut battery = None;
+    let mut battery_pct = None;
     if let Some(level) = line.battery {
         let wifi = t.custom(WifiIndicator(wifi_badge_icon(wifi_badge())));
         let bat = t.custom(Battery {
             level,
             charging: line.charging,
         });
+        battery = Some(bat);
         let g1 = t.gap(18, 1);
         if show_pct {
             let pct = t.label(&format!("{:.0}%", level * 100.0), small.clone());
+            battery_pct = Some(pct);
             let g2 = t.gap(18, 1);
             right_nodes.extend([wifi, g1, pct, g2, bat]);
         } else {
@@ -385,8 +392,68 @@ pub fn status_bar_with_pct(
     StatusBar {
         root,
         time,
+        battery,
+        battery_pct,
         loading,
     }
+}
+
+/// Update the clock and battery widgets in an existing [`StatusBar`] in-place
+/// with a lightweight partial refresh ([`Refresh::Auto`]), avoiding a full
+/// screen rebuild or flash. Returns `true` if any displayed value changed.
+pub fn update_status(
+    tree: &mut Tree,
+    bar: &StatusBar,
+    clock: &str,
+    battery: Option<f32>,
+    charging: bool,
+) -> bool {
+    let mut changed = false;
+    if let Some(time_id) = bar.time {
+        if tree.contains(time_id) {
+            let current = match &tree.node(time_id).kind {
+                Kind::Text { para, .. } => para.text().to_string(),
+                _ => String::new(),
+            };
+            if current != clock {
+                tree.set_text(time_id, clock);
+                changed = true;
+            }
+        }
+    }
+    if let Some(level) = battery {
+        let clamped = level.clamp(0.0, 1.0);
+        if let Some(bat_id) = bar.battery {
+            if tree.contains(bat_id) {
+                let mut bat_changed = false;
+                if let Some(w) = tree.widget_mut::<Battery>(bat_id) {
+                    if (w.level - clamped).abs() > 0.005 || w.charging != charging {
+                        w.level = clamped;
+                        w.charging = charging;
+                        bat_changed = true;
+                    }
+                }
+                if bat_changed {
+                    tree.invalidate(bat_id, Refresh::Auto);
+                    changed = true;
+                }
+            }
+        }
+        if let Some(pct_id) = bar.battery_pct {
+            if tree.contains(pct_id) {
+                let text = format!("{:.0}%", clamped * 100.0);
+                let current = match &tree.node(pct_id).kind {
+                    Kind::Text { para, .. } => para.text().to_string(),
+                    _ => String::new(),
+                };
+                if current != text {
+                    tree.set_text(pct_id, &text);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }
 
 /// Builds the loading area: a line of text and, under it, the progress
@@ -720,8 +787,17 @@ mod tests {
                     .find(|&node| ui.tree.action(node) == Some(action::QUICK_PANEL))
                     .unwrap();
                 let min = min_target(profile.density);
+                let status_rect = ui.tree.rect(bar.root);
                 let target = ui.tree.rect(quick);
-                assert!(target.w >= min && target.h >= min);
+                assert!(
+                    target.w >= min,
+                    "{w}x{h}/{dpi}: quick panel width {} < min {min}",
+                    target.w
+                );
+                assert!(
+                    target.h >= status_rect.h && target.bottom() <= status_rect.bottom(),
+                    "{w}x{h}/{dpi}: quick panel {target:?} must fit inside status bar {status_rect:?}"
+                );
                 assert!(
                     ui.bounds().contains_rect(&target),
                     "{w}x{h}/{dpi}: {target:?}"
@@ -787,6 +863,40 @@ mod tests {
         assert!(
             right_ink_off > 40,
             "battery icon must remain drawn when percentage text is hidden, got right_ink_off={right_ink_off}"
+        );
+    }
+
+    #[test]
+    fn update_status_updates_clock_and_battery_with_partial_damage() {
+        let mut t = Tree::new();
+        let styles = Styles::new(FamilyId(0));
+        let line = StatusLine {
+            clock: "21:38",
+            battery: Some(0.82),
+            charging: false,
+        };
+        let bar = status_bar_with_pct(&mut t, &styles.font_xs(), &line, Left::TimeAndSlogan, true);
+        let root = t.add(Node::column(0), [bar.root]);
+        t.set_root(root);
+        let mut ui = crate::ui::Ui::new(t, TextEngine::new(fonts()), 1072, 1448);
+        ui.render();
+
+        assert!(!update_status(
+            &mut ui.tree,
+            &bar,
+            "21:38",
+            Some(0.82),
+            false
+        ));
+
+        assert!(update_status(&mut ui.tree, &bar, "21:39", Some(0.64), true));
+        let dmg = ui.render();
+        assert!(!dmg.is_empty());
+        assert!(
+            dmg.iter()
+                .all(|d| d.waveform != crate::waveform::Waveform::GC16
+                    && d.rect.bottom() <= STATUS_H),
+            "status update must stay partial inside the status bar: {dmg:?}"
         );
     }
 }

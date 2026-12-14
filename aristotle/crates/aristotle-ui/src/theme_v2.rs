@@ -462,6 +462,7 @@ const LIBRARY_ACTIONS: &[ActionId] = &[
     library::action::VIEW + 1,
     library::action::VIEW + 2,
     library::action::VIEW + 3,
+    library::action::VIEW + 4,
     TAB,
     TAB + 1,
     TAB + 2,

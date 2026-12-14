@@ -47,6 +47,7 @@ fn home() -> (Tree, TextEngine) {
         stats: None,
         quote: None,
         pet: false,
+        pet_kind: home_screen::pet::PetKind::FishingCat,
     };
     let (tree, _ids) = home_screen::HomeUi::build(&mut text, &styles(), &home, 1264);
     (tree, text)

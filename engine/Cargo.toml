@@ -14,6 +14,7 @@ crengine = ["dep:cc", "dep:cmake"]
 
 [dependencies]
 inkread-platform = { path = "../platform" }
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
 [build-dependencies]

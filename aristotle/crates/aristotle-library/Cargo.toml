@@ -17,6 +17,9 @@ roxmltree = "0.21"
 miniz_oxide = "0.9"
 jpeg-decoder = { version = "0.3", default-features = false }
 png = "0.18"
+# GIF and WebP covers: some EPUBs and MOBI/AZW3 files carry them.
+# Pure Rust, and already in the lock through the book engine.
+image = { version = "0.25", default-features = false, features = ["gif", "webp"] }
 md-5 = "0.11"
 encoding_rs = "0.8"
 pinyin = { version = "0.11", default-features = false, features = ["plain"] }

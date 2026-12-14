@@ -36,6 +36,9 @@ fn data_dir() -> Option<PathBuf> {
 
 /// Change into the data directory, or say why the test is skipped.
 fn use_data() -> bool {
+    // These fixtures check Plato's hyphenation, line breaks and image geometry.
+    static SELECT_ENGINE: std::sync::Once = std::sync::Once::new();
+    SELECT_ENGINE.call_once(|| std::env::set_var("ARISTOTLE_EPUB_ENGINE", "plato"));
     match data_dir() {
         Some(d) => {
             aristotle_render::use_data_dir(&d).unwrap();

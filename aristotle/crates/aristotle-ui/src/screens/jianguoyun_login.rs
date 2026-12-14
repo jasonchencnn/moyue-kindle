@@ -317,6 +317,13 @@ impl JianguoyunLoginState {
                 self.sync_committed_from_keyboard();
                 JianguoyunLoginOutcome::Changed
             }
+            kb_action::SCHEME_FULL
+            | kb_action::SCHEME_XIAOHE
+            | kb_action::SCHEME_ZIRANMA
+            | kb_action::SCHEME_CYCLE => {
+                crate::keyboard::handle_action(&mut self.keyboard, id);
+                JianguoyunLoginOutcome::Changed
+            }
             kb_action::TOGGLE_PAGE => {
                 self.keyboard.toggle_page();
                 JianguoyunLoginOutcome::Changed

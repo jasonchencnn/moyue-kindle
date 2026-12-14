@@ -555,6 +555,7 @@ fn four_channel_library_scan_reader_and_settings_cover_all_combinations() {
                             );
 
                             let sync_channels = ReaderSyncChannels {
+                                moyue: false,
                                 readest,
                                 weread,
                                 jianguoyun,
@@ -597,5 +598,195 @@ fn four_channel_library_scan_reader_and_settings_cover_all_combinations() {
                 }
             }
         });
+    }
+}
+
+#[test]
+fn moyue_is_first_and_local_list_and_grid_expose_uploads() {
+    use aristotle_ui::screens::library::{with_moyue_channel, ChannelVisibility};
+
+    let items = [
+        Item::Book(Book::new("Local", "", 0.0)),
+        Item::Book(Book::new("From Nutstore", "", 0.4).with_source(BookSource::Jianguoyun)),
+    ];
+    for (width, height, dpi) in [(1264, 1680, 300), (758, 1024, 212), (600, 800, 167)] {
+        for layout in [LibraryLayout::List, LibraryLayout::Grid] {
+            let density = Density::new(dpi).unwrap();
+            let styles = Styles::new(FamilyId(0)).with_density(density);
+            let mut text = text_engine(density);
+            let bounds = Rect::new(0, 0, width, height);
+            let shelf = Shelf {
+                place: Place::Home {
+                    view: View::Books,
+                    filter: Filter::All,
+                },
+                hero: None,
+                items: &items,
+                sort: "Title",
+                status: StatusLine {
+                    clock: "14:40",
+                    battery: Some(0.9),
+                    charging: false,
+                },
+                covers: CoverMode::Cards,
+                layout,
+                local_books_count: items.len(),
+            };
+            let channels = ChannelVisibility {
+                readest: true,
+                weread: true,
+                jianguoyun: true,
+            };
+            let (tree, view) = with_moyue_channel(|| {
+                Library::build_shelf_with_channels(
+                    &mut text,
+                    &styles,
+                    &shelf,
+                    bounds.size(),
+                    channels,
+                )
+            });
+            let profile =
+                aristotle_ui::geom::Screen::new(width as u32, height as u32, dpi).unwrap();
+            let mut ui = aristotle_ui::ui::Ui::with_screen(tree, text, profile);
+            ui.layout();
+            view.sync(&mut ui.tree);
+            ui.layout();
+            let tree = &ui.tree;
+            let actions = find_actions(tree);
+            let rect = |id| actions.iter().find(|(action, _)| *action == id).unwrap().1;
+            // Unified Moyue Library (`LENS+0`, active) + Downloaded (`LENS+1`)
+            // sit ahead of third-party cloud channels.
+            assert!(rect(lib_action::LENS + 1).x < rect(lib_action::CLOUD_LIBRARY).x);
+            assert!(rect(lib_action::MOYUE_SYNC_ALL).y < rect(lib_action::ITEM).y);
+            // The list keeps a text button per book. The 3-column shelf has
+            // no room for it: cloud state is a small icon on the cover's
+            // top-left corner, drawn by the cover widget and carrying no
+            // action of its own.
+            if layout == LibraryLayout::List {
+                let row = rect(lib_action::ITEM);
+                let button = rect(lib_action::MOYUE_SYNC_BOOK);
+                assert!(
+                    row.contains(button.center()),
+                    "{layout:?} {bounds:?} {row:?} {button:?}"
+                );
+                assert!(
+                    button.y >= row.y + row.h / 2,
+                    "{layout:?} {bounds:?} {row:?} {button:?}"
+                );
+                assert_eq!(view.moyue_index(lib_action::MOYUE_SYNC_BOOK), Some(0));
+                let hit = tree.hit(button.center());
+                let action = match hit {
+                    aristotle_ui::tree::Hit::Target(node) => tree.node(node).action,
+                    _ => None,
+                };
+                assert_eq!(action, Some(lib_action::MOYUE_SYNC_BOOK),
+                    "{layout:?} {bounds:?} row={row:?} button={button:?} hit={hit:?} actions={actions:?}");
+            } else {
+                assert!(
+                    !actions
+                        .iter()
+                        .any(|(action, _)| *action == lib_action::MOYUE_SYNC_BOOK),
+                    "the 3-column shelf has no text upload button: {actions:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn reader_moyue_row_precedes_each_original_source_and_dispatches_distinct_actions() {
+    use aristotle_ui::screens::reader::{build_menu_for_sync_channels, ReaderSyncChannels};
+
+    let bounds = Rect::new(0, 0, 1264, 1680);
+    let styles = Styles::new(FamilyId(0));
+    let spec = MenuSpec {
+        title: "Book",
+        families: None,
+        font_list: false,
+        night: false,
+        sync: true,
+        top_extra: 0,
+        bottom_extra: 0,
+    };
+    for (original, original_actions) in [
+        (ReaderSyncChannels::default(), None),
+        (
+            ReaderSyncChannels {
+                readest: true,
+                ..ReaderSyncChannels::default()
+            },
+            Some([reader_action::PUSH_SYNC, reader_action::PULL_SYNC]),
+        ),
+        (
+            ReaderSyncChannels {
+                weread: true,
+                ..ReaderSyncChannels::default()
+            },
+            Some([
+                reader_action::WEREAD_PUSH_SYNC,
+                reader_action::WEREAD_PULL_SYNC,
+            ]),
+        ),
+        (
+            ReaderSyncChannels {
+                jianguoyun: true,
+                ..ReaderSyncChannels::default()
+            },
+            Some([
+                reader_action::JIANGUOYUN_PUSH_SYNC,
+                reader_action::JIANGUOYUN_PULL_SYNC,
+            ]),
+        ),
+    ] {
+        let mut tree = Tree::new();
+        let menu = build_menu_for_sync_channels(
+            &mut tree,
+            &styles,
+            &spec,
+            &ReaderSettings::default(),
+            ReaderSyncChannels {
+                moyue: true,
+                ..original
+            },
+        );
+        tree.set_root(menu.root);
+        tree.set_hidden(menu.root, false);
+        tree.layout(bounds, &mut text_engine(Density::new(300).unwrap()));
+        let actions = find_actions(&tree);
+        let rect = |id| actions.iter().find(|(action, _)| *action == id).unwrap().1;
+        let primary = [
+            reader_action::MOYUE_PUSH_SYNC,
+            reader_action::MOYUE_PULL_SYNC,
+        ];
+        assert_eq!(rect(primary[0]).y, rect(primary[1]).y);
+        assert!(rect(primary[0]).right() <= rect(primary[1]).x);
+        let secondary = [
+            reader_action::PUSH_SYNC,
+            reader_action::PULL_SYNC,
+            reader_action::WEREAD_PUSH_SYNC,
+            reader_action::WEREAD_PULL_SYNC,
+            reader_action::JIANGUOYUN_PUSH_SYNC,
+            reader_action::JIANGUOYUN_PULL_SYNC,
+        ];
+        for id in secondary {
+            assert_eq!(
+                actions.iter().any(|(action, _)| *action == id),
+                original_actions.is_some_and(|expected| expected.contains(&id))
+            );
+        }
+        for id in primary
+            .into_iter()
+            .chain(original_actions.into_iter().flatten())
+        {
+            let hit = tree.hit(rect(id).center());
+            assert!(
+                matches!(hit, aristotle_ui::tree::Hit::Target(node) if tree.node(node).action == Some(id))
+            );
+        }
+        if let Some([push, pull]) = original_actions {
+            assert_eq!(rect(push).y, rect(pull).y);
+            assert!(rect(primary[0]).bottom() <= rect(push).y);
+        }
     }
 }

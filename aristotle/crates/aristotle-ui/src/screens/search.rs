@@ -10,7 +10,7 @@ use crate::keyboard::{
 };
 use crate::screens::library::{status_line, Book, StatusLine};
 use crate::screens::{icon_button, text_button};
-use crate::text::{Align, FamilyId, Paragraph, TextStyle};
+use crate::text::{Align, Paragraph};
 use crate::theme::{margin, IconSize, Styles, CARD, INK, INK_2, INK_3, PAPER, RULE};
 use crate::tree::{ActionId, Cross, Feedback, Kind, Node, NodeId, Tree};
 use crate::widgets::{Cover, GrayImage};
@@ -183,7 +183,7 @@ pub fn build_alpha_button(
             .feedback(Feedback::Invert)
     };
     let btn = t.add(box_node, [pad]);
-    t.fixed(Some(92), Some(68), Some(btn))
+    t.fixed(Some(MIN_TARGET), Some(MIN_TARGET), Some(btn))
 }
 
 /// Builds a high-contrast e-ink bottom-sheet overlay containing all 27 A–Z / `#`
@@ -559,6 +559,13 @@ impl SearchUi {
                 self.keyboard.set_mode(InputMode::English);
                 SearchOutcome::Changed
             }
+            kb_action::SCHEME_FULL
+            | kb_action::SCHEME_XIAOHE
+            | kb_action::SCHEME_ZIRANMA
+            | kb_action::SCHEME_CYCLE => {
+                crate::keyboard::handle_action(&mut self.keyboard, id);
+                SearchOutcome::Changed
+            }
             kb_action::TOGGLE_PAGE => {
                 self.keyboard.toggle_page();
                 SearchOutcome::Changed
@@ -677,7 +684,7 @@ pub fn build_search_screen_with_options(
     let input_wrap = t.add(
         Node::new(Kind::Fixed {
             w: None,
-            h: Some(s.density.px(88)),
+            h: Some(88),
         })
         .flex(1),
         [input_node],
@@ -687,7 +694,7 @@ pub fn build_search_screen_with_options(
     let cancel_btn = text_button(t, tr(Msg::CommonCancel), s.ui(), action::CANCEL);
 
     let header_bar = t.add(
-        Node::row(s.density.px(12)).cross(Cross::Center),
+        Node::row(12).cross(Cross::Center),
         [back_btn, input_wrap, alpha_btn, cancel_btn],
     );
     let header_bar = t.pad(Insets::vh(0, margin()), header_bar);
@@ -715,51 +722,34 @@ pub fn build_search_screen_with_options(
         }
         None => tr(Msg::ImeSearchResults).to_string(),
     };
-    let title_label = t.label(
-        &header_title_text,
-        TextStyle::new(FamilyId(0), 32.0)
-            .at_density(s.density)
-            .gray(INK_2),
-    );
+    let mut title_para =
+        Paragraph::plain(&header_title_text, s.font_px(32).gray(INK_2), Align::Left);
+    title_para.style.max_lines = Some(1);
+    let title_label = t.text(title_para);
     if total_pages > 1 {
         let prev = icon_button(t, Icon::ChevronLeft, 36, action::RESULTS_PREV);
         let next = icon_button(t, Icon::ChevronRight, 36, action::RESULTS_NEXT);
         let page_lbl = t.label(
             &format!("{}/{}", result_page + 1, total_pages),
-            TextStyle::new(FamilyId(0), 28.0)
-                .at_density(s.density)
-                .gray(INK_2),
+            s.font_px(28).gray(INK_2),
         );
         let pager = t.add(Node::row(8).cross(Cross::Center), [prev, page_lbl, next]);
-        let fill = t.spacer(1);
-        results_nodes.push(t.add(
-            Node::row(0).cross(Cross::Center),
-            [title_label, fill, pager],
-        ));
+        let title_wrap = t.add(Node::column(0).flex(1), [title_label]);
+        results_nodes.push(t.add(Node::row(8).cross(Cross::Center), [title_wrap, pager]));
     } else {
         results_nodes.push(title_label);
     }
 
     if query.trim().is_empty() && opts.selected_alpha.is_none() {
-        let hint = t.label(
-            placeholder,
-            TextStyle::new(FamilyId(0), 32.0)
-                .at_density(s.density)
-                .gray(INK_3),
-        );
-        results_nodes.push(t.pad(Insets::vh(s.density.px(24), 0), hint));
+        let hint = t.label(placeholder, s.font_px(32).gray(INK_3));
+        results_nodes.push(t.pad(Insets::vh(20, 0), hint));
     } else if matched_indices.is_empty() {
         let empty_msg = match (query.trim().is_empty(), opts.selected_alpha) {
             (true, Some(letter)) => tf!(Msg::LibraryAlphaEmpty, letter = letter),
             _ => tr(Msg::ImeNoResults).to_string(),
         };
-        let empty = t.label(
-            &empty_msg,
-            TextStyle::new(FamilyId(0), 32.0)
-                .at_density(s.density)
-                .gray(INK_3),
-        );
-        results_nodes.push(t.pad(Insets::vh(s.density.px(24), 0), empty));
+        let empty = t.label(&empty_msg, s.font_px(32).gray(INK_3));
+        results_nodes.push(t.pad(Insets::vh(20, 0), empty));
     } else {
         let start = result_page * RESULTS_PER_PAGE;
         let end = (start + RESULTS_PER_PAGE).min(matched_indices.len());
@@ -770,20 +760,13 @@ pub fn build_search_screen_with_options(
                 .with_mark(book.mark())
                 .with_image(cover(orig_idx));
             let mark_node = t.custom(cover);
-            let mark_box = t.fixed(
-                Some(s.density.px(108)),
-                Some(s.density.px(144)),
-                Some(mark_node),
-            );
+            let mark_box = t.fixed(Some(84), Some(112), Some(mark_node));
 
             // Book info
-            let book_title = t.label(
-                &book.title,
-                TextStyle::new(FamilyId(0), 40.0)
-                    .at_density(s.density)
-                    .bold()
-                    .gray(INK),
-            );
+            let mut title_para =
+                Paragraph::plain(&book.title, s.font_base().bold().gray(INK), Align::Left);
+            title_para.style.max_lines = Some(1);
+            let book_title = t.text(title_para);
             // The format comes from the library record, the same field
             // the library list draws (FIX-106): search used to print
             // "EPUB" for every book, PDF and CBZ included.
@@ -794,23 +777,17 @@ pub fn build_search_screen_with_options(
             } else {
                 format!("{} · {}", book.author, book.format)
             };
-            let book_sub = t.label(
-                &sub_str,
-                TextStyle::new(FamilyId(0), 32.0)
-                    .at_density(s.density)
-                    .gray(INK_2),
-            );
+            let mut sub_para = Paragraph::plain(&sub_str, s.font_px(30).gray(INK_2), Align::Left);
+            sub_para.style.max_lines = Some(1);
+            let book_sub = t.text(sub_para);
             let info_col = t.add(
-                Node::column(s.density.px(8)).cross(Cross::Start).flex(1),
+                Node::column(6).cross(Cross::Start).flex(1),
                 [book_title, book_sub],
             );
 
-            let card_row = t.add(
-                Node::row(s.density.px(24)).cross(Cross::Center),
-                [mark_box, info_col],
-            );
+            let card_row = t.add(Node::row(20).cross(Cross::Center), [mark_box, info_col]);
 
-            let card_pad = t.pad(Insets::all(s.density.px(20)), card_row);
+            let card_pad = t.pad(Insets::vh(14, 18), card_row);
             let card_btn = t.add(
                 Node::new(Kind::Fixed { w: None, h: None })
                     .bg(242)
@@ -820,17 +797,14 @@ pub fn build_search_screen_with_options(
                 [card_pad],
             );
 
-            results_nodes.push(t.pad(Insets::new(s.density.px(12), 0, 0, 0), card_btn));
+            results_nodes.push(t.pad(Insets::new(8, 0, 0, 0), card_btn));
         }
     }
 
-    let results_col = t.add(Node::column(s.density.px(8)), results_nodes);
-    let results_area = t.pad(
-        Insets::new(s.density.px(20), margin(), 0, margin()),
-        results_col,
-    );
+    let results_col = t.add(Node::column(6), results_nodes);
+    let results_area = t.pad(Insets::new(12, margin(), 0, margin()), results_col);
     let top_half = t.add(
-        Node::column(s.density.px(12)).flex(1),
+        Node::column(8).flex(1),
         [status_bar, header_bar, results_area],
     );
 
@@ -874,6 +848,7 @@ pub fn build_search_screen_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::FamilyId;
 
     fn sample_test_books() -> Vec<Book> {
         vec![

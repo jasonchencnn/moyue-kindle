@@ -632,6 +632,39 @@ impl Library {
             .filter(|p| p.exists())
     }
 
+    /// The thumbnail size the shelf and the library use.
+    pub fn cover_spec(&self) -> ThumbSpec {
+        self.covers.spec()
+    }
+
+    /// The cached thumbnail of `key` at `spec`, if it is on disk.
+    pub fn cover_path_for_key(&self, key: &str, spec: ThumbSpec) -> Option<PathBuf> {
+        let path = self.covers.path_for(crate::cover::base_key(key), spec);
+        path.exists().then_some(path)
+    }
+
+    /// The cover key of `rec`, extracting and caching the cover when the
+    /// index has none for it yet.
+    ///
+    /// Older scans, and records written when a cover format had no decoder,
+    /// left `cover` empty while the book itself still carries a picture.
+    /// Asking here repairs them one visible book at a time, without a full
+    /// rescan.
+    pub fn ensure_cover_key(&self, rec: &BookRecord) -> Option<String> {
+        if let Some(key) = rec.cover.as_deref() {
+            let key = crate::cover::base_key(key);
+            if self.covers.path(key).exists() {
+                return Some(key.to_string());
+            }
+        }
+        let bytes = self.cover_image(rec)?;
+        let key = CoverCache::key(&bytes);
+        self.covers
+            .store_keyed(&key, &bytes, self.covers.spec())
+            .ok()?;
+        Some(key)
+    }
+
     /// The thumbnail of `rec` at `spec`, making it from the book's cover
     /// image when the cache does not have it yet. Returns `None` when the
     /// book has no cover the cache can use.
@@ -1495,7 +1528,10 @@ impl Library {
                 report.ignored += 1;
                 continue;
             }
-            let mut cover = None;
+            // A refresh that could not read the picture keeps the cover the
+            // book already had: a decoder or a damaged image must not make
+            // the shelf lose it.
+            let mut cover = prev.as_ref().and_then(|book| book.cover.clone());
             if let Some(bytes) = &ex.cover {
                 let t1 = Instant::now();
                 let key = CoverCache::key(bytes);

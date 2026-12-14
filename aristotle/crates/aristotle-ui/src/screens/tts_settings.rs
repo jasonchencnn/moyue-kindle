@@ -256,6 +256,7 @@ fn build_main_body(t: &mut Tree, s: &Styles, v: &TtsSettingsView<'_>, m: i32) ->
         "手机扫码填写 API 配置（局域网）",
         action::SCAN_QR,
         true,
+        false,
     );
     children.push(qr_btn);
     children.push(t.gap(0, 14));
@@ -350,9 +351,9 @@ fn build_editor_body(t: &mut Tree, s: &Styles, ed: &FieldEditor, m: i32) -> Node
         ed.field.is_secret(),
     );
 
-    let cancel_btn = pill_btn(t, s, "取消", action::FIELD_CANCEL, false);
-    let qr_btn = pill_btn(t, s, "扫码输入", action::SCAN_QR, false);
-    let save_btn = pill_btn(t, s, "保存", action::FIELD_SAVE, true);
+    let cancel_btn = pill_btn(t, s, "取消", action::FIELD_CANCEL, false, true);
+    let qr_btn = pill_btn(t, s, "扫码输入", action::SCAN_QR, false, true);
+    let save_btn = pill_btn(t, s, "保存", action::FIELD_SAVE, true, true);
     let btn_gap1 = t.gap(12, 1);
     let btn_gap2 = t.gap(12, 1);
     let btn_row = t.add(
@@ -424,7 +425,7 @@ fn build_qr_body(t: &mut Tree, s: &Styles, url: &str, field_title: Option<&str>,
     let url_center = t.align(0.5, 0.5, url_lbl);
     let url_fixed = t.fixed(None, Some(52), Some(url_center));
 
-    let close_btn = pill_btn(t, s, "关闭扫码", action::QR_CLOSE, false);
+    let close_btn = pill_btn(t, s, "关闭扫码", action::QR_CLOSE, false, false);
 
     let col = t.add(
         Node::column(14),
@@ -516,7 +517,14 @@ fn small_btn(t: &mut Tree, s: &Styles, text: &str, act: ActionId) -> NodeId {
     )
 }
 
-fn pill_btn(t: &mut Tree, s: &Styles, text: &str, act: ActionId, filled: bool) -> NodeId {
+fn pill_btn(
+    t: &mut Tree,
+    s: &Styles,
+    text: &str,
+    act: ActionId,
+    filled: bool,
+    grow: bool,
+) -> NodeId {
     let l = t.label(
         text,
         s.font_sm().bold().gray(if filled { PAPER } else { INK }),
@@ -526,10 +534,15 @@ fn pill_btn(t: &mut Tree, s: &Styles, text: &str, act: ActionId, filled: bool) -
         w: None,
         h: Some(MIN_TARGET),
     })
-    .flex(1)
     .border(2, INK, 14)
     .action(act)
     .feedback(Feedback::Invert);
+    if grow {
+        // In a row the buttons share the width; in a column a flex child
+        // would also eat the remaining height (the 400 px black slab the
+        // audit caught).
+        node = node.flex(1);
+    }
     node = if filled { node.bg(INK) } else { node.bg(PAPER) };
     t.add(node, [c])
 }

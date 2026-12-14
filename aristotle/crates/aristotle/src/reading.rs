@@ -441,6 +441,9 @@ impl App {
                 Some(Overlay::Typeset { view, .. }) => Some((*view).clone()),
                 _ => None,
             };
+        // A setting changed: draw the sample page the new settings make.
+        let typeset_view =
+            typeset_view.map(|view| Box::new(self.attach_typeset_preview(*view, panel_size)));
         let Some(book_id) = self.reading().map(|r| r.session.id.clone()) else {
             return Ok(());
         };
@@ -520,6 +523,7 @@ impl App {
                         title: tr(Msg::ReaderGlossTitle).into(),
                         subtitle: Some(tr(Msg::ReaderGlossSubtitle).into()),
                         tabs: Vec::new(),
+                        dict_nav: false,
                         body: &body,
                         suggestions: Vec::new(),
                         actions: buttons.clone(),
@@ -535,6 +539,7 @@ impl App {
                         title: tr(Msg::ReaderFootnote).into(),
                         subtitle: None,
                         tabs: Vec::new(),
+                        dict_nav: false,
                         body: &body,
                         suggestions: Vec::new(),
                         actions: buttons.clone(),
@@ -550,6 +555,7 @@ impl App {
                         title: tr(Msg::ReaderImportedAnnotation).into(),
                         subtitle: None,
                         tabs: Vec::new(),
+                        dict_nav: false,
                         body: &body,
                         suggestions: Vec::new(),
                         actions: buttons.clone(),
@@ -565,6 +571,7 @@ impl App {
                         title: tr(Msg::WereadNotesThought).into(),
                         subtitle: None,
                         tabs: Vec::new(),
+                        dict_nav: false,
                         body: &body,
                         suggestions: Vec::new(),
                         actions: buttons.clone(),
@@ -580,6 +587,7 @@ impl App {
                         title: tr(Msg::ReaderSyncTitle).into(),
                         subtitle: None,
                         tabs: Vec::new(),
+                        dict_nav: false,
                         body: &body,
                         suggestions: Vec::new(),
                         actions: buttons.clone(),
@@ -796,7 +804,7 @@ impl App {
             return Ok(());
         };
         let page = r.session.page(r.session.current)?;
-        self.panel.show_page(&page, false, "overlay closed")?;
+        self.panel.show_page(&page, true, "overlay closed")?;
         self.page_changed();
         if was_typeset {
             self.request_restyle(settings)?;
@@ -864,10 +872,11 @@ impl App {
         }
         let loc = r.session.current;
         let words = r.session.words(loc);
-        let Some(i) = selection::hit(&words, at.x, at.y, self.styles.density.px(selection::SLOP))
-        else {
+        let slop = self.styles.density.px(selection::SLOP);
+        let Some(i) = hit_for_lookup(&words, at.x, at.y, slop) else {
             return Ok(());
         };
+        HOLD_ANCHOR.with(|a| a.set(Some((at.x, at.y))));
         let sel = Selection::word(&words, i);
         let word = sel.text(&words);
         let highlight = self.highlight_at(words[sel.start].offset);
@@ -972,9 +981,18 @@ impl App {
 
     /// The finger moved while holding: grow the selection.
     pub(crate) fn drag(&mut self, p: Point) -> Result<(), Error> {
+        let deadzone = self.styles.density.mm(6.5);
         let Some(r) = self.reading() else {
             return Ok(());
         };
+        let in_dict_or_waiting =
+            matches!(r.overlay, Overlay::Waiting { .. } | Overlay::Dict { .. });
+        if in_dict_or_waiting {
+            let anchor = HOLD_ANCHOR.with(|a| a.get());
+            if within_hold_deadzone(anchor, (p.x, p.y), deadzone) {
+                return Ok(());
+            }
+        }
         let (mut sel, words, had_popup) = match &r.overlay {
             Overlay::Waiting { sel, words } => (*sel, words.clone(), false),
             Overlay::Dict { sel, words, .. } => (*sel, words.clone(), true),
@@ -987,6 +1005,7 @@ impl App {
         if !sel.extend_to(&words, j) {
             return Ok(());
         }
+        HOLD_ANCHOR.with(|a| a.set(None));
         let first = !matches!(r.overlay, Overlay::Dragging { .. });
         r.overlay = Overlay::Dragging {
             sel,
@@ -1016,6 +1035,7 @@ impl App {
 
     /// The finger lifted after a hold.
     pub(crate) fn release(&mut self, _p: Point) -> Result<(), Error> {
+        HOLD_ANCHOR.with(|a| a.set(None));
         let Some(r) = self.reading() else {
             return Ok(());
         };
@@ -1091,9 +1111,14 @@ impl App {
         );
         match note {
             Some(text) => {
-                // Only offer "Go to note" when the target has a visible page
-                // (inline/popup-only display:none footnotes have no page to jump to).
-                let jump_link = r.session.book().link_page(loc, &link.uri).map(|_| link);
+                // Only offer "Go to note" when the target lives on a different visible page
+                // (inline/popup-only display:none footnotes have no separate page to jump to).
+                let jump_link = r
+                    .session
+                    .book()
+                    .link_page(loc, &link.uri)
+                    .filter(|&target| target != loc)
+                    .map(|_| link);
                 r.overlay = Overlay::Note {
                     text,
                     link: jump_link,
@@ -1643,8 +1668,7 @@ impl App {
         };
         self.ui.tree.set_hidden(menu_root, true);
 
-        let data = self.lib.data_dir().to_path_buf();
-        let user_families = crate::fonts::families(&data, &self.fonts_dir);
+        let families = self.reading_families();
 
         // Gather CJK fonts: default "思源黑体" (Noto Sans SC) first, then user CJK fonts
         let mut cjk_fonts = vec![aristotle_ui::screens::typeset::FontOption {
@@ -1655,7 +1679,7 @@ impl App {
             name: crate::fonts::DEFAULT_LATIN.into(),
             sample_font: FamilyId(0),
         }];
-        for f in &user_families {
+        for f in &families {
             if f.name == crate::fonts::DEFAULT_CJK || f.name == crate::fonts::DEFAULT_LATIN {
                 continue;
             }
@@ -1688,6 +1712,9 @@ impl App {
         } else {
             self.prefs.orientation.min(3)
         };
+        aristotle_ui::screens::typeset::set_active_letter_spacing_hundredths(
+            self.prefs.letter_spacing_hundredths(),
+        );
         let view = aristotle_ui::screens::typeset::TypesetView {
             title,
             author,
@@ -1710,10 +1737,7 @@ impl App {
             margin_ref_px: self.prefs.margin_ref_px(),
             indent_index: self.prefs.cjk_indent.min(1),
             indent_tenths: self.prefs.cjk_indent_tenths(),
-            // READER-001 C.4: script conversion, punctuation trim and page
-            // animation are not offered; old reader.json fields are still
-            // read, but they no longer shape the preview.
-            script_index: 0,
+            script_index: self.prefs.cjk_script.min(1),
             gap_index: self.prefs.cjk_gap.min(2),
             gap_tenths: self.prefs.cjk_gap_tenths(),
             underline_index: self.prefs.underline.min(2),
@@ -1722,6 +1746,8 @@ impl App {
             embedded_fonts: self.prefs.embedded_fonts,
             fine_locks_fonts: false,
             fine_locks_spacing: false,
+            bw_enhance: self.prefs.bw_enhance,
+            preview_image: None,
             font_weight: self.prefs.font_weight,
             writing_mode: self.prefs.writing_mode.min(1),
             orientation: orientation_idx,
@@ -1737,6 +1763,8 @@ impl App {
             anim_speed: 1,
         };
 
+        let size = self.ui.bounds().size();
+        let view = self.attach_typeset_preview(view, size);
         if let Screen::Reader(r) = &mut self.screen {
             r.overlay = Overlay::Typeset {
                 view: Box::new(view),
@@ -1756,6 +1784,7 @@ impl App {
             return self.show_wifi_transfer(Refresh::Full, crate::SoonBack::Reader);
         }
 
+        let current_book = self.reading().map(|r| r.session.id.clone());
         let mut prefs_changed = false;
         let mut orientation_changed = false;
         let mut fixed_changed = false;
@@ -1805,7 +1834,7 @@ impl App {
 
                 self.prefs.font_cjk = font_name.clone();
                 let data = self.lib.data_dir().to_path_buf();
-                let families = crate::fonts::families(&data, &self.fonts_dir);
+                let families = self.reading_families();
                 if font_name == crate::fonts::DEFAULT_CJK {
                     self.prefs.font_cjk_dir = None;
                     self.prefs.font_cjk_ui = 0;
@@ -1838,7 +1867,7 @@ impl App {
 
                 self.prefs.font_latin = font_name.clone();
                 let data = self.lib.data_dir().to_path_buf();
-                let families = crate::fonts::families(&data, &self.fonts_dir);
+                let families = self.reading_families();
                 if font_name == crate::fonts::DEFAULT_LATIN {
                     self.prefs.font_dir = None;
                     self.prefs.font_ui = 0;
@@ -1939,6 +1968,16 @@ impl App {
                     prefs_changed = true;
                 }
             }
+            a::LETTER_SPACING_DOWN | a::LETTER_SPACING_UP => {
+                let current = self.prefs.letter_spacing_hundredths();
+                let next =
+                    typeset::letter_spacing_hundredths_stepped(current, id == a::LETTER_SPACING_UP);
+                if next != current {
+                    self.prefs.letter_spacing_hundredths = Some(next);
+                    typeset::set_active_letter_spacing_hundredths(next);
+                    prefs_changed = true;
+                }
+            }
             i if (a::TRIM_BASE..a::ANIM_BASE).contains(&i) => {
                 let idx = (i - a::TRIM_BASE) as usize;
                 let Screen::Reader(r) = &mut self.screen else {
@@ -2030,6 +2069,20 @@ impl App {
                 if on != view.embedded_fonts {
                     view.embedded_fonts = on;
                     self.prefs.embedded_fonts = on;
+                    prefs_changed = true;
+                }
+            }
+            i if (a::BW_BASE..a::BW_BASE + 2).contains(&i) => {
+                let on = i == a::BW_BASE;
+                let Screen::Reader(r) = &mut self.screen else {
+                    return Ok(());
+                };
+                let Overlay::Typeset { view } = &mut r.overlay else {
+                    return Ok(());
+                };
+                if on != view.bw_enhance {
+                    view.bw_enhance = on;
+                    self.prefs.bw_enhance = on;
                     prefs_changed = true;
                 }
             }
@@ -2202,6 +2255,9 @@ impl App {
         }
 
         if prefs_changed {
+            if let Some(id) = &current_book {
+                self.prefs.remember_book_typeset(id);
+            }
             let _ = self.prefs.save(self.lib.data_dir());
         }
         if orientation_changed {
@@ -2416,6 +2472,8 @@ impl App {
                     None => self.close_overlay(),
                 }
             }
+            act::PREV_DICT => self.switch_dict_relative(-1),
+            act::NEXT_DICT => self.switch_dict_relative(1),
             id if (act::TAB..act::TAB + 100).contains(&id) => {
                 self.switch_dict((id - act::TAB) as usize)
             }
@@ -2525,6 +2583,33 @@ impl App {
             Some(t) => self.jump_to(t),
             None => Ok(()),
         }
+    }
+
+    /// Move the dictionary switcher `delta` entries through the lookup's
+    /// order, wrapping at either end. Used by the popup's `‹`/`›` buttons.
+    fn switch_dict_relative(&mut self, delta: i32) -> Result<(), Error> {
+        let (current, count) = {
+            let Some(r) = self.reading() else {
+                return Ok(());
+            };
+            let Overlay::Dict { lookup, .. } = &r.overlay else {
+                return Ok(());
+            };
+            let count = lookup.order.len();
+            if count == 0 {
+                return Ok(());
+            }
+            let current = lookup
+                .shown
+                .and_then(|shown| lookup.order.iter().position(|&i| i == shown))
+                .unwrap_or(0);
+            (current, count)
+        };
+        let next = (current as i32 + delta).rem_euclid(count as i32) as usize;
+        if next == current && count == 1 {
+            return Ok(());
+        }
+        self.switch_dict(next)
     }
 
     fn switch_dict(&mut self, i: usize) -> Result<(), Error> {
@@ -2940,6 +3025,7 @@ fn dict_popup(
             title,
             subtitle,
             tabs,
+            dict_nav: true,
             body,
             suggestions: l.suggestions.clone(),
             actions: buttons.to_vec(),
@@ -3029,6 +3115,50 @@ fn format_page_footnotes(notes: &[PageFootnote]) -> (RichText, Option<Link>) {
         blocks.extend(note_blocks);
     }
     (RichText { blocks }, None)
+}
+
+// Hold anchor recorded when `hold(at)` initiates a lookup, used to suppress
+// tiny finger jitter (< 6.5 mm) from prematurely killing `Overlay::Dict` or
+// `Overlay::Waiting` and switching to `Overlay::Dragging`.
+thread_local! {
+    static HOLD_ANCHOR: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Returns true if `point` is still within `deadzone_px` of `anchor`.
+pub(crate) fn within_hold_deadzone(
+    anchor: Option<(i32, i32)>,
+    point: (i32, i32),
+    deadzone_px: i32,
+) -> bool {
+    let Some((ax, ay)) = anchor else {
+        return false;
+    };
+    let dx = i64::from(point.0 - ax);
+    let dy = i64::from(point.1 - ay);
+    let r = i64::from(deadzone_px);
+    dx * dx + dy * dy <= r * r
+}
+
+/// Hit the word under `(x, y)` within `slop`. If the initially hit word trims
+/// to empty (pure punctuation like `，`, `。`, `“`, `,`, `.`), fall back to
+/// the nearest non-punctuation word within `slop`.
+pub(crate) fn hit_for_lookup(words: &[Word], x: i32, y: i32, slop: i32) -> Option<usize> {
+    let i = selection::hit(words, x, y, slop)?;
+    if !Selection::word(words, i).text(words).is_empty() {
+        return Some(i);
+    }
+    let slop2 = (slop as i64).pow(2);
+    let mut best: Option<(i64, usize)> = None;
+    for (idx, w) in words.iter().enumerate() {
+        if Selection::word(words, idx).text(words).is_empty() {
+            continue;
+        }
+        let d = w.rect.dist2(x, y);
+        if d <= slop2 && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, idx));
+        }
+    }
+    best.map(|(_, idx)| idx).or(Some(i))
 }
 
 #[cfg(test)]
@@ -3130,5 +3260,81 @@ mod tests {
             };
             assert!(pick_tapped_link(&links, p_far, density).is_none());
         }
+    }
+
+    #[test]
+    fn hold_deadzone_absorbs_jitter_and_allows_deliberate_drag() {
+        let density = aristotle_ui::geom::Density::default(); // 300 DPI
+        let deadzone = density.mm(6.5); // ~77px at 300 DPI
+        let anchor = Some((400, 600));
+
+        // Small finger jitter (2mm = ~24px) stays within deadzone -> preserves Dict/Waiting.
+        let jitter = density.mm(2.0);
+        assert!(within_hold_deadzone(anchor, (400 + jitter, 600), deadzone));
+        assert!(within_hold_deadzone(anchor, (400, 600 + jitter), deadzone));
+
+        // Deliberate drag (8mm = ~94px) exceeds deadzone -> transitions to Dragging.
+        let deliberate = density.mm(8.0);
+        assert!(!within_hold_deadzone(
+            anchor,
+            (400 + deliberate, 600),
+            deadzone
+        ));
+        assert!(!within_hold_deadzone(
+            anchor,
+            (400, 600 + deliberate),
+            deadzone
+        ));
+
+        // No anchor -> never suppressed.
+        assert!(!within_hold_deadzone(None, (400, 600), deadzone));
+    }
+
+    #[test]
+    fn hit_for_lookup_falls_back_from_punctuation_to_adjacent_word() {
+        let words = vec![
+            Word {
+                text: "墨阅".into(),
+                rect: Bounds {
+                    x0: 100,
+                    y0: 200,
+                    x1: 160,
+                    y1: 240,
+                },
+                offset: 0,
+                start_xpointer: None,
+                end_xpointer: None,
+            },
+            Word {
+                text: "，".into(),
+                rect: Bounds {
+                    x0: 162,
+                    y0: 200,
+                    x1: 192,
+                    y1: 240,
+                },
+                offset: 6,
+                start_xpointer: None,
+                end_xpointer: None,
+            },
+            Word {
+                text: "排版".into(),
+                rect: Bounds {
+                    x0: 194,
+                    y0: 200,
+                    x1: 254,
+                    y1: 240,
+                },
+                offset: 9,
+                start_xpointer: None,
+                end_xpointer: None,
+            },
+        ];
+        // Press directly on the comma `，`, slightly closer to "墨阅" (x=170).
+        let idx = hit_for_lookup(&words, 170, 220, selection::SLOP);
+        assert_eq!(idx, Some(0));
+        // Press on the comma `，`, closer to "排版" (x=188).
+        let idx2 = hit_for_lookup(&words, 188, 220, selection::SLOP);
+        assert_eq!(idx2, Some(2));
     }
 }

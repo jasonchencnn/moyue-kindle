@@ -52,14 +52,19 @@ pub fn positions(
         // The vertical engine pages a book differently from every other
         // one, so a page index a horizontal engine wrote names no vertical
         // page: only the fraction below can open the book.
-        Locator::Page { index } if !matches!(engine, Engine::Crengine | Engine::Vertical) => {
+        Locator::Page { index }
+            if !matches!(engine, Engine::Crengine | Engine::Vertical | Engine::Moyue) =>
+        {
             out.push(Position::Page(*index as usize));
         }
-        // An XPointer names a place in the book; only crengine-ng places
-        // one. The others fall back to the fraction.
-        Locator::XPointer { xpointer } if engine == Engine::Crengine => {
+        // An XPointer names a place in the book; crengine-ng and moyue-engine
+        // both place one directly. The others fall back to the fraction.
+        Locator::XPointer { xpointer }
+            if matches!(engine, Engine::Crengine | Engine::Moyue)
+                && !xpointer.trim().is_empty() =>
+        {
             out.push(Position::XPointer {
-                xpointer: xpointer.clone(),
+                xpointer: xpointer.trim().to_string(),
             });
         }
         _ => {}
@@ -108,6 +113,7 @@ pub fn encode(position: &Position) -> String {
 
 /// The position an encoded position names.
 pub fn decode(text: &str) -> Option<Position> {
+    let text = text.trim();
     if text.starts_with('/') {
         return Some(Position::XPointer {
             xpointer: text.to_string(),
@@ -125,9 +131,12 @@ pub fn decode(text: &str) -> Option<Position> {
         "kindle" => rest.parse().ok().map(Position::Kindle),
         "page" => rest.parse().ok().map(Position::Page),
         "fraction" => rest.parse().ok().map(Position::Fraction),
-        "xpointer" => Some(Position::XPointer {
-            xpointer: rest.to_string(),
-        }),
+        "xpointer" => {
+            let trimmed = rest.trim();
+            (!trimmed.is_empty()).then(|| Position::XPointer {
+                xpointer: trimmed.to_string(),
+            })
+        }
         _ => None,
     }
 }
@@ -334,8 +343,28 @@ mod tests {
     }
 
     #[test]
+    fn an_xpointer_is_kept_for_moyue_engine() {
+        let p = progress(
+            Locator::XPointer {
+                xpointer: "/body/DocFragment[3]/body/div/p[5]/text().12".into(),
+            },
+            0.25,
+        );
+        let positions = positions(Engine::Moyue, Some(&p), false);
+        assert_eq!(
+            positions[0],
+            Position::XPointer {
+                xpointer: "/body/DocFragment[3]/body/div/p[5]/text().12".into()
+            }
+        );
+        assert_eq!(positions[1], Position::Fraction(0.25));
+    }
+
+    #[test]
     fn an_unknown_position_is_not_decoded() {
         assert_eq!(decode("epub:1"), None);
+        assert_eq!(decode("xpointer:"), None);
+        assert_eq!(decode("xpointer:   "), None);
         assert_eq!(decode("nonsense"), None);
         assert_eq!(decode(""), None);
     }

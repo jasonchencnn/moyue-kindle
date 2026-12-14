@@ -740,6 +740,7 @@ fn section_screens(profile: Screen, out: &Path) {
         stats: Some(stats),
         quote: Some(quote),
         pet: true,
+        pet_kind: home_screen::pet::PetKind::FishingCat,
     };
     let (tree, ids) = home_screen::HomeUi::build_for_size(
         &mut text,
@@ -766,6 +767,7 @@ fn section_screens(profile: Screen, out: &Path) {
         stats: Some(stats),
         quote: Some(quote),
         pet: true,
+        pet_kind: home_screen::pet::PetKind::FishingCat,
     };
     let (tree, ids) = home_screen::HomeUi::build_for_size(
         &mut text,
@@ -798,6 +800,7 @@ fn section_screens(profile: Screen, out: &Path) {
             stats: Some(stats),
             quote: Some(quote),
             pet: true,
+            pet_kind: home_screen::pet::PetKind::FishingCat,
         };
         let (tree, ids) = home_screen::HomeUi::build_for_size(
             &mut text,
@@ -828,6 +831,7 @@ fn section_screens(profile: Screen, out: &Path) {
             stats: stats_on.then_some(stats),
             quote: quote_on.then_some(quote),
             pet: pet_on,
+            pet_kind: home_screen::pet::PetKind::FishingCat,
         };
         let (tree, ids) = home_screen::HomeUi::build_for_size(
             &mut text,
@@ -852,6 +856,7 @@ fn section_screens(profile: Screen, out: &Path) {
         stats: Some(stats),
         quote: Some(quote),
         pet: true,
+        pet_kind: home_screen::pet::PetKind::FishingCat,
     };
     let (tree, ids) = home_screen::HomeUi::build_for_size(
         &mut text,
@@ -975,6 +980,7 @@ fn status_screens(profile: Screen, out: &Path) {
             stats: Some(stats),
             quote: Some(quote),
             pet: true,
+            pet_kind: home_screen::pet::PetKind::FishingCat,
         };
         let (tree, ids) = home_screen::HomeUi::build_for_size(
             &mut text,

@@ -84,6 +84,22 @@ impl std::fmt::Debug for TranslateConfigPayload {
     }
 }
 
+/// Payload submitted by the phone browser for account login (email + password).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginPayload {
+    pub email: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for LoginPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginPayload")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Which form the LAN input server presents to the phone browser.
 #[derive(Clone, Debug)]
 pub enum Mode {
@@ -92,6 +108,11 @@ pub enum Mode {
         title: String,
         initial: String,
         secret: bool,
+    },
+    /// Account login form (email and password in one go).
+    Login {
+        title: String,
+        initial_email: String,
     },
     /// Full audiobook TTS configuration form (API + voice settings in one go).
     TtsConfig(TtsConfigPayload),
@@ -103,6 +124,7 @@ pub enum Mode {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Submission {
     Text(String),
+    Login(LoginPayload),
     TtsConfig(TtsConfigPayload),
     TranslateConfig(TranslateConfigPayload),
 }
@@ -134,7 +156,7 @@ impl LanInputServer {
         mode: Mode,
         on_receive: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        let translate_query = if matches!(mode, Mode::TranslateConfig(_)) {
+        let translate_query = if matches!(mode, Mode::TranslateConfig(_) | Mode::Login { .. }) {
             let mut random = [0; 16];
             std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
             format!("?token={:032x}", u128::from_ne_bytes(random))
@@ -273,6 +295,28 @@ fn handle_conn(
                     }
                 }
             }
+            Mode::Login { .. } => match serde_json::from_slice::<LoginPayload>(&body) {
+                Ok(mut login) => {
+                    login.email = login.email.trim().to_string();
+                    let _ = tx.send(Submission::Login(login));
+                    notify();
+                    write_response(
+                        stream,
+                        200,
+                        "application/json; charset=utf-8",
+                        br#"{"ok":true}"#,
+                    );
+                }
+                Err(e) => {
+                    let msg = format!(r#"{{"ok":false,"error":{:?}}}"#, e.to_string());
+                    write_response(
+                        stream,
+                        400,
+                        "application/json; charset=utf-8",
+                        msg.as_bytes(),
+                    );
+                }
+            },
             Mode::TtsConfig(_) => match serde_json::from_slice::<TtsConfigPayload>(&body) {
                 Ok(cfg) => {
                     let _ = tx.send(Submission::TtsConfig(cfg));
@@ -424,6 +468,16 @@ fn render_html(mode: &Mode) -> String {
             };
             format!(
                 r#"<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>墨阅扫码输入</title><style>body{{font-family:-apple-system,sans-serif;max-width:480px;margin:24px auto;padding:0 16px;background:#f7f7f5;color:#111}}h2{{margin:0 0 12px}}textarea{{width:100%;box-sizing:border-box;min-height:110px;font-size:16px;padding:12px;border:1.5px solid #222;border-radius:10px}}button{{margin-top:14px;width:100%;padding:14px;font-size:17px;font-weight:600;background:#111;color:#fff;border:none;border-radius:10px}}#msg{{margin-top:12px;font-size:15px;color:#0a7}}</style></head><body><h2>墨阅 · {t}</h2><textarea id="val" placeholder="{placeholder}">{v}</textarea><button onclick="send()">发送到 Kindle</button><div id="msg"></div><script>async function send(){{const v=document.getElementById('val').value;const r=await fetch('/submit',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{value:v}})}});const j=await r.json();document.getElementById('msg').innerText=j.ok?'✓ 已发送到 Kindle，可以关闭此页面':'失败：'+(j.error||'');}}</script></body></html>"#
+            )
+        }
+        Mode::Login {
+            title,
+            initial_email,
+        } => {
+            let t = html_escape(title);
+            let email = html_escape(initial_email);
+            format!(
+                r#"<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>墨阅扫码登录</title><style>body{{font-family:-apple-system,sans-serif;max-width:480px;margin:24px auto;padding:0 16px;background:#f7f7f5;color:#111}}h2{{margin:0 0 6px}}.sub{{color:#666;font-size:13px;margin-bottom:16px}}label{{display:block;font-size:14px;font-weight:600;margin:12px 0 4px}}input{{width:100%;box-sizing:border-box;font-size:16px;padding:12px;border:1.5px solid #222;border-radius:10px;background:#fff}}button{{margin-top:18px;width:100%;padding:14px;font-size:17px;font-weight:600;background:#111;color:#fff;border:none;border-radius:10px}}#msg{{margin-top:12px;font-size:15px;font-weight:600;color:#0a7}}</style></head><body><h2>墨阅 · {t}</h2><div class="sub">局域网直连 Kindle，输入账号密码后自动填入并登录</div><label>邮箱 / 账号</label><input id="email" type="email" autocomplete="username" value="{email}" placeholder="输入邮箱地址"><label>密码</label><input id="password" type="password" autocomplete="current-password" placeholder="输入密码"><button onclick="send()">发送到 Kindle</button><div id="msg"></div><script>async function send(){{const email=document.getElementById('email').value.trim();const password=document.getElementById('password').value;const r=await fetch('/submit'+location.search,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{email,password}})}});const j=await r.json();document.getElementById('msg').innerText=j.ok?'✓ 已发送到 Kindle，请查看设备':'失败：'+(j.error||'');}}</script></body></html>"#
             )
         }
         Mode::TtsConfig(cfg) => {
@@ -753,5 +807,62 @@ mod tests {
             .send(&Request::get(Url::parse(&form).unwrap()), 64 * 1024)
             .unwrap();
         assert_eq!(page.status, 200);
+    }
+
+    #[test]
+    fn lan_input_serves_html_and_receives_login_credentials() {
+        let woken = Arc::new(AtomicBool::new(false));
+        let woken_bg = woken.clone();
+        let srv = LanInputServer::start_on(
+            0,
+            Mode::Login {
+                title: "墨阅云登录".into(),
+                initial_email: "reader@example.com".into(),
+            },
+            move || {
+                woken_bg.store(true, Ordering::Release);
+            },
+        )
+        .unwrap();
+
+        let client = Client::new(Policy::open(), Timeouts::quick(Duration::from_secs(3)));
+        let base = format!("http://127.0.0.1:{}", srv.port);
+        let query = srv.url.split_once('?').unwrap().1;
+        assert_eq!(
+            client
+                .send(&Request::get(Url::parse(&base).unwrap()), 4096)
+                .unwrap()
+                .status,
+            404
+        );
+        let page = client
+            .send(
+                &Request::get(Url::parse(&format!("{base}/?{query}")).unwrap()),
+                64 * 1024,
+            )
+            .unwrap();
+        assert_eq!(page.status, 200);
+        assert!(page.text().contains("墨阅云登录"));
+        assert!(page.text().contains("reader@example.com"));
+
+        let payload = LoginPayload {
+            email: "  user@moyue.app  ".into(),
+            password: "secret-password".into(),
+        };
+        assert!(!format!("{payload:?}").contains("secret-password"));
+        let post = Request::post(
+            Url::parse(&format!("{base}/submit?{query}")).unwrap(),
+            serde_json::to_vec(&payload).unwrap(),
+        )
+        .header("Content-Type", "application/json");
+        assert_eq!(client.send(&post, 4096).unwrap().status, 200);
+        assert!(woken.load(Ordering::Acquire));
+        assert_eq!(
+            srv.try_recv(),
+            Some(Submission::Login(LoginPayload {
+                email: "user@moyue.app".into(),
+                password: "secret-password".into(),
+            }))
+        );
     }
 }

@@ -635,5 +635,64 @@ check "OTA tar has only files and directories" \
 check "OTA tar carries diagnostics and version" \
     "tar -tzf $WORK/pkg.tar.gz | grep -q '^extensions/aristotle/diagnostics/diagnostics.sh$' && tar -tzf $WORK/pkg.tar.gz | grep -q '^aristotle/VERSION$'"
 
+printf '\nMulti-origin fallback and resume\n'
+cat > "$WORK/fail_server.py" << 'PY'
+import http.server, sys
+port_file = sys.argv[1]
+class FailHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(503)
+        self.end_headers()
+        self.wfile.write(b"primary origin unavailable")
+    def log_message(self, *args):
+        pass
+httpd = http.server.HTTPServer(("127.0.0.1", 0), FailHandler)
+with open(port_file, "w") as f:
+    f.write(str(httpd.server_address[1]))
+httpd.serve_forever()
+PY
+python3 "$WORK/fail_server.py" "$WORK/bad_port" &
+bad_server=$!
+i=0
+while [ ! -s "$WORK/bad_port" ] && [ $i -lt 50 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+BAD_PORT=$(cat "$WORK/bad_port")
+[ -n "$BAD_PORT" ] || { echo "no fail server" >&2; exit 1; }
+
+mkdir -p "$WORK/http/chan/0LN-5.16.2.1.1"
+cp "$PKG" "$WORK/http/chan/0LN-5.16.2.1.1/pkg-0.3.2.tar.gz"
+cp "$WORK/http/source.tar.gz" "$WORK/http/chan/0LN-5.16.2.1.1/source.tar.gz"
+{
+    echo "MOYUE-OTA-1"
+    echo "product=moyue-preview"
+    echo "channel=0LN-5.16.2.1.1"
+    echo "version=0.3.2"
+    echo "device=0LN"
+    echo "firmware=5.16"
+    echo "package=http://127.0.0.1:$PORT/chan/0LN-5.16.2.1.1/pkg-0.3.2.tar.gz"
+    echo "sha256=$SHA"
+    echo "size=$SIZE"
+    echo "source=http://127.0.0.1:$PORT/chan/0LN-5.16.2.1.1/source.tar.gz"
+    echo "source-sha256=$SHA"
+    echo "source-size=$SIZE"
+} > "$WORK/http/chan/0LN-5.16.2.1.1/manifest.txt"
+
+fresh
+# Seed an oversized stale .part file to verify cleanup + fallback works together.
+mkdir -p "$WORK/dev/mnt/us/.aristotle/ota"
+printf 'stale-oversized-part-data' > "$WORK/dev/mnt/us/.aristotle/ota/package.tar.gz.part"
+AGENT_TEST_ROOT="$WORK/dev" \
+    ARISTOTLE_EXT_DIR="$WORK/dev/mnt/us/extensions/aristotle" \
+    ARISTOTLE_APP_DIR="$WORK/dev/mnt/us/aristotle" \
+    MOYUE_OTA_DIR="$WORK/dev/mnt/us/.aristotle/ota" \
+    OTA_BASE_URLS="http://127.0.0.1:$BAD_PORT/chan,http://127.0.0.1:$PORT/chan" \
+    MOYUE_OTA_TEST_HTTP=1 \
+    PATH="$TEST_PATH" \
+    sh "$WORK/dev/mnt/us/extensions/aristotle/bin/ota-update.sh" install > "$WORK/out" 2>&1
+rc=$?
+kill "$bad_server" 2> /dev/null
+wait "$bad_server" 2> /dev/null || true
+check "primary origin fails -> automatically falls back to secondary origin and succeeds" \
+    "[ $rc = 0 ] && grep -q '更新完成：0.3.2' $WORK/out && [ \"\$(cat $WORK/dev/mnt/us/aristotle/VERSION)\" = 0.3.2 ] && [ ! -e $WORK/dev/mnt/us/.aristotle/ota/package.tar.gz.part ]"
+
 printf '\n%d failure(s)\n' "$failures"
 [ "$failures" = 0 ]

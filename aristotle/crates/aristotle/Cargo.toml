@@ -21,6 +21,7 @@ tls = ["aristotle-net/tls"]
 # Lay EPUBs out with crengine-ng instead of Plato's engine. The renderer
 # crate links the readest engine, which brings crengine-ng's sources along.
 crengine = ["aristotle-render/crengine"]
+moyue-engine = ["aristotle-render/moyue-engine"]
 
 [dependencies]
 aristotle-hal = { path = "../aristotle-hal" }

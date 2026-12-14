@@ -88,25 +88,67 @@ pub struct Memory {
     pub available_kb: u64,
 }
 
+impl Memory {
+    /// Memory in use, in kilobytes: total minus the kernel's available
+    /// estimate. Saturates at zero so a malformed `available_kb > total_kb`
+    /// can never underflow.
+    pub fn used_kb(&self) -> u64 {
+        self.total_kb.saturating_sub(self.available_kb)
+    }
+}
+
 pub fn memory() -> io::Result<Memory> {
     Ok(parse_meminfo(&fs::read_to_string("/proc/meminfo")?))
 }
 
+/// Parses the fields of `/proc/meminfo` that matter for the memory row.
+///
+/// Linux >= 3.14 reports `MemAvailable:` and that value is authoritative.
+/// Older kernels (e.g. Kindle PW2's 3.0.35) do not, so fall back to the
+/// reclaimable-memory estimate:
+/// `MemFree + Buffers + Cached + SReclaimable - Shmem`, clamped to
+/// `MemTotal`. `Shmem` is included in `Cached` and cannot actually be
+/// reclaimed, hence the subtraction.
 fn parse_meminfo(s: &str) -> Memory {
-    let mut m = Memory::default();
+    let mut total_kb = 0u64;
+    let mut available_kb = None;
+    let mut free_kb = 0u64;
+    let mut buffers_kb = 0u64;
+    let mut cached_kb = 0u64;
+    let mut sreclaimable_kb = 0u64;
+    let mut shmem_kb = 0u64;
+
     for line in s.lines() {
         let mut it = line.split_whitespace();
-        let (Some(key), Some(v)) = (it.next(), it.next()) else {
+        let (Some(key), Some(value)) = (it.next(), it.next()) else {
             continue;
         };
-        let v = v.parse().unwrap_or(0);
+        let Ok(value) = value.parse::<u64>() else {
+            continue;
+        };
         match key {
-            "MemTotal:" => m.total_kb = v,
-            "MemAvailable:" => m.available_kb = v,
+            "MemTotal:" => total_kb = value,
+            "MemAvailable:" => available_kb = Some(value),
+            "MemFree:" => free_kb = value,
+            "Buffers:" => buffers_kb = value,
+            "Cached:" => cached_kb = value,
+            "SReclaimable:" => sreclaimable_kb = value,
+            "Shmem:" => shmem_kb = value,
             _ => {}
         }
     }
-    m
+
+    let available_kb = available_kb.unwrap_or_else(|| {
+        free_kb
+            .saturating_add(buffers_kb)
+            .saturating_add(cached_kb)
+            .saturating_add(sreclaimable_kb)
+            .saturating_sub(shmem_kb)
+    });
+    Memory {
+        total_kb,
+        available_kb: available_kb.min(total_kb),
+    }
 }
 
 /// The stock firmware version, e.g. "5.13.6", from `/etc/prettyversion.txt`
@@ -548,8 +590,16 @@ mod tests {
     }
 
     #[test]
-    fn meminfo() {
-        let m = parse_meminfo("MemTotal:  505704 kB\nMemFree: 1 kB\nMemAvailable:   401000 kB\n");
+    fn meminfo_prefers_mem_available() {
+        let m = parse_meminfo(
+            "MemTotal:  505704 kB\n\
+             MemFree: 1000 kB\n\
+             MemAvailable:   401000 kB\n\
+             Buffers: 5000 kB\n\
+             Cached: 200000 kB\n\
+             SReclaimable: 10000 kB\n\
+             Shmem: 4000 kB\n",
+        );
         assert_eq!(
             m,
             Memory {
@@ -557,6 +607,53 @@ mod tests {
                 available_kb: 401000
             }
         );
+        assert_eq!(m.used_kb(), 104704);
+    }
+
+    #[test]
+    fn meminfo_falls_back_on_kernels_without_mem_available() {
+        // Kindle PW2 runs Linux 3.0.35, which has no MemAvailable.
+        let m = parse_meminfo(
+            "MemTotal:         256000 kB\n\
+             MemFree:           30000 kB\n\
+             Buffers:           12000 kB\n\
+             Cached:           120000 kB\n\
+             SwapCached:            0 kB\n\
+             SReclaimable:       6000 kB\n\
+             Shmem:              2000 kB\n",
+        );
+        assert_eq!(m.total_kb, 256000);
+        assert_eq!(m.available_kb, 166000);
+        assert_eq!(m.used_kb(), 90000);
+        assert_ne!(m.available_kb, 0, "must not report an old kernel as full");
+    }
+
+    #[test]
+    fn meminfo_clamps_available_to_total() {
+        let modern = parse_meminfo("MemTotal: 500000 kB\nMemAvailable: 600000 kB\n");
+        assert_eq!(modern.available_kb, 500000);
+        assert_eq!(modern.used_kb(), 0);
+
+        let computed =
+            parse_meminfo("MemTotal: 100 kB\nMemFree: 80 kB\nBuffers: 30 kB\nCached: 10 kB\n");
+        assert_eq!(computed.available_kb, 100);
+        assert_eq!(computed.used_kb(), 0);
+    }
+
+    #[test]
+    fn meminfo_missing_fields_do_not_panic() {
+        assert_eq!(parse_meminfo(""), Memory::default());
+        let total_only = parse_meminfo("MemTotal: 1024 kB\n");
+        assert_eq!(total_only.available_kb, 0);
+        assert_eq!(total_only.used_kb(), 1024);
+
+        // Malformed values and unrelated fields are ignored.
+        let malformed = parse_meminfo(
+            "MemTotal: not-a-number kB\nMemAvailable: nope\nMemFree: 12 kB\nCached: 7 kB\nOther: 9\n",
+        );
+        assert_eq!(malformed.total_kb, 0);
+        assert_eq!(malformed.available_kb, 0);
+        assert_eq!(malformed.used_kb(), 0);
     }
 
     #[test]

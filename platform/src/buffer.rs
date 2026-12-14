@@ -1,4 +1,4 @@
-//! 8-bit grayscale frame buffer.
+//! Grayscale and RGBA frame buffers.
 
 use crate::geom::Rect;
 use std::fmt;
@@ -176,9 +176,86 @@ impl fmt::Debug for GrayBuffer {
     }
 }
 
+/// A tightly packed, row-major RGBA8888 frame with straight alpha.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RgbaBuffer {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl RgbaBuffer {
+    /// Map gray 0 to ink, gray 255 to paper, and interpolate all four channels.
+    pub fn from_gray_tinted(gray: &GrayBuffer, bg_rgba: [u8; 4], ink_rgba: [u8; 4]) -> Self {
+        let palette: [[u8; 4]; 256] = std::array::from_fn(|gray| {
+            let paper = gray as u16;
+            std::array::from_fn(|channel| {
+                let value = u16::from(bg_rgba[channel]) * paper
+                    + u16::from(ink_rgba[channel]) * (255 - paper);
+                ((value + 127) / 255) as u8
+            })
+        });
+        let mut pixels = Vec::with_capacity(gray.pixels().len() * 4);
+        for &level in gray.pixels() {
+            pixels.extend_from_slice(&palette[usize::from(level)]);
+        }
+        Self {
+            width: gray.width(),
+            height: gray.height(),
+            pixels,
+        }
+    }
+
+    /// Buffer width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Buffer height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Bytes per row, equal to four times the width.
+    pub fn stride(&self) -> u64 {
+        u64::from(self.width) * 4
+    }
+
+    /// The packed RGBA8888 pixels.
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// Transfer ownership of the packed pixels without copying them.
+    pub fn into_pixels(self) -> Vec<u8> {
+        self.pixels
+    }
+}
+
+impl fmt::Debug for RgbaBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RgbaBuffer")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tinted_rgba_preserves_antialiasing_and_row_order() {
+        let mut gray = GrayBuffer::new(2, 2);
+        gray.pixels_mut().copy_from_slice(&[0, 128, 255, 64]);
+        let rgba = RgbaBuffer::from_gray_tinted(&gray, [250, 249, 245, 255], [0, 0, 0, 0]);
+        assert_eq!((rgba.width(), rgba.height(), rgba.stride()), (2, 2, 8));
+        assert_eq!(
+            rgba.pixels(),
+            &[0, 0, 0, 0, 125, 125, 123, 128, 250, 249, 245, 255, 63, 62, 61, 64]
+        );
+    }
 
     fn filled(width: u32, height: u32) -> GrayBuffer {
         GrayBuffer::filled(width, height, BLACK)

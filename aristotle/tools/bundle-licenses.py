@@ -18,7 +18,7 @@ ENGINE_SRC  the tools/engine-sysroot.sh tree the engine's libraries were
 CRENGINE_DIR  the crengine-ng sources (engine/vendor/crengine-ng); empty
             when the build does not link crengine-ng
 
-$APP_FEATURES names the reader app's features the build enabled (tls), so
+$CARGO_FEATURES lists the package-qualified features the build enabled, so
 the crates they pull in (rustls, ring, webpki-roots) get their notices too.
 
 Everything the binaries link or the data directory ships gets its notice:
@@ -136,12 +136,12 @@ def revision() -> dict[str, str]:
 def rust_crates() -> list[dict]:
     """Packages the two binaries depend on for TARGET (normal and build)."""
     manifest = REPO / "Cargo.toml"
-    features = [f"aristotle/{f}" for f in os.environ.get("APP_FEATURES", "").split(",") if f]
+    features = os.environ.get("CARGO_FEATURES", "")
     meta = json.loads(
         subprocess.run(
             ["cargo", "metadata", "--format-version", "1", "--locked",
              "--filter-platform", TARGET, "--manifest-path", str(manifest)]
-            + (["--features", ",".join(features)] if features else []),
+            + (["--features", features] if features else []),
             check=True, capture_output=True, text=True,
         ).stdout
     )

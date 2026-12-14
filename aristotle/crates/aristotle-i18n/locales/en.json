@@ -412,7 +412,8 @@
     "account_guest_hint": "Sign in to sync with Readest",
     "account_login": "Sign in",
     "account_sync": "Sync",
-    "account_signed_in": "Signed in · last synced {time}"
+    "account_signed_in": "Signed in · last synced {time}",
+    "account_sign_out": "Sign out"
   },
   "coming_soon": {
     "body": "This is still being built; it comes soon."
@@ -689,6 +690,7 @@
     "underline_solid": "Solid",
     "underline_dotted": "Dotted",
     "underline_scope": "Underline span",
+    "bw_enhance": "B&W Mode",
     "scope_text": "Text only",
     "scope_full": "Full line",
     "trim": "Trim",
@@ -1317,6 +1319,13 @@
     "catalog_hint": "Search and download Z-Library books",
     "login_title": "Sign in to Z-Library",
     "login_hint": "Use your own Z-Library account to search and download books.",
+    "entries_title": "Choose a Z-Library entry",
+    "entry": "Entry: {entry}",
+    "entry_change": "Change entry",
+    "entry_refresh": "Refresh entries",
+    "entry_loading": "Fetching entries…",
+    "entry_failed": "Couldn't fetch the entry list; using local entries",
+    "entry_unknown": "Unknown status",
     "email": "Email",
     "email_placeholder": "Enter Z-Library email",
     "password": "Password",
@@ -1352,5 +1361,35 @@
     "next_page": "Next",
     "page_of": "Page {page} of {total}",
     "refresh": "Refresh"
+  },
+  "proxy_settings": {
+    "title": "Network Proxy",
+    "entry_off": "Off",
+    "entry_external": "On · External sources",
+    "entry_all": "On · All network",
+    "enable_label": "Enable Custom Proxy",
+    "enable_on": "On",
+    "enable_off": "Off",
+    "url_label": "Proxy Address",
+    "url_placeholder": "http://192.168.1.x:7890",
+    "scope_label": "Proxy Scope",
+    "scope_external": "External sources only (Z-Library, etc.)",
+    "scope_all": "All traffic (LAN bypassed)",
+    "zlib_entry_label": "Z-Library Custom Entry (Optional)",
+    "zlib_entry_default": "Default public node",
+    "test_btn": "Test Proxy Connectivity",
+    "testing": "Testing...",
+    "test_ok": "Connected ({ms} ms)",
+    "test_fail": "Connection failed: {err}",
+    "tip": "Tip: LAN/Wi-Fi transfers always bypass the proxy. Enable \"Allow LAN\" on your phone/PC proxy app and enter its IP and port.",
+    "edit_proxy_title": "Edit Proxy Address",
+    "edit_proxy_placeholder": "http://192.168.1.x:7890 or socks5://192.168.1.x:1080",
+    "edit_zlib_title": "Edit Z-Library Custom Entry",
+    "edit_zlib_placeholder": "https://your-mirror.example.com (empty for default)",
+    "invalid_url": "Invalid proxy URL: {err}",
+    "invalid_zlib_url": "Invalid entry URL: must start with http:// or https://",
+    "saved": "Proxy settings saved.",
+    "need_url_to_enable": "Please enter a valid proxy address before enabling.",
+    "save": "Save"
   }
 }

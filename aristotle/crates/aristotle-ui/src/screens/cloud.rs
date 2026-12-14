@@ -27,6 +27,20 @@ use crate::widgets::{Cover, CoverMark, GrayImage};
 use aristotle_i18n::{tf, tr, Msg};
 
 pub mod action {
+    /// Sign out of the Moyue Cloud account.
+    pub const MOYUE_SIGN_OUT: u32 = 69_930;
+    /// Switch from the primary shelf to the Readest shelf.
+    pub const MOYUE_TO_READEST: u32 = 69_931;
+    /// Start or regenerate an 8-character Moyue Cloud device pairing code.
+    pub const MOYUE_PAIR: u32 = 69_932;
+    /// Manually poll the active Moyue Cloud device pairing code.
+    pub const MOYUE_PAIR_POLL: u32 = 69_933;
+    /// Cancel active Moyue Cloud device pairing.
+    pub const MOYUE_PAIR_CANCEL: u32 = 69_934;
+    /// Trigger immediate Moyue Cloud reading progress push/pull sync.
+    pub const MOYUE_SYNC_PROGRESS: u32 = 69_935;
+    /// Upload local books to Moyue Cloud from the Moyue Cloud panel.
+    pub const MOYUE_UPLOAD_LOCAL: u32 = 69_936;
     use crate::tree::ActionId;
 
     /// The "local" cell of the segmented control.
@@ -151,6 +165,25 @@ impl CloudBook {
     pub fn mark(&self) -> CoverMark {
         CoverMark::default()
     }
+}
+
+/// Extra Moyue Cloud panel state shown in the dedicated Moyue Cloud screen.
+#[derive(Clone, Debug, Default)]
+pub struct MoyuePanel<'a> {
+    /// Display host of the configured Moyue Cloud service (e.g. `me.chen-cn.top`).
+    pub origin_label: &'a str,
+    /// Signed-in Moyue Cloud account email, when available.
+    pub account_email: Option<&'a str>,
+    /// Cloud storage usage `(used_bytes, quota_bytes)`, when loaded.
+    pub quota: Option<(u64, u64)>,
+    /// Active 8-character pairing code (e.g. `2345-ABCD`) during device pairing.
+    pub pair_code: Option<&'a str>,
+    /// Whether a pairing start or poll request is currently in flight.
+    pub pair_loading: bool,
+    /// Status or error text related to device pairing.
+    pub pair_message: Option<&'a str>,
+    /// Whether a progress sync or local upload is currently running.
+    pub syncing: bool,
 }
 
 /// Everything the cloud shelf shows.
@@ -359,10 +392,14 @@ fn shown_books_with_alpha(
         .collect()
 }
 
-fn book_row(t: &mut Tree, s: &Styles, book: &CloudBook, index: usize) -> NodeId {
+fn book_row(t: &mut Tree, s: &Styles, book: &CloudBook, index: usize, moyue: bool) -> NodeId {
     let cover = Cover::new(&book.title, &book.author, s.family)
         .with_mark(book.mark())
-        .with_source_tag(super::library::BookSource::Readest.label())
+        .with_source_tag(if moyue {
+            super::moyue::name()
+        } else {
+            super::library::BookSource::Readest.label()
+        })
         .with_image(book.cover.clone());
     let cover_node = t.custom(cover);
     let cover_box = t.fixed(Some(108), Some(144), Some(cover_node));
@@ -404,7 +441,152 @@ fn book_row(t: &mut Tree, s: &Styles, book: &CloudBook, index: usize) -> NodeId 
     t.add(Node::new(Kind::MinSize(Size::new(0, MIN_TARGET))), [card])
 }
 
-fn empty_message(t: &mut Tree, s: &Styles, view: &CloudView, alpha_filter: Option<char>) -> NodeId {
+fn empty_message(
+    t: &mut Tree,
+    s: &Styles,
+    view: &CloudView,
+    alpha_filter: Option<char>,
+    moyue: Option<&MoyuePanel>,
+) -> NodeId {
+    if let Some(panel) = moyue.filter(|_| !view.signed_in) {
+        let origin = if panel.origin_label.is_empty() {
+            "me.chen-cn.top"
+        } else {
+            panel.origin_label
+        };
+        let mut children = Vec::new();
+        if panel.pair_code.is_some() || panel.pair_loading {
+            let heading = t.text(Paragraph::plain(
+                super::moyue::text("8 位配对码登录", "Device Pairing Code"),
+                s.ui().bold().gray(INK),
+                Align::Center,
+            ));
+            children.push(heading);
+            let code_text = panel.pair_code.unwrap_or_else(|| {
+                super::moyue::text("正在获取配对码…", "Requesting pairing code…")
+            });
+            let code_label = t.text(Paragraph::plain(
+                code_text,
+                s.font_lg().bold().gray(INK).tracking(6.0),
+                Align::Center,
+            ));
+            let code_pad = t.pad(Insets::vh(20, 32), code_label);
+            let code_box = t.add(Node::column(0).bg(PAPER).border(2, INK, 16), [code_pad]);
+            children.push(t.gap(1, 16));
+            children.push(code_box);
+            let hint_str = panel.pair_message.map(str::to_owned).unwrap_or_else(|| {
+                format!(
+                    "{} · {origin}",
+                    super::moyue::text(
+                        "请在手机或电脑端墨阅输入此配对码",
+                        "Enter this code on your phone or desktop Moyue app"
+                    )
+                )
+            });
+            let mut hp = Paragraph::plain(&hint_str, s.small().gray(INK_2), Align::Center);
+            hp.style.max_lines = Some(3);
+            children.push(t.gap(1, 12));
+            children.push(t.text(hp));
+
+            let poll_label = t.label(
+                super::moyue::text("检查配对状态", "Check status"),
+                s.font_sm().bold().gray(PAPER),
+            );
+            let poll_pad = t.pad(Insets::vh(0, 24), poll_label);
+            let poll_btn = t.button(
+                Node::plain().bg(INK).border(0, 0, 18),
+                poll_pad,
+                action::MOYUE_PAIR_POLL,
+            );
+            let poll_btn = t.fixed(None, Some(72), Some(poll_btn));
+
+            let regen_label = t.label(
+                super::moyue::text("重新获取", "New code"),
+                s.font_sm().gray(INK),
+            );
+            let regen_pad = t.pad(Insets::vh(0, 20), regen_label);
+            let regen_btn = t.button(
+                Node::plain().border(2, INK, 18),
+                regen_pad,
+                action::MOYUE_PAIR,
+            );
+            let regen_btn = t.fixed(None, Some(72), Some(regen_btn));
+
+            let cancel_label = t.label(tr(Msg::CommonCancel), s.font_sm().gray(INK_2));
+            let cancel_pad = t.pad(Insets::vh(0, 20), cancel_label);
+            let cancel_btn = t.button(
+                Node::plain().border(2, INK_2, 18),
+                cancel_pad,
+                action::MOYUE_PAIR_CANCEL,
+            );
+            let cancel_btn = t.fixed(None, Some(72), Some(cancel_btn));
+
+            let actions = t.add(
+                Node::row(16).cross(Cross::Center),
+                [poll_btn, regen_btn, cancel_btn],
+            );
+            children.push(t.gap(1, 24));
+            children.push(actions);
+        } else {
+            let mut tp = Paragraph::plain(
+                super::moyue::login(),
+                s.ui().bold().gray(INK),
+                Align::Center,
+            );
+            tp.style.max_lines = Some(2);
+            children.push(t.text(tp));
+            let subtitle = panel.pair_message.map(str::to_owned).unwrap_or_else(|| {
+                format!(
+                    "{origin} · {}",
+                    super::moyue::text(
+                        "支持账号登录、8 位配对码登录与 100 MiB 云书库同步",
+                        "Account sign-in, 8-char pairing code & 100 MiB cloud library"
+                    )
+                )
+            });
+            let mut hp = Paragraph::plain(&subtitle, s.small().gray(INK_2), Align::Center);
+            hp.style.max_lines = Some(3);
+            children.push(t.gap(1, 14));
+            children.push(t.text(hp));
+
+            let login_label = t.label(
+                super::moyue::text("账号密码登录", "Sign in with account"),
+                s.ui_bold().gray(PAPER),
+            );
+            let login_pad = t.pad(Insets::vh(0, 28), login_label);
+            let login_btn = t.add(
+                Node::new(Kind::MinSize(Size::new(420, 80)))
+                    .bg(INK)
+                    .border(0, 0, 20)
+                    .action(action::LOGIN)
+                    .feedback(Feedback::Invert),
+                [login_pad],
+            );
+
+            let pair_label = t.label(
+                super::moyue::text("8 位配对码登录", "Sign in with pairing code"),
+                s.ui_bold().gray(INK),
+            );
+            let pair_pad = t.pad(Insets::vh(0, 28), pair_label);
+            let pair_btn = t.add(
+                Node::new(Kind::MinSize(Size::new(420, 80)))
+                    .bg(PAPER)
+                    .border(2, INK, 20)
+                    .action(action::MOYUE_PAIR)
+                    .feedback(Feedback::Invert),
+                [pair_pad],
+            );
+
+            children.push(t.gap(1, 28));
+            children.push(login_btn);
+            children.push(t.gap(1, 16));
+            children.push(pair_btn);
+        }
+        let column = t.add(Node::column(12).cross(Cross::Center), children);
+        let pad = t.pad(Insets::vh(mm(8.0), 24), column);
+        return t.add(Node::column(0).bg(CARD).border(0, 0, 24), [pad]);
+    }
+
     let alpha_empty;
     let (title, hint) = if !view.signed_in {
         (tr(Msg::CloudLoginTitle), Some(tr(Msg::CloudLoginHint)))
@@ -496,6 +678,31 @@ impl<'a> CloudView<'a> {
     }
 
     /// Builds the cloud shelf with optional A–Z / `#` letter filtering.
+    /// Build the primary Moyue Cloud shelf with the common cloud controls.
+    pub fn build_moyue(
+        s: &Styles,
+        view: &CloudView,
+        channels: ChannelVisibility,
+        alpha_filter: Option<char>,
+    ) -> (Tree, CloudUi) {
+        let panel = MoyuePanel {
+            origin_label: "me.chen-cn.top",
+            ..MoyuePanel::default()
+        };
+        Self::build_shelf(s, view, channels, alpha_filter, Some(&panel))
+    }
+
+    /// Build the dedicated Moyue Cloud panel with account, quota, pairing, and sync actions.
+    pub fn build_moyue_panel(
+        s: &Styles,
+        view: &CloudView,
+        channels: ChannelVisibility,
+        alpha_filter: Option<char>,
+        panel: &MoyuePanel,
+    ) -> (Tree, CloudUi) {
+        Self::build_shelf(s, view, channels, alpha_filter, Some(panel))
+    }
+
     pub fn build_for_width_with_options(
         text: &mut TextEngine,
         s: &Styles,
@@ -505,20 +712,53 @@ impl<'a> CloudView<'a> {
         alpha_filter: Option<char>,
     ) -> (Tree, CloudUi) {
         let _ = text;
+        Self::build_shelf(s, view, channels, alpha_filter, None)
+    }
+
+    fn build_shelf(
+        s: &Styles,
+        view: &CloudView,
+        channels: ChannelVisibility,
+        alpha_filter: Option<char>,
+        moyue_panel: Option<&MoyuePanel>,
+    ) -> (Tree, CloudUi) {
+        let moyue = moyue_panel.is_some();
         let mut t = Tree::new();
         let bar = status_line(&mut t, s, &view.status);
         let status = t.pad(Insets::new(0, home_margin(), 0, home_margin()), bar.root);
         let mut column = vec![status];
 
         // Title + A-Z & Search buttons, in the same place as on the local library.
-        let title_text = tr(Msg::LibraryTitle);
+        let title_text = if moyue {
+            super::moyue::name()
+        } else {
+            tr(Msg::LibraryTitle)
+        };
         let title_style = s.font_lg().bold().line_height(1.2).tracking(4.0);
         let title = t.text(Paragraph::plain(title_text, title_style, Align::Left));
         let fill = t.spacer(1);
         let alpha_btn =
             super::search::build_alpha_button(&mut t, s, alpha_filter, action::ALPHA_OPEN);
         let search_btn = icon_button(&mut t, Icon::Search, 44, action::SEARCH);
-        let header_actions = t.add(Node::row(8).cross(Cross::Center), [alpha_btn, search_btn]);
+        let sign_out = (moyue && view.signed_in).then(|| {
+            let label = t.label(tr(Msg::MineAccountSignOut), s.font_xs().bold().gray(INK));
+            let content = t.pad(Insets::vh(0, 16), label);
+            // The header is 112 px tall; the whole of it is the target, so
+            // the button is as easy to hit as the words are to read.
+            t.add(
+                Node::new(Kind::MinSize(Size::new(0, 64)))
+                    .action(action::MOYUE_SIGN_OUT)
+                    .feedback(Feedback::Invert),
+                [content],
+            )
+        });
+        let header_actions = t.add(
+            Node::row(8).cross(Cross::Center),
+            [alpha_btn]
+                .into_iter()
+                .chain((!moyue).then_some(search_btn))
+                .chain(sign_out),
+        );
         let header = t.add(
             Node::row(0).cross(Cross::Center),
             [title, fill, header_actions],
@@ -531,16 +771,20 @@ impl<'a> CloudView<'a> {
         // size as on the library. This screen is the Readest shelf, so its
         // own cell is always on.
         let channels = ChannelVisibility {
-            readest: true,
+            readest: !moyue || channels.readest,
             ..channels
         };
         let seg = segment_control_channels(
             &mut t,
             s,
             view.local_books_count,
-            Segment::Cloud,
+            if moyue {
+                Segment::Moyue
+            } else {
+                Segment::Cloud
+            },
             Some(action::LOCAL),
-            None,
+            (moyue && channels.readest).then_some(action::MOYUE_TO_READEST),
             channels.weread.then_some(action::WEREAD),
             channels.jianguoyun.then_some(action::JIANGUOYUN),
             channels,
@@ -549,14 +793,25 @@ impl<'a> CloudView<'a> {
         let seg = t.pad(Insets::new(0, home_margin(), 28, home_margin()), seg);
         column.push(seg);
 
-        // Account card: whose books these are, and the way to refresh.
+        // Account card: whose books these are, quota, and quick actions.
         if view.signed_in {
             let badge = cloud_badge(&mut t);
-            let account = t.label(
-                &tf!(Msg::CloudAccount, count = view.book_count),
+            let account_heading = if let Some(email) = moyue_panel.and_then(|p| p.account_email) {
+                format!(
+                    "{email} · {}",
+                    tf!(Msg::CloudAccount, count = view.book_count)
+                )
+            } else {
+                tf!(Msg::CloudAccount, count = view.book_count)
+            };
+            let mut ap = Paragraph::plain(
+                &account_heading,
                 s.font_base().bold().line_height(1.3),
+                Align::Left,
             );
-            let line = if let Some(message) = view.message {
+            ap.style.max_lines = Some(1);
+            let account = t.text(ap);
+            let base_line = if let Some(message) = view.message {
                 message.to_string()
             } else if let Some(time) = view.last_sync {
                 if view.offline {
@@ -567,9 +822,22 @@ impl<'a> CloudView<'a> {
             } else {
                 tr(Msg::CloudSyncNever).to_string()
             };
+            let line = if let Some(panel) = moyue_panel {
+                let mut parts = Vec::new();
+                if let Some((used, quota)) = panel.quota {
+                    parts.push(super::moyue::format_quota(used, quota));
+                }
+                if !panel.origin_label.is_empty() {
+                    parts.push(panel.origin_label.to_string());
+                }
+                parts.push(base_line);
+                parts.join(" · ")
+            } else {
+                base_line
+            };
             let mut lp =
                 Paragraph::plain(&line, s.font_xs().gray(INK_2).line_height(1.3), Align::Left);
-            lp.style.max_lines = Some(1);
+            lp.style.max_lines = Some(2);
             let line = t.text(lp);
             let words = t.add(Node::column(4).flex(1), [account, line]);
             let sync_icon = t.icon(Icon::Refresh, 30, PAPER);
@@ -582,8 +850,46 @@ impl<'a> CloudView<'a> {
                 action::SYNC,
             );
             let sync = t.fixed(Some(196), Some(80), Some(sync));
-            let card = t.add(Node::row(24).cross(Cross::Center), [badge, words, sync]);
-            let pad = t.pad(Insets::new(22, 24, 22, 24), card);
+            let card_row = t.add(Node::row(24).cross(Cross::Center), [badge, words, sync]);
+            let mut card_items = vec![card_row];
+            if let Some(panel) = moyue_panel {
+                let sync_prog_label = t.label(
+                    if panel.syncing {
+                        super::moyue::text("同步中…", "Syncing…")
+                    } else {
+                        super::moyue::text("立即同步进度", "Sync progress")
+                    },
+                    s.font_xs().bold().gray(INK),
+                );
+                let sync_prog_pad = t.pad(Insets::vh(0, 18), sync_prog_label);
+                let sync_prog_btn = t.button(
+                    Node::plain().bg(PAPER).border(2, INK, 16),
+                    sync_prog_pad,
+                    action::MOYUE_SYNC_PROGRESS,
+                );
+                let sync_prog_btn = t.fixed(None, Some(64), Some(sync_prog_btn));
+
+                let upload_label = t.label(
+                    super::moyue::text("上传本地书", "Upload local"),
+                    s.font_xs().bold().gray(INK),
+                );
+                let upload_pad = t.pad(Insets::vh(0, 18), upload_label);
+                let upload_btn = t.button(
+                    Node::plain().bg(PAPER).border(2, INK, 16),
+                    upload_pad,
+                    action::MOYUE_UPLOAD_LOCAL,
+                );
+                let upload_btn = t.fixed(None, Some(64), Some(upload_btn));
+
+                let action_bar = t.add(
+                    Node::row(12).cross(Cross::Center),
+                    [sync_prog_btn, upload_btn],
+                );
+                card_items.push(t.gap(1, 14));
+                card_items.push(action_bar);
+            }
+            let card_col = t.add(Node::column(0), card_items);
+            let pad = t.pad(Insets::new(22, 24, 22, 24), card_col);
             let card = t.add(Node::column(0).bg(CARD).border(0, 0, 24), [pad]);
             let card = t.pad(Insets::new(24, home_margin(), 0, home_margin()), card);
             column.push(card);
@@ -603,12 +909,12 @@ impl<'a> CloudView<'a> {
         let mut row_books = Vec::new();
         let mut list_pages = None;
         let shelf = if filtered.is_empty() {
-            let empty = empty_message(&mut t, s, view, alpha_filter);
+            let empty = empty_message(&mut t, s, view, alpha_filter, moyue_panel);
             let empty = t.pad(list_insets(), empty);
             t.add(Node::column(0).flex(1), [empty])
         } else {
             for (i, book) in filtered.iter().enumerate() {
-                rows.push(book_row(&mut t, s, book, i));
+                rows.push(book_row(&mut t, s, book, i, moyue));
                 row_books.push(book.hash.clone());
             }
             let pages_node = t.add(pages(24).flex(1), rows.clone());
@@ -1041,6 +1347,106 @@ mod tests {
         assert_eq!(
             cloud.book_for_action(action::CANCEL, action::CANCEL + slot_129),
             Some("hash-129")
+        );
+    }
+
+    #[test]
+    fn moyue_panel_renders_signed_out_pairing_and_signed_in_controls() {
+        let styles = Styles::new(crate::text::FamilyId(0));
+        let status = StatusLine {
+            clock: "12:00",
+            battery: Some(0.8),
+            charging: false,
+        };
+        let channels = ChannelVisibility::readest_and_weread(true, false);
+
+        let has_action = |t: &Tree, id: ActionId| {
+            (0..t.len()).any(|i| t.node(NodeId(i as u32)).action == Some(id))
+        };
+        let has_text = |t: &Tree, needle: &str| {
+            (0..t.len()).any(|i| match &t.node(NodeId(i as u32)).kind {
+                Kind::Text { para, .. } => para.spans.iter().any(|sp| sp.text.contains(needle)),
+                _ => false,
+            })
+        };
+
+        // 1. Signed-out state shows me.chen-cn.top, password login and 8-char pairing button.
+        let view_out = CloudView {
+            status,
+            signed_in: false,
+            book_count: 0,
+            local_books_count: 2,
+            last_sync: None,
+            offline: false,
+            filter: CloudFilter::All,
+            loading: false,
+            message: None,
+            books: &[],
+        };
+        let panel_out = MoyuePanel {
+            origin_label: "me.chen-cn.top",
+            ..MoyuePanel::default()
+        };
+        let (t_out, _) =
+            CloudView::build_moyue_panel(&styles, &view_out, channels, None, &panel_out);
+        assert!(has_text(&t_out, "me.chen-cn.top"));
+        assert!(has_action(&t_out, action::LOGIN));
+        assert!(has_action(&t_out, action::MOYUE_PAIR));
+        assert!(
+            !has_action(&t_out, action::MOYUE_SIGN_OUT),
+            "a signed-out panel showed a sign-out button"
+        );
+
+        // 2. Active pairing state displays the 8-character code and poll/regenerate/cancel controls.
+        let panel_pair = MoyuePanel {
+            origin_label: "me.chen-cn.top",
+            pair_code: Some("2345-ABCD"),
+            ..MoyuePanel::default()
+        };
+        let (t_pair, _) =
+            CloudView::build_moyue_panel(&styles, &view_out, channels, None, &panel_pair);
+        assert!(has_text(&t_pair, "2345-ABCD"));
+        assert!(has_action(&t_pair, action::MOYUE_PAIR_POLL));
+        assert!(has_action(&t_pair, action::MOYUE_PAIR));
+        assert!(has_action(&t_pair, action::MOYUE_PAIR_CANCEL));
+
+        // 3. Signed-in state displays account email, storage quota, progress sync, upload & sign out.
+        let book = CloudBook::new("Cloud Book", "Author", "EPUB");
+        let view_in = CloudView {
+            status,
+            signed_in: true,
+            book_count: 1,
+            local_books_count: 2,
+            last_sync: Some("12:00"),
+            offline: false,
+            filter: CloudFilter::All,
+            loading: false,
+            message: None,
+            books: &[book],
+        };
+        let panel_in = MoyuePanel {
+            origin_label: "me.chen-cn.top",
+            account_email: Some("reader@example.com"),
+            quota: Some((2 * 1024 * 1024, 100 * 1024 * 1024)),
+            ..MoyuePanel::default()
+        };
+        let (t_in, _) = CloudView::build_moyue_panel(&styles, &view_in, channels, None, &panel_in);
+        assert!(has_text(&t_in, "reader@example.com"));
+        assert!(has_text(&t_in, "2 MiB / 100 MiB"));
+        assert!(has_action(&t_in, action::SYNC));
+        assert!(has_action(&t_in, action::MOYUE_SYNC_PROGRESS));
+        assert!(has_action(&t_in, action::MOYUE_UPLOAD_LOCAL));
+        assert!(has_action(&t_in, action::MOYUE_SIGN_OUT));
+        let sign_out_count = (0..t_in.len())
+            .filter(|&i| t_in.node(NodeId(i as u32)).action == Some(action::MOYUE_SIGN_OUT))
+            .count();
+        assert_eq!(
+            sign_out_count, 1,
+            "signed-in MoyuePanel must render exactly one sign-out button, got {sign_out_count}"
+        );
+        assert!(
+            has_text(&t_in, tr(Msg::MineAccountSignOut)),
+            "the signed-in panel names the sign-out button"
         );
     }
 }

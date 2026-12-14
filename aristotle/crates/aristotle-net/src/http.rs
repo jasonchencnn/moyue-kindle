@@ -13,9 +13,12 @@
 
 use std::fmt;
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, Credentials, Scheme};
 use crate::dial::{global_dns_cache, HappyEyeballsTcpConnector, SmartResolver};
@@ -393,7 +396,188 @@ impl Timeouts {
     }
 }
 
-/// Bounded LRU pool of shared [`Client`] instances keyed by `(Policy, Timeouts)`.
+/// Which outbound requests should be routed through a configured proxy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyScope {
+    /// Applies to external services (Z-Library, OPDS/external catalogs,
+    /// cloud/external downloads).
+    #[default]
+    ExternalOnly,
+    /// Applies to all outbound HTTP except LAN/loopback.
+    All,
+}
+
+/// User-configured HTTP or SOCKS5 proxy settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    /// Whether the proxy is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`, with
+    /// optional `user:pass@host:port`).
+    #[serde(default)]
+    pub url: String,
+    /// Which requests use the proxy.
+    #[serde(default)]
+    pub scope: ProxyScope,
+}
+
+impl ProxyConfig {
+    /// Validate the proxy configuration.
+    ///
+    /// When `enabled` is `false`, returns `Ok(())`. When `enabled` is `true`,
+    /// verifies the scheme (`http`, `https`, `socks5`, `socks5h`), non-empty
+    /// host, valid port (if specified), and that `ureq::Proxy::new` accepts it.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        validate_proxy_url(&self.url)
+    }
+}
+
+fn validate_proxy_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("proxy URL cannot be empty".into());
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(
+            "proxy URL must include a scheme (http://, https://, socks5://, socks5h://)".into(),
+        );
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if !matches!(
+        scheme_lower.as_str(),
+        "http" | "https" | "socks5" | "socks5h"
+    ) {
+        return Err(format!(
+            "unsupported proxy scheme '{scheme}' (expected http, https, socks5, or socks5h)"
+        ));
+    }
+    // Strip path/query if any.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Strip optional userinfo@
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return Err("proxy URL is missing a host".into());
+    }
+    let (host, port_str) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some((ipv6, remainder)) = after_bracket.split_once(']') else {
+            return Err("proxy URL has an unclosed IPv6 bracket".into());
+        };
+        let port = remainder.strip_prefix(':');
+        if !remainder.is_empty() && port.is_none() {
+            return Err("proxy URL has invalid characters after IPv6 host".into());
+        }
+        (ipv6, port)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        (h, Some(p))
+    } else {
+        (host_port, None)
+    };
+    if host.trim().is_empty() {
+        return Err("proxy URL is missing a host".into());
+    }
+    if let Some(p) = port_str {
+        if p.is_empty() {
+            return Err("proxy URL has an empty port".into());
+        }
+        let port: u16 = p.parse().map_err(|_| format!("invalid proxy port '{p}'"))?;
+        if port == 0 {
+            return Err("proxy port cannot be 0".into());
+        }
+    }
+    ureq::Proxy::new(trimmed).map_err(|e| format!("invalid proxy URL: {e}"))?;
+    Ok(())
+}
+
+/// Returns `true` if `host` is a loopback or private LAN address that must
+/// always bypass any configured proxy.
+pub fn is_lan_or_loopback_host(host: &str) -> bool {
+    let bare = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if bare.is_empty() {
+        return false;
+    }
+    if bare == "localhost" || bare.ends_with(".localhost") || bare.ends_with(".local") {
+        return true;
+    }
+    let Ok(ip) = bare.parse::<IpAddr>() else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified();
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+static GLOBAL_PROXY: OnceLock<RwLock<ProxyConfig>> = OnceLock::new();
+
+/// Set the process-wide proxy configuration and invalidate cached proxy agents.
+pub fn set_global_proxy(cfg: ProxyConfig) {
+    let lock = GLOBAL_PROXY.get_or_init(|| RwLock::new(ProxyConfig::default()));
+    *lock.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+    if let Some(pool) = SHARED_PROXY_AGENTS.get() {
+        pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(pool) = SHARED_AGENTS.get() {
+        pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// Return a snapshot of the current process-wide proxy configuration.
+pub fn global_proxy() -> ProxyConfig {
+    let lock = GLOBAL_PROXY.get_or_init(|| RwLock::new(ProxyConfig::default()));
+    lock.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Probe connectivity through `cfg` with a lightweight `GET` request (timeout <= 8s).
+///
+/// Returns elapsed milliseconds on an HTTP 2xx/3xx/4xx response from the target,
+/// or a descriptive error string on validation, connection, auth, or timeout failure.
+pub fn test_proxy_connectivity(cfg: &ProxyConfig, probe_url: Option<&str>) -> Result<u64, String> {
+    validate_proxy_url(&cfg.url)?;
+    let target = probe_url.unwrap_or("https://zlib-edge.chen-cn.top/health");
+    let url = Url::parse(target).map_err(|e| format!("invalid probe URL: {e}"))?;
+    let mut active_cfg = cfg.clone();
+    active_cfg.enabled = true;
+    active_cfg.scope = ProxyScope::All;
+    let client = Client::new(Policy::open(), Timeouts::quick(Duration::from_secs(8)))
+        .with_external(true)
+        .with_proxy(active_cfg);
+    let req = Request::get(url);
+    let start = Instant::now();
+    let resp = client.send(&req, 64 * 1024).map_err(|e| e.to_string())?;
+    if (200..500).contains(&resp.status) {
+        Ok(start.elapsed().as_millis().max(1) as u64)
+    } else {
+        Err(format!("HTTP {}", resp.status))
+    }
+}
+
+/// Bounded LRU pool of shared [`Client`] instances keyed by `(Policy, Timeouts, external)`.
 ///
 /// Separate `Timeouts` values for the same [`Policy`] share one underlying
 /// `ureq::Agent` (via [`SHARED_AGENTS`]), so HTTP/1.1 Keep-Alive sockets,
@@ -407,17 +591,18 @@ const SHARED_CLIENT_POOL_CAPACITY: usize = 8;
 /// between sync taps stays on a warm TLS socket.
 const IDLE_CONNECTION_MAX_AGE: Duration = Duration::from_secs(90);
 
-type SharedClientPool = Mutex<Vec<((Policy, Timeouts), Arc<Client>)>>;
+type SharedClientPool = Mutex<Vec<((Policy, Timeouts, bool), Arc<Client>)>>;
 type SharedAgentPool = Mutex<Vec<(Policy, ureq::Agent)>>;
+type SharedProxyAgentPool = Mutex<Vec<((Policy, String), ureq::Agent)>>;
 
 static SHARED_CLIENTS: OnceLock<SharedClientPool> = OnceLock::new();
 static SHARED_AGENTS: OnceLock<SharedAgentPool> = OnceLock::new();
+static SHARED_PROXY_AGENTS: OnceLock<SharedProxyAgentPool> = OnceLock::new();
 
-fn build_agent(t: Timeouts) -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
+fn base_config_builder(t: Timeouts) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
-        .proxy(None)
         .user_agent(USER_AGENT)
         .no_delay(true)
         // WebDAV's `PROPFIND` and `MKCOL` are extension methods; without this
@@ -432,7 +617,10 @@ fn build_agent(t: Timeouts) -> ureq::Agent {
         .timeout_send_body(Some(t.response))
         .timeout_recv_response(Some(t.response))
         .timeout_recv_body(Some(t.body))
-        .build();
+}
+
+fn build_agent(t: Timeouts) -> ureq::Agent {
+    let config = base_config_builder(t).proxy(None).build();
     let cache = global_dns_cache();
     let resolver = SmartResolver::new(Arc::clone(&cache));
     let tcp = ().chain(HappyEyeballsTcpConnector::new(cache));
@@ -441,6 +629,13 @@ fn build_agent(t: Timeouts) -> ureq::Agent {
     #[cfg(not(feature = "tls"))]
     let connector = tcp;
     ureq::Agent::with_parts(config, connector, resolver)
+}
+
+fn build_proxy_agent(t: Timeouts, proxy_url: &str) -> Result<ureq::Agent, Error> {
+    let proxy = ureq::Proxy::new(proxy_url.trim())
+        .map_err(|e| Error::Connect(format!("invalid proxy URL: {e}")))?;
+    let config = base_config_builder(t).proxy(Some(proxy)).build();
+    Ok(ureq::Agent::new_with_config(config))
 }
 
 fn shared_agent(policy: &Policy, default_timeouts: Timeouts) -> ureq::Agent {
@@ -460,10 +655,39 @@ fn shared_agent(policy: &Policy, default_timeouts: Timeouts) -> ureq::Agent {
     agent
 }
 
+fn shared_proxy_agent(
+    policy: &Policy,
+    default_timeouts: Timeouts,
+    proxy_url: &str,
+) -> Result<ureq::Agent, Error> {
+    let pool = SHARED_PROXY_AGENTS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard
+        .iter()
+        .position(|((p, u), _)| p == policy && u == proxy_url)
+    {
+        let entry = guard.remove(pos);
+        let agent = entry.1.clone();
+        guard.push(entry);
+        return Ok(agent);
+    }
+    let agent = build_proxy_agent(default_timeouts, proxy_url)?;
+    if guard.len() >= SHARED_CLIENT_POOL_CAPACITY {
+        guard.remove(0);
+    }
+    guard.push(((policy.clone(), proxy_url.to_string()), agent.clone()));
+    Ok(agent)
+}
+
 pub struct Client {
     agent: ureq::Agent,
     policy: Policy,
     timeouts: Timeouts,
+    /// Whether this client targets external services (Z-Library, OPDS, etc.)
+    /// so it respects `ProxyScope::ExternalOnly` as well as `ProxyScope::All`.
+    external: bool,
+    /// Optional per-client proxy override (used by `test_proxy_connectivity` and tests).
+    proxy_override: Option<ProxyConfig>,
     /// The scheme the last challenged origin asked for (Digest with its
     /// nonce count), so later requests authenticate without a 401 first.
     auth: Mutex<Option<(Url, AuthState)>>,
@@ -490,8 +714,22 @@ impl Client {
             agent: build_agent(t),
             policy,
             timeouts: t,
+            external: false,
+            proxy_override: None,
             auth: Mutex::new(None),
         }
+    }
+
+    /// Mark whether this client talks to external services (respects `ProxyScope::ExternalOnly`).
+    pub fn with_external(mut self, external: bool) -> Self {
+        self.external = external;
+        self
+    }
+
+    /// Override the proxy configuration for this client only.
+    pub fn with_proxy(mut self, proxy: ProxyConfig) -> Self {
+        self.proxy_override = Some(proxy);
+        self
     }
 
     /// Return a pooled [`Client`] for `(policy, t)`, creating one if needed.
@@ -501,11 +739,21 @@ impl Client {
     /// share the same underlying `ureq::Agent` connection pool and TLS session
     /// cache while applying per-request timeouts on each call.
     pub fn shared(policy: Policy, t: Timeouts) -> Arc<Client> {
+        Self::shared_with_external(policy, t, false)
+    }
+
+    /// Return a pooled [`Client`] marked as external (respects both
+    /// `ProxyScope::ExternalOnly` and `ProxyScope::All`).
+    pub fn shared_external(policy: Policy, t: Timeouts) -> Arc<Client> {
+        Self::shared_with_external(policy, t, true)
+    }
+
+    fn shared_with_external(policy: Policy, t: Timeouts, external: bool) -> Arc<Client> {
         let pool = SHARED_CLIENTS.get_or_init(|| Mutex::new(Vec::new()));
         let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard
             .iter()
-            .position(|((p, timeouts), _)| *p == policy && *timeouts == t)
+            .position(|((p, timeouts, ext), _)| *p == policy && *timeouts == t && *ext == external)
         {
             let entry = guard.remove(pos);
             let client = Arc::clone(&entry.1);
@@ -517,13 +765,36 @@ impl Client {
             agent,
             policy: policy.clone(),
             timeouts: t,
+            external,
+            proxy_override: None,
             auth: Mutex::new(None),
         });
         if guard.len() >= SHARED_CLIENT_POOL_CAPACITY {
             guard.remove(0);
         }
-        guard.push(((policy, t), Arc::clone(&client)));
+        guard.push(((policy, t, external), Arc::clone(&client)));
         client
+    }
+
+    fn agent_for(&self, url: &Url) -> Result<ureq::Agent, Error> {
+        if is_lan_or_loopback_host(url.host()) {
+            return Ok(self.agent.clone());
+        }
+        let cfg = match &self.proxy_override {
+            Some(c) => c.clone(),
+            None => global_proxy(),
+        };
+        if !cfg.enabled || cfg.url.trim().is_empty() {
+            return Ok(self.agent.clone());
+        }
+        if cfg.scope == ProxyScope::ExternalOnly && !self.external {
+            return Ok(self.agent.clone());
+        }
+        if self.proxy_override.is_some() {
+            build_proxy_agent(self.timeouts, &cfg.url)
+        } else {
+            shared_proxy_agent(&self.policy, self.timeouts, &cfg.url)
+        }
     }
 
     pub fn policy(&self) -> &Policy {
@@ -570,6 +841,38 @@ impl Client {
             headers,
             body,
         })
+    }
+
+    /// Stream a fixed-length signed PUT without following redirects.
+    pub(crate) fn put_file(&self, url: &Url, file: std::fs::File, size: u64) -> Result<(), Error> {
+        if !self.policy.allows(url) {
+            return Err(Error::NotAllowed(url.host_port()));
+        }
+        #[cfg(not(feature = "tls"))]
+        if url.https() {
+            return Err(Error::NoTls);
+        }
+        let agent = self.agent_for(url)?;
+        let mut resp = agent
+            .put(url.to_string())
+            .header("content-length", size.to_string())
+            .header("content-type", "application/octet-stream")
+            .config()
+            .timeout_resolve(Some(self.timeouts.connect))
+            .timeout_connect(Some(self.timeouts.connect))
+            .timeout_send_request(Some(self.timeouts.response))
+            .timeout_send_body(Some(self.timeouts.response))
+            .timeout_recv_response(Some(self.timeouts.response))
+            .timeout_recv_body(Some(self.timeouts.body))
+            .build()
+            .send(ureq::SendBody::from_reader(&mut file.take(size)))
+            .map_err(from_ureq)?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(Error::Status(status, String::new()));
+        }
+        read_body(&mut resp, 8192)?;
+        Ok(())
     }
 
     /// Stream a `GET` into `out`: at most `limit` bytes, checking `cancel`
@@ -757,13 +1060,14 @@ impl Client {
         if let Some(a) = authorization {
             b = b.header("authorization", a);
         }
+        let agent = self.agent_for(url)?;
         let t = self.timeouts;
         let result = match &req.body {
             Some(body) => {
                 let r = b
                     .body(body.clone())
                     .map_err(|e| Error::Other(e.to_string()))?;
-                r.with_agent(&self.agent)
+                r.with_agent(&agent)
                     .configure()
                     .timeout_resolve(Some(t.connect))
                     .timeout_connect(Some(t.connect))
@@ -775,7 +1079,7 @@ impl Client {
             }
             None => {
                 let r = b.body(()).map_err(|e| Error::Other(e.to_string()))?;
-                r.with_agent(&self.agent)
+                r.with_agent(&agent)
                     .configure()
                     .timeout_resolve(Some(t.connect))
                     .timeout_connect(Some(t.connect))
@@ -1218,5 +1522,262 @@ mod tests {
                 "{non_retryable:?}"
             );
         }
+    }
+
+    #[test]
+    fn proxy_config_validation_covers_valid_and_invalid_urls() {
+        // Disabled config always passes validation even with empty URL.
+        assert!(ProxyConfig::default().validate().is_ok());
+
+        for valid in [
+            "http://127.0.0.1:7890",
+            "https://proxy.example.com:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://user:pass@127.0.0.1:1080",
+            "http://alice:secret@proxy.example.org:8080",
+            "socks5://[::1]:1080",
+        ] {
+            let cfg = ProxyConfig {
+                enabled: true,
+                url: valid.to_string(),
+                scope: ProxyScope::ExternalOnly,
+            };
+            assert!(cfg.validate().is_ok(), "expected valid: {valid}");
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "127.0.0.1:7890",
+            "ftp://127.0.0.1:21",
+            "socks4://127.0.0.1:1080",
+            "http://",
+            "http://:8080",
+            "http://127.0.0.1:",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:notaport",
+        ] {
+            let cfg = ProxyConfig {
+                enabled: true,
+                url: invalid.to_string(),
+                scope: ProxyScope::All,
+            };
+            assert!(cfg.validate().is_err(), "expected invalid: {invalid}");
+        }
+    }
+
+    #[test]
+    fn lan_and_loopback_hosts_bypass_proxy() {
+        for bypass in [
+            "localhost",
+            "LOCALHOST",
+            "printer.local",
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "[::1]",
+            "10.0.0.1",
+            "192.168.1.1",
+            "172.16.0.5",
+            "172.31.255.254",
+        ] {
+            assert!(
+                is_lan_or_loopback_host(bypass),
+                "expected LAN/loopback bypass for {bypass}"
+            );
+        }
+
+        for external in [
+            "example.com",
+            "1.1.1.1",
+            "8.8.8.8",
+            "172.32.0.1",
+            "11.0.0.1",
+        ] {
+            assert!(
+                !is_lan_or_loopback_host(external),
+                "expected external host for {external}"
+            );
+        }
+
+        // Live test: even with ProxyScope::All pointing at an unreachable proxy,
+        // a loopback target succeeds directly.
+        let srv = Server::start(|_| Reply::text(200, "direct-ok"));
+        let client = Client::new(Policy::open(), Timeouts::quick(Duration::from_secs(3)))
+            .with_external(true)
+            .with_proxy(ProxyConfig {
+                enabled: true,
+                url: "http://127.0.0.1:1".into(),
+                scope: ProxyScope::All,
+            });
+        let resp = client.send(&Request::get(srv.url("/ok")), 1024).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text(), "direct-ok");
+    }
+
+    #[test]
+    fn http_proxy_routes_external_request_and_connectivity_probe() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let saw_request_line = Arc::new(Mutex::new(String::new()));
+        let saw_clone = Arc::clone(&saw_request_line);
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first_line = String::new();
+                reader.read_line(&mut first_line).unwrap();
+                *saw_clone.lock().unwrap() = first_line.trim().to_string();
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap();
+                    if n == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if first_line.starts_with("CONNECT ") {
+                    stream
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .unwrap();
+                    // Read the tunneled HTTP request.
+                    let mut inner_line = String::new();
+                    reader.read_line(&mut inner_line).unwrap();
+                    loop {
+                        let mut line = String::new();
+                        let n = reader.read_line(&mut line).unwrap();
+                        if n == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                }
+                let resp =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nproxied-ok";
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let cfg = ProxyConfig {
+            enabled: true,
+            url: format!("http://{proxy_addr}"),
+            scope: ProxyScope::ExternalOnly,
+        };
+        let client = Client::new(Policy::open(), Timeouts::quick(Duration::from_secs(5)))
+            .with_external(true)
+            .with_proxy(cfg.clone());
+        let target = Url::parse("http://example.test/proxied").unwrap();
+        let resp = client.send(&Request::get(target), 1024).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text(), "proxied-ok");
+        {
+            let line = saw_request_line.lock().unwrap();
+            assert!(
+                line.starts_with("GET http://example.test/proxied ")
+                    || line.starts_with("CONNECT example.test:80 "),
+                "unexpected proxy request line: {line}"
+            );
+        }
+
+        // test_proxy_connectivity against the same mock HTTP proxy.
+        let ms = test_proxy_connectivity(&cfg, Some("http://example.test/health")).unwrap();
+        assert!(ms >= 1);
+
+        handle.join().unwrap();
+
+        // Unreachable proxy must fail connectivity check.
+        let bad_cfg = ProxyConfig {
+            enabled: true,
+            url: "http://127.0.0.1:1".into(),
+            scope: ProxyScope::All,
+        };
+        assert!(test_proxy_connectivity(&bad_cfg, Some("http://example.test/health")).is_err());
+    }
+
+    #[test]
+    fn socks5_proxy_routes_external_request_to_target() {
+        use std::net::{TcpListener, TcpStream};
+
+        let target_srv = Server::start(|req| {
+            assert_eq!(req.path, "/socks-ok");
+            Reply::text(200, "via-socks5")
+        });
+        let target_addr = target_srv.url("/").host_port();
+
+        let socks_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut client_stream, _) = socks_listener.accept().unwrap();
+            // 1. Greeting: VER(5), NMETHODS(>=1), METHODS...
+            let mut hdr = [0u8; 2];
+            client_stream.read_exact(&mut hdr).unwrap();
+            assert_eq!(hdr[0], 0x05);
+            let mut methods = vec![0u8; hdr[1] as usize];
+            client_stream.read_exact(&mut methods).unwrap();
+            assert!(methods.contains(&0x00));
+            // Reply: VER(5), NO AUTH(0)
+            client_stream.write_all(&[0x05, 0x00]).unwrap();
+
+            // 2. CONNECT request: VER(5), CMD(1), RSV(0), ATYP
+            let mut req_hdr = [0u8; 4];
+            client_stream.read_exact(&mut req_hdr).unwrap();
+            assert_eq!(req_hdr[0], 0x05);
+            assert_eq!(req_hdr[1], 0x01);
+            match req_hdr[3] {
+                0x01 => {
+                    let mut addr = [0u8; 4];
+                    client_stream.read_exact(&mut addr).unwrap();
+                }
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    client_stream.read_exact(&mut len).unwrap();
+                    let mut domain = vec![0u8; len[0] as usize];
+                    client_stream.read_exact(&mut domain).unwrap();
+                }
+                0x04 => {
+                    let mut addr = [0u8; 16];
+                    client_stream.read_exact(&mut addr).unwrap();
+                }
+                other => panic!("unexpected SOCKS5 ATYP {other}"),
+            }
+            let mut port = [0u8; 2];
+            client_stream.read_exact(&mut port).unwrap();
+
+            // Connect to the loopback HTTP target server.
+            let mut upstream = TcpStream::connect(&target_addr).unwrap();
+            // Reply: succeeded, bound 127.0.0.1:0
+            client_stream
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .unwrap();
+
+            // Relay bidirectionally.
+            let mut c_read = client_stream.try_clone().unwrap();
+            let mut u_write = upstream.try_clone().unwrap();
+            let t1 = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut c_read, &mut u_write);
+                let _ = u_write.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut upstream, &mut client_stream);
+            let _ = client_stream.shutdown(std::net::Shutdown::Write);
+            let _ = t1.join();
+        });
+
+        let cfg = ProxyConfig {
+            enabled: true,
+            url: format!("socks5h://{socks_addr}"),
+            scope: ProxyScope::ExternalOnly,
+        };
+        let client = Client::new(Policy::open(), Timeouts::quick(Duration::from_secs(5)))
+            .with_external(true)
+            .with_proxy(cfg);
+        let url = Url::parse("http://example.test/socks-ok").unwrap();
+        let resp = client.send(&Request::get(url), 1024).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text(), "via-socks5");
+
+        handle.join().unwrap();
     }
 }

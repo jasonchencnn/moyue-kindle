@@ -26,6 +26,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -87,7 +88,17 @@ pub struct Face {
 /// there.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Family {
+    /// The family name FreeType reads; the engine and saved preferences use it.
     pub name: String,
+    /// A Chinese-friendly name for the UI: the font's own Chinese `name`
+    /// record when it has one, else a known Chinese alias, else a tidied
+    /// form of `name`. Never used to load or save a font.
+    #[serde(default)]
+    pub display_name: String,
+    /// Script group, computed once when the folder is scanned and kept in the
+    /// list cache so the font menu does not re-probe `cmap` on every open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<FontScript>,
     pub faces: [Option<Face>; 4],
 }
 
@@ -135,6 +146,8 @@ pub struct Scanned {
     pub mtime: i64,
     pub family: String,
     pub style: String,
+    /// Chinese name read from the file's SFNT `name` table, if it has one.
+    pub display_name: Option<String>,
 }
 
 /// The slot a style name stands for: Plato's names first, then common
@@ -179,6 +192,7 @@ pub fn group(files: Vec<Scanned>) -> Vec<Family> {
     let mut out = Vec::new();
     for (name, mut files) in by_name {
         files.sort_by(|a, b| a.path.cmp(&b.path));
+        let display = files.iter().find_map(|file| file.display_name.clone());
         let mut faces: [Option<(usize, Face)>; 4] = Default::default();
         let single = files.len() == 1;
         for f in files {
@@ -206,10 +220,26 @@ pub fn group(files: Vec<Scanned>) -> Vec<Family> {
         }
         let faces = faces.map(|f| f.map(|(_, f)| f));
         if faces[0].is_some() {
-            out.push(Family { name, faces });
+            let display_name = display.unwrap_or_else(|| chinese_display_name(&name, None));
+            out.push(Family {
+                name,
+                display_name,
+                script: None,
+                faces,
+            });
         }
     }
     out
+}
+
+/// Tell the typeset panel the Chinese names of the families just scanned.
+fn register_display_names(families: &[Family]) {
+    for family in families {
+        aristotle_ui::screens::typeset::register_font_display_name(
+            &family.name,
+            &family.display_name,
+        );
+    }
 }
 
 /// Whether `path` looks like a font file (`.ttf`, `.otf`, `.ttc`).
@@ -355,13 +385,25 @@ pub struct DiscoveredFont {
     pub status: FontEffectStatus,
 }
 
-/// Face names currently registered in crengine's process-wide font manager.
+/// Face names currently registered in the active layout engine's font manager.
 pub fn registered_crengine_faces() -> Vec<String> {
     #[cfg(feature = "crengine")]
     {
         aristotle_render::crengine::registered_faces()
     }
-    #[cfg(not(feature = "crengine"))]
+    #[cfg(all(feature = "moyue-engine", not(feature = "crengine")))]
+    {
+        let mut names = std::collections::BTreeSet::new();
+        for dir in [
+            DEFAULT_DIR,
+            aristotle_render::moyue::KINDLE_SYSTEM_FONTS,
+            "/mnt/us/extensions/aristotle/fonts",
+        ] {
+            names.extend(aristotle_render::moyue::font_names(Path::new(dir)));
+        }
+        names.into_iter().collect()
+    }
+    #[cfg(not(any(feature = "crengine", feature = "moyue-engine")))]
     {
         Vec::new()
     }
@@ -740,15 +782,22 @@ pub fn scan(dir: &Path) -> Vec<Family> {
         let Some(family) = font.family_name().filter(|n| !n.trim().is_empty()) else {
             continue;
         };
+        let display_name = sfnt_names(&path).and_then(|names| names.chinese);
         scanned.push(Scanned {
             family: family.to_string(),
             style: font.style_name().unwrap_or("Regular").to_string(),
             size: meta.len(),
             mtime: meta.mtime(),
             path,
+            display_name,
         });
     }
-    group(scanned)
+    let mut families = group(scanned);
+    for family in &mut families {
+        family.script = Some(classify_family(family));
+    }
+    register_display_names(&families);
+    families
 }
 
 /// The cached list: the folder's mtime and file names it was made from.
@@ -775,29 +824,58 @@ fn folder_key(dir: &Path) -> Option<u64> {
 /// The families in `dir`, from the cache in `data_dir` when the folder has
 /// not changed. An absent folder has none.
 pub fn families(data_dir: &Path, dir: &Path) -> Vec<Family> {
+    cached_families(data_dir, dir, LIST_FILE)
+}
+
+fn cached_families(data_dir: &Path, dir: &Path, cache_name: &str) -> Vec<Family> {
     let Some(key) = folder_key(dir) else {
         return Vec::new();
     };
-    let path = data_dir.join(LIST_FILE);
-    if let Some(cached) = std::fs::read(&path)
+    let path = data_dir.join(cache_name);
+    if let Some(mut cached) = std::fs::read(&path)
         .ok()
         .and_then(|d| serde_json::from_slice::<List>(&d).ok())
         .filter(|l| l.dir == dir && l.key == key)
     {
+        // Lists written before `display_name` existed get their Chinese names
+        // now, then the cache is saved again so the next open is free.
+        let mut changed = false;
+        for family in &mut cached.families {
+            if family.display_name.is_empty() {
+                let names = family.faces[0]
+                    .as_ref()
+                    .and_then(|face| sfnt_names(&face.path));
+                family.display_name = chinese_display_name(&family.name, names.as_ref());
+                changed = true;
+            }
+            if family.script.is_none() && family.faces[0].is_some() {
+                family.script = Some(classify_family(family));
+                changed = true;
+            }
+        }
+        if changed {
+            save_list(&path, &cached);
+        }
+        register_display_names(&cached.families);
         return cached.families;
     }
-    let families = scan(dir);
     let list = List {
         dir: dir.to_path_buf(),
         key,
-        families,
+        families: scan(dir),
     };
-    if let Ok(data) = serde_json::to_vec_pretty(&list) {
-        if let Err(e) = aristotle_library::index::write_atomic(&path, &data) {
+    save_list(&path, &list);
+    register_display_names(&list.families);
+    list.families
+}
+
+/// Write the family list to `path`, reporting a failed write.
+fn save_list(path: &Path, list: &List) {
+    if let Ok(data) = serde_json::to_vec_pretty(list) {
+        if let Err(e) = aristotle_library::index::write_atomic(path, &data) {
             eprintln!("aristotle: can't save the font list: {e}");
         }
     }
-    list.families
 }
 
 /// A file-name-safe form of a family name.
@@ -870,7 +948,8 @@ fn resolve(data_dir: &Path, dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// Script group a reading font belongs to (Chinese/CJK vs Western/Latin).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FontScript {
     /// Chinese / Japanese / Korean body font.
     Cjk,
@@ -926,6 +1005,12 @@ const KNOWN_LATIN_PATTERNS: &[&str] = &[
     "corbel",
     "segoe",
     "roboto",
+    "noto sans",
+    "noto serif",
+    "noto mono",
+    "source sans",
+    "source serif",
+    "source code",
     "open sans",
     "lato",
     "montserrat",
@@ -1185,72 +1270,653 @@ pub fn classify_font_name_known(name: &str) -> Option<FontScript> {
     None
 }
 
-/// Inspect a TTF/OTF/TTC font file's SFNT `OS/2` table to determine whether it
-/// declares CJK Unicode or codepage coverage.
+/// Names read from a font file's SFNT `name` table.
 ///
-/// Reads only the table directory and the 86-byte `OS/2` header, so it stays
-/// fast even on large 20+ MiB CJK fonts.
-fn sfnt_declares_cjk(path: &Path) -> Option<bool> {
-    use std::io::{Read, Seek, SeekFrom};
+/// `family` is the typographic family (`nameID=16`) when present, else the
+/// font family (`nameID=1`), in the preferred Western record. `chinese` is a
+/// Simplified or Traditional Chinese record of either ID, if the font carries
+/// one. A face inside a TTC contributes its records like a standalone font.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SfntNames {
+    /// The family name the file declares, preferring `nameID=16` over `nameID=1`.
+    pub family: Option<String>,
+    /// The Chinese display name, preferring zh-CN over zh-TW and Mac Chinese.
+    pub chinese: Option<String>,
+}
 
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut header = [0u8; 16];
-    file.read_exact(&mut header).ok()?;
+/// Common English package and family names of Chinese fonts, and the standard
+/// Chinese name the reader shows for them. Used only when the font file has no
+/// Chinese `name` record of its own. Keys are normalized by
+/// [`normalize_family_name`]; a family whose normalized name starts with a key
+/// (on a word boundary) takes the value, the longest key winning.
+const CHINESE_FAMILY_NAMES: &[(&str, &str)] = &[
+    ("source han sans cn", "思源黑体"),
+    ("source han sans sc", "思源黑体"),
+    ("source han sans tw", "思源黑体（繁体）"),
+    ("source han sans hk", "思源黑体（繁体）"),
+    ("source han serif cn", "思源宋体"),
+    ("source han serif sc", "思源宋体"),
+    ("source han serif tw", "思源宋体（繁体）"),
+    ("source han serif hk", "思源宋体（繁体）"),
+    ("noto sans cjk sc", "思源黑体"),
+    ("noto sans cjk tc", "思源黑体（繁体）"),
+    ("noto sans cjk hk", "思源黑体（繁体）"),
+    ("noto serif cjk sc", "思源宋体"),
+    ("noto serif cjk tc", "思源宋体（繁体）"),
+    ("noto serif cjk hk", "思源宋体（繁体）"),
+    ("noto sans sc", "思源黑体"),
+    ("noto sans tc", "思源黑体（繁体）"),
+    ("noto sans hk", "思源黑体（繁体）"),
+    ("noto serif sc", "思源宋体"),
+    ("noto serif tc", "思源宋体（繁体）"),
+    ("noto serif hk", "思源宋体（繁体）"),
+    ("lxgw marker gothic", "霞鹜漫黑"),
+    ("lxgw wenkai", "霞鹜文楷"),
+    ("wenkai", "霞鹜文楷"),
+    ("zhuque fangsong", "朱雀仿宋"),
+    ("kinghwa oldsong", "京华老宋体"),
+    ("sarasa gothic sc", "更纱黑体"),
+    ("sarasa gothic tc", "更纱黑体（繁体）"),
+    ("sarasa gothic", "更纱黑体"),
+    ("smiley sans", "得意黑"),
+    ("wenquanyi zen hei", "文泉驿正黑"),
+    ("wenquanyi micro hei", "文泉驿微米黑"),
+    ("alibaba puhuiti", "阿里巴巴普惠体"),
+    ("alibaba sans", "阿里巴巴普惠体"),
+    ("misans", "小米兰亭"),
+    ("harmonyos sans sc", "鸿蒙黑体"),
+    ("harmonyos sans tc", "鸿蒙黑体（繁体）"),
+    ("harmonyos sans", "鸿蒙黑体"),
+    ("fzshusong", "方正书宋"),
+    ("fz fangsong", "方正仿宋"),
+    ("fzfangsong", "方正仿宋"),
+    ("fzkaiti", "方正楷体"),
+    ("fzhei", "方正黑体"),
+    ("fzsong", "方正宋体"),
+    ("fzyasong", "方正雅宋"),
+    ("hyqihei", "汉仪旗黑"),
+    ("pingfang sc", "苹方"),
+    ("pingfang tc", "苹方（繁体）"),
+    ("pingfang", "苹方"),
+    ("stsong", "华文宋体"),
+    ("stkaiti", "华文楷体"),
+    ("stfangsong", "华文仿宋"),
+    ("stheiti", "华文黑体"),
+    ("nsimsun", "新宋体"),
+    ("simsun", "宋体"),
+    ("simhei", "黑体"),
+    ("simkai", "楷体"),
+    ("simfang", "仿宋"),
+    ("kaiti", "楷体"),
+    ("fangsong", "仿宋"),
+    ("songti", "宋体"),
+    ("heiti", "黑体"),
+    ("microsoft yahei", "微软雅黑"),
+    ("microsoft jhenghei", "微软正黑体"),
+    ("dengxian", "等线"),
+];
 
-    let sfnt_offset: u64 = if &header[0..4] == b"ttcf" {
-        let num_fonts = u32::from_be_bytes(header[8..12].try_into().ok()?);
-        if num_fonts == 0 {
-            return None;
+/// A record of the SFNT `name` table, already decoded.
+#[derive(Clone, Debug)]
+struct LocalizedName {
+    /// `0` for the typographic family (`nameID=16`), `1` for the family (`nameID=1`).
+    kind: u8,
+    platform: u16,
+    language: u16,
+    value: String,
+}
+
+impl LocalizedName {
+    /// 0: Simplified Chinese, 1: Traditional Chinese, 2: Mac Simplified
+    /// Chinese, `None`: not a Chinese record.
+    fn chinese_rank(&self) -> Option<u8> {
+        if self.platform == 1 && self.language == 33 {
+            return Some(2);
         }
-        u32::from_be_bytes(header[12..16].try_into().ok()?) as u64
-    } else {
-        0
-    };
+        match self.language {
+            0x0804 => Some(0),
+            0x0404 | 0x0C04 | 0x1004 | 0x1404 => Some(1),
+            _ => None,
+        }
+    }
 
-    file.seek(SeekFrom::Start(sfnt_offset)).ok()?;
-    let mut table_dir_hdr = [0u8; 12];
-    file.read_exact(&mut table_dir_hdr).ok()?;
-    let sfnt_tag = &table_dir_hdr[0..4];
-    if sfnt_tag != [0x00, 0x01, 0x00, 0x00] && sfnt_tag != b"OTTO" && sfnt_tag != b"true" {
+    /// A Western family name beats a localized one for `SfntNames::family`;
+    /// Windows English (`0x0409`) beats every other record.
+    fn western_rank(&self) -> (u8, u8) {
+        let language = if self.language == 0x0409 || self.language == 0 {
+            0
+        } else if self.platform == 3 {
+            1
+        } else {
+            2
+        };
+        (language, self.platform as u8)
+    }
+}
+
+impl SfntNames {
+    fn from_records(records: Vec<LocalizedName>) -> Option<Self> {
+        let chinese = records
+            .iter()
+            .filter_map(|record| record.chinese_rank().map(|rank| (rank, record)))
+            .min_by_key(|(rank, record)| (*rank, record.kind))
+            .map(|(_, record)| record.value.clone());
+        let family = records
+            .iter()
+            .min_by_key(|record| {
+                let (language, platform) = record.western_rank();
+                (record.kind, language, platform)
+            })
+            .map(|record| record.value.clone());
+        (chinese.is_some() || family.is_some()).then_some(Self { family, chinese })
+    }
+}
+
+/// Read the Chinese and family names of a TTF, OTF or TTC file with a small
+/// pure-Rust SFNT parser.
+///
+/// The whole collection is inspected, so a Chinese face in a TTC is found even
+/// when face 0 is not Chinese. Returns `None` for a file that is not SFNT or
+/// has no usable `name` table.
+pub fn sfnt_names(path: &Path) -> Option<SfntNames> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let faces = sfnt_face_offsets(&mut file, len)?;
+    let mut records = Vec::new();
+    for face in faces {
+        let Some(tables) = sfnt_table_directory(&mut file, face, len) else {
+            continue;
+        };
+        let Some(table) = tables.iter().find(|table| &table.tag == b"name") else {
+            continue;
+        };
+        let Some(data) = read_sfnt_table(&mut file, table, len, NAME_TABLE_MAX) else {
+            continue;
+        };
+        records.extend(parse_name_table(&data));
+    }
+    SfntNames::from_records(records)
+}
+
+/// A Chinese-friendly display name for `family`.
+///
+/// The font's own Chinese `name` record wins; then a known English package
+/// name is mapped to its standard Chinese name; otherwise the English name is
+/// tidied (underscores and hyphens become spaces) rather than translated.
+fn chinese_display_name(family: &str, names: Option<&SfntNames>) -> String {
+    if let Some(chinese) = names.and_then(|names| names.chinese.as_deref()) {
+        let chinese = chinese.trim();
+        if !chinese.is_empty() {
+            return chinese.to_owned();
+        }
+    }
+    if let Some(chinese) = mapped_chinese_name(family) {
+        return chinese.to_owned();
+    }
+    tidy_family_name(family)
+}
+
+/// Normalize a family name for the alias table: lowercase, with underscores,
+/// hyphens and runs of whitespace folded to one space.
+fn normalize_family_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_whitespace() || c == '_' || c == '-' {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// The standard Chinese name for a known English family name, longest match
+/// on a word boundary first.
+fn mapped_chinese_name(family: &str) -> Option<&'static str> {
+    let normalized = normalize_family_name(family);
+    if normalized.is_empty() {
         return None;
     }
-    let num_tables = u16::from_be_bytes(table_dir_hdr[4..6].try_into().ok()?) as usize;
-    let mut os2_offset_len: Option<(u64, u32)> = None;
-    let mut rec = [0u8; 16];
-    for _ in 0..num_tables.min(128) {
-        file.read_exact(&mut rec).ok()?;
-        if &rec[0..4] == b"OS/2" {
-            let offset = u32::from_be_bytes(rec[8..12].try_into().ok()?) as u64;
-            let length = u32::from_be_bytes(rec[12..16].try_into().ok()?);
-            os2_offset_len = Some((offset, length));
+    let mut best: Option<(&'static str, &'static str)> = None;
+    for &(key, chinese) in CHINESE_FAMILY_NAMES {
+        let matches = normalized == key
+            || normalized
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with(' '));
+        if matches && best.is_none_or(|(best, _)| key.len() > best.len()) {
+            best = Some((key, chinese));
+        }
+    }
+    best.map(|(_, chinese)| chinese)
+}
+
+/// A tidy fallback for a family without a Chinese name: separators become
+/// spaces. Latin names are already readable, so they are otherwise unchanged.
+fn tidy_family_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut space = false;
+    for c in name.chars() {
+        let c = if c == '_' || c == '-' { ' ' } else { c };
+        if c.is_whitespace() {
+            space = !out.is_empty();
+        } else {
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        name.trim().to_owned()
+    } else {
+        out
+    }
+}
+
+/// Largest `name` table read: enough for every real font, and a hard bound on
+/// a malformed file.
+const NAME_TABLE_MAX: u64 = 4 * 1024 * 1024;
+/// Largest `cmap` table read by the coverage probe.
+const CMAP_TABLE_MAX: u64 = 8 * 1024 * 1024;
+
+/// A table record of one SFNT face directory.
+#[derive(Clone, Copy, Debug)]
+struct SfntTable {
+    tag: [u8; 4],
+    offset: u64,
+    length: u32,
+}
+
+impl SfntTable {
+    fn in_bounds(self, len: u64) -> bool {
+        self.offset
+            .checked_add(u64::from(self.length))
+            .is_some_and(|end| end <= len)
+    }
+}
+
+fn be_u16(data: &[u8], at: usize) -> Option<u16> {
+    let bytes = data.get(at..at + 2)?;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn be_u32(data: &[u8], at: usize) -> Option<u32> {
+    let bytes = data.get(at..at + 4)?;
+    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Byte offsets of the SFNT table directories in a font file: offset 0 for a
+/// standalone TTF/OTF, one offset per face for a TTC.
+fn sfnt_face_offsets(file: &mut std::fs::File, len: u64) -> Option<Vec<u64>> {
+    if len < 12 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != b"ttcf" {
+        return Some(vec![0]);
+    }
+    let count = u32::from_be_bytes(header[8..12].try_into().ok()?);
+    if count == 0 || count > 4096 || 12 + u64::from(count) * 4 > len {
+        return None;
+    }
+    let mut raw = vec![0u8; count as usize * 4];
+    file.read_exact(&mut raw).ok()?;
+    let offsets: Vec<u64> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_be_bytes(*bytes) as u64)
+        .collect();
+    offsets
+        .iter()
+        .all(|offset| offset.checked_add(12).is_some_and(|end| end <= len))
+        .then_some(offsets)
+}
+
+/// Read one face's table directory at `face`.
+fn sfnt_table_directory(file: &mut std::fs::File, face: u64, len: u64) -> Option<Vec<SfntTable>> {
+    let header_end = face.checked_add(12)?;
+    if header_end > len {
+        return None;
+    }
+    file.seek(SeekFrom::Start(face)).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    if header[0..4] != [0x00, 0x01, 0x00, 0x00]
+        && header[0..4] != *b"OTTO"
+        && header[0..4] != *b"true"
+    {
+        return None;
+    }
+    let count = usize::from(u16::from_be_bytes([header[4], header[5]]));
+    if count == 0 || count > 4096 {
+        return None;
+    }
+    let records_end = header_end.checked_add(count as u64 * 16)?;
+    if records_end > len {
+        return None;
+    }
+    let mut raw = vec![0u8; count * 16];
+    file.read_exact(&mut raw).ok()?;
+    let tables = raw
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .filter_map(|record| {
+            Some(SfntTable {
+                tag: record[0..4].try_into().ok()?,
+                offset: u64::from(be_u32(record, 8)?),
+                length: be_u32(record, 12)?,
+            })
+        })
+        .collect();
+    Some(tables)
+}
+
+/// Read a table, capped at `max` bytes and refusing one past the file.
+///
+/// The cap keeps a malformed table from allocating unbounded memory; callers
+/// that only need a fixed header (the 86-byte `OS/2` fields) get the prefix,
+/// while parsers that need the whole table reject a truncated one.
+fn read_sfnt_table(
+    file: &mut std::fs::File,
+    table: &SfntTable,
+    len: u64,
+    max: u64,
+) -> Option<Vec<u8>> {
+    if table.length == 0 || !table.in_bounds(len) {
+        return None;
+    }
+    let size = usize::try_from(u64::from(table.length).min(max)).ok()?;
+    let mut data = vec![0u8; size];
+    file.seek(SeekFrom::Start(table.offset)).ok()?;
+    file.read_exact(&mut data).ok()?;
+    Some(data)
+}
+
+/// Parse a `name` table (format 0 and 1) into its family records.
+fn parse_name_table(data: &[u8]) -> Vec<LocalizedName> {
+    let Some(count) = be_u16(data, 2).map(usize::from) else {
+        return Vec::new();
+    };
+    let Some(storage) = be_u16(data, 4).map(usize::from) else {
+        return Vec::new();
+    };
+    if count == 0 || 6 + count * 12 > data.len() {
+        return Vec::new();
+    }
+    let mut records = Vec::new();
+    for index in 0..count {
+        let at = 6 + index * 12;
+        let (Some(platform), Some(encoding), Some(language), Some(name_id)) = (
+            be_u16(data, at),
+            be_u16(data, at + 2),
+            be_u16(data, at + 4),
+            be_u16(data, at + 6),
+        ) else {
+            continue;
+        };
+        let (Some(length), Some(offset)) = (
+            be_u16(data, at + 8).map(usize::from),
+            be_u16(data, at + 10).map(usize::from),
+        ) else {
+            continue;
+        };
+        let kind = match name_id {
+            16 => 0,
+            1 => 1,
+            _ => continue,
+        };
+        let Some(start) = storage.checked_add(offset) else {
+            continue;
+        };
+        let Some(end) = start.checked_add(length) else {
+            continue;
+        };
+        let Some(bytes) = data.get(start..end) else {
+            continue;
+        };
+        let Some(value) = decode_name(platform, encoding, language, bytes) else {
+            continue;
+        };
+        records.push(LocalizedName {
+            kind,
+            platform,
+            language,
+            value,
+        });
+    }
+    records
+}
+
+/// Decode a `name` record. Windows and Unicode records are UTF-16BE; Mac
+/// Simplified Chinese records are read as UTF-16BE when that is what they
+/// hold (the legacy GB2312 encoding is left unread; such fonts almost always
+/// carry a Windows record as well).
+fn decode_name(platform: u16, encoding: u16, language: u16, bytes: &[u8]) -> Option<String> {
+    match (platform, encoding) {
+        (0, _) | (3, 0 | 1 | 10) => decode_utf16be(bytes),
+        (1, _) if language == 33 => decode_utf16be(bytes),
+        _ => None,
+    }
+}
+
+/// Decode big-endian UTF-16, rejecting unpaired surrogates, NULs and empty
+/// strings.
+fn decode_utf16be(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_be_bytes(*unit));
+    let mut text = String::with_capacity(bytes.len() / 2);
+    for unit in char::decode_utf16(units) {
+        text.push(unit.ok()?);
+    }
+    let text = text.trim_matches('\0').trim();
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+/// Whether the font files of `family` actually map at least two common
+/// Chinese codepoints to a nonzero glyph.
+fn sfnt_covers_cjk(path: &Path) -> Option<bool> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let faces = sfnt_face_offsets(&mut file, len)?;
+    let mut parsed = false;
+    for face in faces {
+        let Some(tables) = sfnt_table_directory(&mut file, face, len) else {
+            continue;
+        };
+        let Some(table) = tables.iter().find(|table| &table.tag == b"cmap") else {
+            continue;
+        };
+        let Some(data) = read_sfnt_table(&mut file, table, len, CMAP_TABLE_MAX) else {
+            continue;
+        };
+        match cmap_covers_cjk(&data) {
+            Some(true) => return Some(true),
+            Some(false) => parsed = true,
+            None => {}
+        }
+    }
+    parsed.then_some(false)
+}
+
+/// Probe a `cmap` table (Format 4 and Format 12 subtables) for common Chinese
+/// codepoints.
+fn cmap_covers_cjk(data: &[u8]) -> Option<bool> {
+    let count = be_u16(data, 2).map(usize::from)?;
+    if count == 0 || 4 + count * 8 > data.len() {
+        return None;
+    }
+    let mut parsed = false;
+    let mut seen = std::collections::BTreeSet::new();
+    for index in 0..count {
+        let at = 4 + index * 8;
+        let (Some(platform), Some(_), Some(offset)) =
+            (be_u16(data, at), be_u16(data, at + 2), be_u32(data, at + 4))
+        else {
+            continue;
+        };
+        // Mac platform cmaps use a script encoding, not Unicode codepoints.
+        if platform != 0 && platform != 3 {
+            continue;
+        }
+        let offset = offset as usize;
+        if !seen.insert(offset) {
+            continue;
+        }
+        let Some(subtable) = data.get(offset..) else {
+            continue;
+        };
+        let probe = match be_u16(subtable, 0) {
+            Some(4) => cmap_format4_covers_cjk(subtable),
+            Some(12) => cmap_format12_covers_cjk(subtable),
+            _ => None,
+        };
+        match probe {
+            Some(true) => return Some(true),
+            Some(false) => parsed = true,
+            None => {}
+        }
+    }
+    parsed.then_some(false)
+}
+
+/// The Chinese codepoints the probe looks for: 「一」「的」「中」「文」.
+const CJK_PROBES: [u16; 4] = [0x4E00, 0x7684, 0x4E2D, 0x6587];
+
+fn cmap_format4_covers_cjk(data: &[u8]) -> Option<bool> {
+    let length = be_u16(data, 2).map(usize::from)?;
+    let table = data.get(..length)?;
+    let segs_x2 = be_u16(table, 6).map(usize::from)?;
+    if segs_x2 == 0 || segs_x2 % 2 != 0 {
+        return None;
+    }
+    let segments = segs_x2 / 2;
+    let end_base = 14;
+    let start_base = end_base + segs_x2 + 2;
+    let delta_base = start_base + segs_x2;
+    let range_base = delta_base + segs_x2;
+    let glyph_base = range_base + segs_x2;
+    if glyph_base > table.len() {
+        return None;
+    }
+    let mut found = 0;
+    for code in CJK_PROBES {
+        let code = u32::from(code);
+        let mut glyph = 0u32;
+        for segment in 0..segments {
+            let end = be_u16(table, end_base + segment * 2).map(u32::from)?;
+            if end < code {
+                continue;
+            }
+            let start = be_u16(table, start_base + segment * 2).map(u32::from)?;
+            if start > code {
+                break;
+            }
+            let delta = be_u16(table, delta_base + segment * 2).map(i32::from)?;
+            let range = be_u16(table, range_base + segment * 2).map(usize::from)?;
+            if range == 0 {
+                glyph = ((code as i32 + delta) & 0xFFFF) as u32;
+            } else {
+                let position = range_base + segment * 2 + range + 2 * (code - start) as usize;
+                let raw = be_u16(table, position).map(u32::from)?;
+                glyph = if raw == 0 {
+                    0
+                } else {
+                    ((raw as i32 + delta) & 0xFFFF) as u32
+                };
+            }
             break;
         }
+        if glyph != 0 {
+            found += 1;
+        }
     }
-    let (offset, length) = os2_offset_len?;
-    if length < 58 {
+    Some(found >= 2)
+}
+
+fn cmap_format12_covers_cjk(data: &[u8]) -> Option<bool> {
+    let length = be_u32(data, 4)? as usize;
+    let table = data.get(..length)?;
+    let groups = be_u32(table, 12)? as usize;
+    if groups == 0 || 16 + groups * 12 > table.len() {
         return None;
     }
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    let read_len = (length as usize).min(86);
-    let mut os2 = [0u8; 86];
-    file.read_exact(&mut os2[..read_len]).ok()?;
+    let mut found = 0;
+    for code in CJK_PROBES {
+        let code = u32::from(code);
+        let mut glyph = 0u32;
+        for group in 0..groups {
+            let at = 16 + group * 12;
+            let (Some(start), Some(end), Some(start_glyph)) = (
+                be_u32(table, at),
+                be_u32(table, at + 4),
+                be_u32(table, at + 8),
+            ) else {
+                return None;
+            };
+            if code < start || code > end {
+                continue;
+            }
+            glyph = start_glyph.wrapping_add(code - start);
+            break;
+        }
+        if glyph != 0 {
+            found += 1;
+        }
+    }
+    Some(found >= 2)
+}
 
-    let version = u16::from_be_bytes([os2[0], os2[1]]);
-    // ulUnicodeRange2 is at byte offset 46..50:
-    // bit 27 (0x0800_0000) = CJK Unified Ideographs (U+4E00..U+9FFF)
-    let unicode_range_2 = u32::from_be_bytes([os2[46], os2[47], os2[48], os2[49]]);
-    let has_cjk_ideographs = (unicode_range_2 & (1 << 27)) != 0;
-
-    // For OS/2 version >= 1, ulCodePageRange1 is at byte offset 78..82:
-    // bit 17 = JIS/Japan, bit 18 = Chinese Simplified, bit 19 = Korean, bit 20 = Chinese Traditional
-    let has_cjk_codepage = if version >= 1 && read_len >= 82 {
-        let cp1 = u32::from_be_bytes([os2[78], os2[79], os2[80], os2[81]]);
-        (cp1 & ((1 << 17) | (1 << 18) | (1 << 19) | (1 << 20))) != 0
-    } else {
-        false
-    };
-
-    Some(has_cjk_ideographs || has_cjk_codepage)
+/// Inspect every face's SFNT `OS/2` table for a declared CJK Unicode range or
+/// codepage. TTC collections are walked face by face.
+fn sfnt_declares_cjk(path: &Path) -> Option<bool> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let faces = sfnt_face_offsets(&mut file, len)?;
+    let mut parsed = false;
+    for face in faces {
+        let Some(tables) = sfnt_table_directory(&mut file, face, len) else {
+            continue;
+        };
+        let Some(table) = tables.iter().find(|table| &table.tag == b"OS/2") else {
+            continue;
+        };
+        if !table.in_bounds(len) || table.length < 58 {
+            continue;
+        }
+        let Some(os2) = read_sfnt_table(&mut file, table, len, 86) else {
+            continue;
+        };
+        parsed = true;
+        let unicode_range_2 = be_u32(&os2, 46).unwrap_or(0);
+        let has_ideographs = (unicode_range_2 & (1 << 27)) != 0;
+        let version = be_u16(&os2, 0).unwrap_or(0);
+        let has_codepage = if version >= 1 {
+            be_u32(&os2, 78)
+                .is_some_and(|cp1| (cp1 & ((1 << 17) | (1 << 18) | (1 << 19) | (1 << 20))) != 0)
+        } else {
+            false
+        };
+        if has_ideographs || has_codepage {
+            return Some(true);
+        }
+    }
+    parsed.then_some(false)
 }
 
 /// Classify a font family name into [`FontScript::Cjk`] or [`FontScript::Latin`]
@@ -1260,14 +1926,29 @@ pub fn classify_font_name(name: &str) -> FontScript {
     classify_font_name_known(name).unwrap_or(FontScript::Latin)
 }
 
-/// Classify a scanned [`Family`] into [`FontScript::Cjk`] or [`FontScript::Latin`]:
-/// checks the font knowledge base first, and falls back to inspecting the
-/// regular font file's SFNT `OS/2` CJK coverage bits for unrecognized names.
+/// Classify a scanned [`Family`] into [`FontScript::Cjk`] or [`FontScript::Latin`].
+///
+/// Name rules come first. An English name that looks Western is still Chinese
+/// when the font itself maps Chinese codepoints in its `cmap` table; a plain
+/// Western face stays in the Latin row even when its `OS/2` range bits claim
+/// wide Unicode coverage. TTC collections are probed face by face.
 pub fn classify_family(family: &Family) -> FontScript {
-    if let Some(known) = classify_font_name_known(&family.name) {
-        return known;
+    if let Some(script) = family.script {
+        return script;
     }
-    if let Some(true) = sfnt_declares_cjk(&family.regular().path) {
+    let name = classify_font_name_known(&family.name);
+    if name == Some(FontScript::Cjk) {
+        return FontScript::Cjk;
+    }
+    let path = &family.regular().path;
+    let covers = sfnt_covers_cjk(path);
+    if covers == Some(true) {
+        return FontScript::Cjk;
+    }
+    if name == Some(FontScript::Latin) {
+        return FontScript::Latin;
+    }
+    if sfnt_declares_cjk(path) == Some(true) {
         return FontScript::Cjk;
     }
     FontScript::Latin
@@ -1300,6 +1981,35 @@ pub enum Pick {
 const PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 
 impl App {
+    /// The families the reader can select, with user fonts taking precedence.
+    pub(crate) fn reading_families(&self) -> Vec<Family> {
+        let data = self.lib.data_dir();
+        let faces = families(data, &self.fonts_dir);
+        #[cfg(feature = "moyue-engine")]
+        if aristotle_render::book::horizontal_epub_engine() == aristotle_render::book::Engine::Moyue
+        {
+            use aristotle_render::moyue::{font_names, KINDLE_SYSTEM_FONTS};
+
+            let mut faces = faces;
+            let available = font_names(&self.fonts_dir);
+            faces.retain(|face| available.contains(&face.name.trim().to_lowercase()));
+            let system = Path::new(KINDLE_SYSTEM_FONTS);
+            let available = font_names(system);
+            let mut seen: std::collections::HashSet<_> =
+                faces.iter().map(|face| face.name.to_lowercase()).collect();
+            faces.extend(
+                cached_families(data, system, "system-fonts.json")
+                    .into_iter()
+                    .filter(|face| {
+                        let name = face.name.trim().to_lowercase();
+                        available.contains(&name) && seen.insert(name)
+                    }),
+            );
+            return faces;
+        }
+        faces
+    }
+
     /// At start: find the folders of the reading fonts in the preferences.
     /// A family no longer there reads in default, and comes back when its
     /// files do.
@@ -1311,7 +2021,12 @@ impl App {
         self.prefs.font_cjk_ui = 0;
 
         let data = self.lib.data_dir().to_path_buf();
-        let families = families(&data, &self.fonts_dir);
+        let families =
+            if self.prefs.font_latin != DEFAULT_LATIN || self.prefs.font_cjk != DEFAULT_CJK {
+                self.reading_families()
+            } else {
+                Vec::new()
+            };
 
         if self.prefs.font_latin != DEFAULT_LATIN {
             if let Some(family) = families.iter().find(|f| f.name == self.prefs.font_latin) {
@@ -1361,11 +2076,15 @@ impl App {
         );
     }
 
-    /// Register all TTF/OTF fonts in user's `fonts/` directory to crengine.
+    /// Register all TTF/OTF fonts in user's `fonts/` directory to the layout engine.
     pub(crate) fn register_user_fonts_for_crengine(&self) {
         #[cfg(feature = "crengine")]
         {
             let _ = aristotle_render::crengine::register_font_dir(&self.fonts_dir);
+        }
+        #[cfg(all(feature = "moyue-engine", not(feature = "crengine")))]
+        {
+            aristotle_render::moyue::register_font_dir(&self.fonts_dir);
         }
     }
 
@@ -1395,6 +2114,13 @@ impl App {
     /// or the UI font when that is large or unreadable.
     pub(crate) fn ui_family(&mut self, family: &Family) -> FamilyId {
         let regular = family.regular();
+        #[cfg(feature = "moyue-engine")]
+        if regular
+            .path
+            .starts_with(aristotle_render::moyue::KINDLE_SYSTEM_FONTS)
+        {
+            return FamilyId(0);
+        }
         if let Some(id) = self.font_faces.get(&regular.path) {
             return *id;
         }
@@ -1427,7 +2153,7 @@ impl App {
         let chosen = if name == default {
             Some((default.to_string(), None, 0))
         } else {
-            let all = families(&data, &self.fonts_dir);
+            let all = self.reading_families();
             all.iter().find(|f| f.name == name).and_then(|family| {
                 let dir = prepare(&data, family).ok()?;
                 let ui = self.ui_family(family).0 as usize;
@@ -1461,12 +2187,12 @@ impl App {
     /// user's families. One full update.
     pub(crate) fn open_fonts(&mut self, target: FontTarget) -> Result<(), Error> {
         let t = std::time::Instant::now();
-        let data = self.lib.data_dir().to_path_buf();
         let default_name = match target {
             FontTarget::Latin => DEFAULT_LATIN,
             FontTarget::Cjk => DEFAULT_CJK,
         };
-        let families: Vec<Family> = families(&data, &self.fonts_dir)
+        let families: Vec<Family> = self
+            .reading_families()
             .into_iter()
             .filter(|f| f.name != default_name)
             .collect();
@@ -1480,12 +2206,20 @@ impl App {
             (!parts.is_empty()).then(|| parts.join(" · "))
         };
         let mut rows = vec![FontRow {
-            name: default_name.into(),
+            // The list shows the friendly name; picking still uses the
+            // underlying family through `Pick`.
+            name: chinese_display_name(default_name, None),
             meta: mark(default_name, Some(tr(Msg::ReaderFontBuiltIn))),
             ui: Some(FamilyId(0)),
             pick: Some(Pick::Default),
         }];
-        let registered = registered_crengine_faces();
+        let registered = if aristotle_render::book::horizontal_epub_engine()
+            == aristotle_render::book::Engine::Moyue
+        {
+            Vec::new() // The v2 catalog has already validated the listed families.
+        } else {
+            registered_crengine_faces()
+        };
         for f in &families {
             let ui = self.ui_family(f);
             let status = if registered.is_empty()
@@ -1495,8 +2229,13 @@ impl App {
             } else {
                 Some(tr(Msg::FontStatusNotRegistered))
             };
+            let display_name = if f.display_name.is_empty() {
+                chinese_display_name(&f.name, None)
+            } else {
+                f.display_name.clone()
+            };
             rows.push(FontRow {
-                name: f.name.clone(),
+                name: display_name,
                 meta: mark(&f.name, status),
                 ui: Some(ui),
                 pick: Some(Pick::Family(Box::new(f.clone()))),
@@ -1641,6 +2380,7 @@ mod tests {
             mtime: 0,
             family: family.into(),
             style: style.into(),
+            display_name: None,
         }
     }
 
@@ -1833,5 +2573,425 @@ mod tests {
                 "{latin} should be classified as Latin"
             );
         }
+    }
+
+    // --- SFNT name table and cmap probes -------------------------------
+
+    fn push_u16(out: &mut Vec<u8>, value: u16) {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn push_u32(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn utf16be(text: &str) -> Vec<u8> {
+        text.encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect::<Vec<_>>()
+    }
+
+    /// A format-0 `name` table with the given (platform, encoding, language,
+    /// nameID, text) records.
+    fn name_table(records: &[(u16, u16, u16, u16, &str)]) -> Vec<u8> {
+        let mut storage = Vec::new();
+        let mut rows = Vec::new();
+        for &(platform, encoding, language, name_id, text) in records {
+            let bytes = utf16be(text);
+            rows.push((
+                platform,
+                encoding,
+                language,
+                name_id,
+                storage.len() as u16,
+                bytes.len() as u16,
+            ));
+            storage.extend_from_slice(&bytes);
+        }
+        let mut out = Vec::new();
+        push_u16(&mut out, 0);
+        push_u16(&mut out, rows.len() as u16);
+        push_u16(&mut out, 6 + rows.len() as u16 * 12);
+        for (platform, encoding, language, name_id, offset, length) in rows {
+            push_u16(&mut out, platform);
+            push_u16(&mut out, encoding);
+            push_u16(&mut out, language);
+            push_u16(&mut out, name_id);
+            push_u16(&mut out, length);
+            push_u16(&mut out, offset);
+        }
+        out.extend_from_slice(&storage);
+        out
+    }
+
+    /// Append one SFNT face (header, table directory, table data) to `out`.
+    fn append_face(out: &mut Vec<u8>, tables: &[(&[u8; 4], Vec<u8>)]) {
+        let count = tables.len() as u16;
+        let base = out.len();
+        out.extend_from_slice(&[0, 1, 0, 0]);
+        push_u16(out, count);
+        push_u16(out, 0);
+        push_u16(out, 0);
+        push_u16(out, 0);
+        let directory_end = base + 12 + tables.len() * 16;
+        let mut offset = directory_end;
+        let mut rows = Vec::new();
+        for (tag, data) in tables {
+            rows.push((**tag, offset as u32, data.len() as u32));
+            offset += data.len();
+            offset = (offset + 3) & !3;
+        }
+        for (tag, offset, length) in rows {
+            out.extend_from_slice(&tag);
+            push_u32(out, 0);
+            push_u32(out, offset);
+            push_u32(out, length);
+        }
+        for (_, data) in tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+    }
+
+    fn sfnt_font(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        append_face(&mut out, tables);
+        out
+    }
+
+    fn ttc_font(faces: &[Vec<(&[u8; 4], Vec<u8>)>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ttcf");
+        push_u32(&mut out, 0x0001_0000);
+        push_u32(&mut out, faces.len() as u32);
+        for _ in faces {
+            push_u32(&mut out, 0);
+        }
+        for (index, face) in faces.iter().enumerate() {
+            let offset = out.len() as u32;
+            out[12 + index * 4..16 + index * 4].copy_from_slice(&offset.to_be_bytes());
+            append_face(&mut out, face);
+        }
+        out
+    }
+
+    fn cmap_table(platform: u16, encoding: u16, subtable: Vec<u8>) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, platform);
+        push_u16(&mut out, encoding);
+        push_u32(&mut out, 12);
+        out.extend_from_slice(&subtable);
+        out
+    }
+
+    fn cmap_format4(pairs: &[(u16, u16)]) -> Vec<u8> {
+        let mut segments: Vec<(u16, u16, i16)> = pairs
+            .iter()
+            .map(|&(code, glyph)| (code, code, (i32::from(glyph) - i32::from(code)) as i16))
+            .collect();
+        segments.sort();
+        let count = segments.len() + 1;
+        let seg_x2 = (count * 2) as u16;
+        let mut out = Vec::new();
+        push_u16(&mut out, 4);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, seg_x2);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        for (end, ..) in &segments {
+            push_u16(&mut out, *end);
+        }
+        push_u16(&mut out, 0xFFFF);
+        push_u16(&mut out, 0);
+        for (start, ..) in &segments {
+            push_u16(&mut out, *start);
+        }
+        push_u16(&mut out, 0xFFFF);
+        for (.., delta) in &segments {
+            push_u16(&mut out, *delta as u16);
+        }
+        push_u16(&mut out, 1);
+        for _ in 0..count {
+            push_u16(&mut out, 0);
+        }
+        let length = out.len() as u16;
+        out[2..4].copy_from_slice(&length.to_be_bytes());
+        out
+    }
+
+    fn cmap_format12(pairs: &[(u32, u32)]) -> Vec<u8> {
+        let mut groups = pairs.to_vec();
+        groups.sort();
+        let mut out = Vec::new();
+        push_u16(&mut out, 12);
+        push_u16(&mut out, 0);
+        push_u32(&mut out, 16 + groups.len() as u32 * 12);
+        push_u32(&mut out, 0);
+        push_u32(&mut out, groups.len() as u32);
+        for (code, glyph) in groups {
+            push_u32(&mut out, code);
+            push_u32(&mut out, code);
+            push_u32(&mut out, glyph);
+        }
+        out
+    }
+
+    fn os2_table(cjk_bits: bool) -> Vec<u8> {
+        // Version 4 is 96 bytes, the common real-world size; the parser reads
+        // the 86-byte prefix it needs.
+        let mut out = vec![0u8; 96];
+        out[0..2].copy_from_slice(&4u16.to_be_bytes());
+        if cjk_bits {
+            out[46..50].copy_from_slice(&(1u32 << 27).to_be_bytes());
+            out[78..82].copy_from_slice(&((1u32 << 18) | (1u32 << 20)).to_be_bytes());
+        }
+        out
+    }
+
+    fn write_font(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn family_at(name: &str, path: PathBuf) -> Family {
+        Family {
+            name: name.to_owned(),
+            display_name: name.to_owned(),
+            script: None,
+            faces: [
+                Some(Face {
+                    path,
+                    style: "Regular".to_owned(),
+                    size: 1,
+                    mtime: 0,
+                }),
+                None,
+                None,
+                None,
+            ],
+        }
+    }
+
+    #[test]
+    fn sfnt_name_table_prefers_simplified_chinese_typographic_name() {
+        use std::fs;
+        let dir = crate::testdir("fonts-sfnt-name");
+        let bytes = sfnt_font(&[(
+            b"name",
+            name_table(&[
+                (3, 1, 0x0409, 1, "Songti SC"),
+                (3, 1, 0x0409, 16, "Songti SC"),
+                (3, 1, 0x0404, 16, "宋體-簡"),
+                (3, 1, 0x0804, 1, "宋体-简"),
+                (3, 1, 0x0804, 16, "宋体-简"),
+            ]),
+        )]);
+        let path = write_font(&dir, "songti.ttf", &bytes);
+        let names = sfnt_names(&path).expect("names");
+        assert_eq!(names.chinese.as_deref(), Some("宋体-简"));
+        assert_eq!(names.family.as_deref(), Some("Songti SC"));
+        assert_eq!(chinese_display_name("Songti SC", Some(&names)), "宋体-简");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sfnt_name_table_falls_back_to_family_id_and_traditional_chinese() {
+        let dir = crate::testdir("fonts-sfnt-fallback");
+        let bytes = sfnt_font(&[(
+            b"name",
+            name_table(&[(3, 1, 0x0409, 1, "MingLiU"), (3, 1, 0x0404, 1, "細明體")]),
+        )]);
+        let path = write_font(&dir, "mingliu.ttf", &bytes);
+        let names = sfnt_names(&path).expect("names");
+        assert_eq!(names.chinese.as_deref(), Some("細明體"));
+        assert_eq!(names.family.as_deref(), Some("MingLiU"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sfnt_name_table_reads_every_ttc_face() {
+        let dir = crate::testdir("fonts-sfnt-ttc");
+        let bytes = ttc_font(&[
+            vec![(
+                b"name",
+                name_table(&[(3, 1, 0x0409, 1, "Klee One"), (3, 1, 0x0411, 16, "クレー")]),
+            )],
+            vec![(
+                b"name",
+                name_table(&[(3, 1, 0x0409, 1, "KaiTi"), (3, 1, 0x0804, 16, "楷体")]),
+            )],
+        ]);
+        let path = write_font(&dir, "collection.ttc", &bytes);
+        let names = sfnt_names(&path).expect("names");
+        assert_eq!(names.chinese.as_deref(), Some("楷体"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chinese_display_name_maps_common_packages_and_tidies_the_rest() {
+        for (family, chinese) in [
+            ("LXGW WenKai", "霞鹜文楷"),
+            ("LXGW WenKai Lite", "霞鹜文楷"),
+            ("Noto Sans SC", "思源黑体"),
+            ("Noto Serif SC", "思源宋体"),
+            ("Noto Sans CJK SC", "思源黑体"),
+            ("Source Han Sans CN", "思源黑体"),
+            ("Source Han Serif CN", "思源宋体"),
+            ("FZShuSong-Z01", "方正书宋"),
+            ("PingFang SC", "苹方"),
+            ("SimSun", "宋体"),
+            ("SimHei", "黑体"),
+            ("KaiTi", "楷体"),
+            ("FangSong", "仿宋"),
+            ("Zhuque Fangsong", "朱雀仿宋"),
+            ("MiSans VF", "小米兰亭"),
+            ("HarmonyOS Sans SC", "鸿蒙黑体"),
+            ("KingHwa_OldSong", "京华老宋体"),
+            ("Sarasa Gothic SC", "更纱黑体"),
+            ("霞鹜文楷", "霞鹜文楷"),
+            ("Literata", "Literata"),
+            ("Some_Font-Lite", "Some Font Lite"),
+        ] {
+            assert_eq!(chinese_display_name(family, None), chinese, "{family}");
+        }
+        let names = SfntNames {
+            family: Some("Songti SC".into()),
+            chinese: Some("宋体-简".into()),
+        };
+        assert_eq!(chinese_display_name("Songti SC", Some(&names)), "宋体-简");
+    }
+
+    #[test]
+    fn scanned_display_names_reach_the_typeset_panel() {
+        let family = family_at("Private Foundry Face", PathBuf::from("x/private.ttf"));
+        let family = Family {
+            display_name: "私家字坊体".into(),
+            ..family
+        };
+        register_display_names(std::slice::from_ref(&family));
+        aristotle_i18n::with_language("zh", || {
+            assert_eq!(
+                aristotle_ui::screens::typeset::display_font_name("Private Foundry Face"),
+                "私家字坊体"
+            );
+        });
+    }
+
+    #[test]
+    fn grouped_family_keeps_the_chinese_name_of_its_face() {
+        let mut regular = scanned("x/a.ttf", "LXGW WenKai Lite", "Regular");
+        regular.display_name = Some("霞鹜文楷".into());
+        let mut bold = scanned("x/b.ttf", "LXGW WenKai Lite", "Bold");
+        bold.display_name = None;
+        let families = group(vec![regular, bold]);
+        assert_eq!(families[0].display_name, "霞鹜文楷");
+        let mapped = group(vec![scanned("x/n.ttf", "Noto Sans SC", "Regular")]);
+        assert_eq!(mapped[0].display_name, "思源黑体");
+    }
+
+    /// The `cmap` Format 4 probes map every common Chinese character the
+    /// classifier looks for; an unknown English package name becomes CJK.
+    #[test]
+    fn cmap_format4_probe_classifies_an_unknown_chinese_package() {
+        let dir = crate::testdir("fonts-cmap4");
+        let probes = [(0x4E00, 11), (0x4E2D, 12), (0x6587, 13), (0x7684, 14)];
+        let bytes = sfnt_font(&[(b"cmap", cmap_table(3, 1, cmap_format4(&probes)))]);
+        let path = write_font(&dir, "mystery.ttf", &bytes);
+        assert_eq!(
+            classify_family(&family_at("Mystery Sans", path)),
+            FontScript::Cjk
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Format 12 covers the same codepoints through its group array.
+    #[test]
+    fn cmap_format12_probe_classifies_an_unknown_chinese_package() {
+        let dir = crate::testdir("fonts-cmap12");
+        let probes = [(0x4E00, 11), (0x4E2D, 12), (0x6587, 13), (0x7684, 14)];
+        let bytes = sfnt_font(&[(b"cmap", cmap_table(3, 10, cmap_format12(&probes)))]);
+        let path = write_font(&dir, "mystery12.ttf", &bytes);
+        assert_eq!(
+            classify_family(&family_at("Mystery Sans", path)),
+            FontScript::Cjk
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A known Western name with no Chinese glyphs stays Latin even when the
+    /// `OS/2` range bits claim wide coverage; actual coverage still wins.
+    #[test]
+    fn latin_names_stay_latin_without_chinese_glyphs() {
+        let dir = crate::testdir("fonts-latin-cmap");
+        let os2 = os2_table(true);
+        let empty_with_name = sfnt_font(&[
+            (b"cmap", cmap_table(3, 1, cmap_format4(&[(0x41, 5)]))),
+            (b"OS/2", os2.clone()),
+        ]);
+        let literata = write_font(&dir, "literata.ttf", &empty_with_name);
+        assert_eq!(
+            classify_family(&family_at("Literata", literata)),
+            FontScript::Latin
+        );
+
+        let os2_only = sfnt_font(&[(b"OS/2", os2.clone())]);
+        let bookerly = write_font(&dir, "bookerly.ttf", &os2_only);
+        assert_eq!(
+            classify_family(&family_at("Bookerly", bookerly)),
+            FontScript::Latin
+        );
+        let noto = write_font(&dir, "noto-serif.ttf", &os2_only);
+        assert_eq!(
+            classify_family(&family_at("Noto Serif", noto)),
+            FontScript::Latin
+        );
+
+        let probes = [(0x4E00, 11), (0x4E2D, 12)];
+        let covered = sfnt_font(&[(b"cmap", cmap_table(3, 1, cmap_format4(&probes)))]);
+        let literata_cn = write_font(&dir, "literata-cn.ttf", &covered);
+        assert_eq!(
+            classify_family(&family_at("Literata SC", literata_cn)),
+            FontScript::Cjk
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every face of a TTC is probed: a Chinese face after a Latin face makes
+    /// the whole family CJK.
+    #[test]
+    fn ttc_any_face_with_chinese_glyphs_is_cjk() {
+        let dir = crate::testdir("fonts-cmap-ttc");
+        let probes = [(0x4E00, 11), (0x4E2D, 12)];
+        let bytes = ttc_font(&[
+            vec![(b"cmap", cmap_table(3, 1, cmap_format4(&[(0x41, 5)])))],
+            vec![(b"cmap", cmap_table(3, 1, cmap_format4(&probes)))],
+        ]);
+        let path = write_font(&dir, "collection.ttc", &bytes);
+        assert_eq!(
+            classify_family(&family_at("Unknown Collection", path)),
+            FontScript::Cjk
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without a usable cmap the `OS/2` declaration still classifies an
+    /// unrecognized package name.
+    #[test]
+    fn os2_fallback_classifies_an_unknown_chinese_package() {
+        let dir = crate::testdir("fonts-os2");
+        let bytes = sfnt_font(&[(b"OS/2", os2_table(true))]);
+        let path = write_font(&dir, "unknown.ttf", &bytes);
+        assert_eq!(
+            classify_family(&family_at("Mystery Serif", path)),
+            FontScript::Cjk
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

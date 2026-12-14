@@ -226,7 +226,6 @@ fn button(t: &mut Tree, s: &Styles, label: &str, id: crate::tree::ActionId) -> (
     let button = t.add(
         Node::new(Kind::MinSize(Size::new(0, BTN_H)))
             .border(2, INK, 20)
-            .flex(1)
             .action(id)
             .feedback(Feedback::Invert),
         [content],

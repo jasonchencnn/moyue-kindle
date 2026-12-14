@@ -132,6 +132,8 @@ pub fn look(style: &Style) -> u64 {
     LAYOUT_VERSION.hash(&mut h);
     format!("{style:?}").hash(&mut h);
     build_stamp().hash(&mut h);
+    #[cfg(feature = "moyue-engine")]
+    std::mem::discriminant(&aristotle_render::book::horizontal_epub_engine()).hash(&mut h);
     data_stamp().hash(&mut h);
     h.finish()
 }

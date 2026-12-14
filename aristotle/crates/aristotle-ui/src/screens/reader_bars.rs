@@ -448,10 +448,11 @@ fn preview_item_text(item: BarItem, v: &ReaderBarsView<'_>) -> String {
         }
         BarItem::Wifi => "Wi-Fi".to_string(),
         BarItem::Frontlight => {
+            let light = super::moyue::text("亮度", "Light");
             if v.light_step == 0 {
-                format!("☀ {}", tr(Msg::BarsLightOff))
+                format!("{light} {}", tr(Msg::BarsLightOff))
             } else {
-                format!("☀ {}/{}", v.light_step, v.light_max)
+                format!("{light} {}/{}", v.light_step, v.light_max)
             }
         }
         BarItem::ProgressPercent => "43%".to_string(),
@@ -460,13 +461,14 @@ fn preview_item_text(item: BarItem, v: &ReaderBarsView<'_>) -> String {
         BarItem::ChapterTimeLeft => "12 min".to_string(),
         BarItem::BookTimeLeft => "4h 15m".to_string(),
         BarItem::DeviceStatusGroup => {
+            let light = super::moyue::text("亮度", "Light");
             if crate::status::show_battery_pct() {
                 format!(
-                    "Wi-Fi · ☀{} · {}% · {}",
+                    "Wi-Fi · {light} {} · {}% · {}",
                     v.light_step, v.battery_pct, v.clock
                 )
             } else {
-                format!("Wi-Fi · ☀{} · {}", v.light_step, v.clock)
+                format!("Wi-Fi · {light} {} · {}", v.light_step, v.clock)
             }
         }
     }

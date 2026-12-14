@@ -16,7 +16,7 @@
 //!
 //! Text gestures:
 //!
-//! - **Hold** (500 ms without moving) selects the word under the finger
+//! - **Hold** (380 ms without moving) selects the word under the finger
 //!   ([`Intent::Hold`]); a hold never turns. While the finger stays down
 //!   every move is an [`Intent::Drag`] and the lift an
 //!   [`Intent::Release`].
@@ -108,12 +108,13 @@ impl TurnGestures {
     }
 
     pub fn with_density(screen: Rect, density: aristotle_ui::geom::Density) -> Self {
+        let mut cfg = aristotle_ui::input::GestureConfig::for_density(density);
+        cfg.long_press_us = 380_000;
+        cfg.tap_slop = density.mm(6.0);
         Self {
             screen,
             density,
-            recognizer: GestureRecognizer::new(aristotle_ui::input::GestureConfig::for_density(
-                density,
-            )),
+            recognizer: GestureRecognizer::new(cfg),
             quiet: vec![bookmark_corner_at(screen, density)],
             holding: false,
             vertical: false,
@@ -508,5 +509,24 @@ mod tests {
         g.set_quiet(vec![btn]);
         g.feed(ev(Phase::Down, c.x, c.y, 1000));
         assert_eq!(g.feed(ev(Phase::Up, c.x, c.y, 1080)), vec![Intent::Tap(c)]);
+    }
+
+    #[test]
+    fn hold_fires_at_380ms_and_tolerates_5mm_roll() {
+        let mut g = TurnGestures::new(Rect::screen());
+        assert!(g.feed(ev(Phase::Down, 600, 700, 0)).is_empty());
+        // Fingertip rolls 5mm (< 6mm hold slop) while holding.
+        let roll = mm(5.0);
+        assert!(g.feed(ev(Phase::Move, 600 + roll, 700, 100)).is_empty());
+        // Not yet at 350ms.
+        assert!(g.tick(350_000).is_empty());
+        // Fires at 380ms.
+        assert_eq!(
+            g.tick(380_000),
+            vec![Intent::Hold {
+                at: Point { x: 600, y: 700 }
+            }]
+        );
+        assert!(g.holding());
     }
 }

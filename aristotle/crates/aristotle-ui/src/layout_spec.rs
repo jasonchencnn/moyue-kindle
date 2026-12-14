@@ -948,6 +948,12 @@ pub struct LibraryGrid {
     pub gap: i32,
 }
 
+impl LibraryGrid {
+    /// How many rows of cards one grid page shows: two rows of three columns,
+    /// six books a page, on every panel this reader runs on.
+    pub const ROWS: usize = 2;
+}
+
 /// The library screen's measurements for one panel.
 ///
 /// The grid shares its row between [`columns`](Self::columns) covers: a
@@ -1016,6 +1022,50 @@ impl LibrarySpec {
     /// gutter the gutter stops at [`max_gap`](Self::max_gap) and the row is
     /// centred in what is left.
     pub fn grid(&self, available: i32, landscape: bool) -> LibraryGrid {
+        self.grid_rows(available, landscape, i32::MAX)
+    }
+
+    /// Solves the grid so `rows` whole rows of cards fit in a grid page of
+    /// `page_h` reference pixels, `info_h` of them under every cover.
+    ///
+    /// The page is filled, never left with a blank second row: the covers
+    /// shrink along their own aspect ratio until the rows and the gaps
+    /// between them fit, and never below [`min_cover_w`](Self::min_cover_w)
+    /// (the narrowest a 3-column shelf keeps a whole card legible at).
+    pub fn grid_page(
+        &self,
+        available: i32,
+        landscape: bool,
+        page_h: i32,
+        info_h: i32,
+        rows: usize,
+    ) -> LibraryGrid {
+        let grid = self.grid(available, landscape);
+        let rows = rows.max(1) as i32;
+        let budget = (page_h - (rows - 1) * self.page_gap).max(1) / rows;
+        let cover_h = budget - info_h.max(0);
+        if cover_h <= 0 {
+            return grid;
+        }
+        let widest = (cover_h as f32 * self.cover_aspect_w as f32 / self.cover_aspect_h as f32)
+            .floor()
+            .max(0.0) as i32;
+        if widest >= grid.cover_w || widest < self.min_cover_w {
+            return grid;
+        }
+        self.grid_rows(available, landscape, widest)
+    }
+
+    /// The tallest cover that still lets `rows` rows of cards fit in a grid
+    /// page of `page_h` reference pixels, `info_h` of them under the cover.
+    /// Zero when the page cannot hold the rows at all.
+    pub fn grid_card_h(&self, page_h: i32, info_h: i32, rows: usize) -> i32 {
+        let rows = rows.max(1) as i32;
+        let budget = (page_h - (rows - 1) * self.page_gap).max(1) / rows;
+        (budget - info_h.max(0)).max(0)
+    }
+
+    fn grid_rows(&self, available: i32, landscape: bool, max_cover_w: i32) -> LibraryGrid {
         let columns = if landscape {
             self.landscape_columns
         } else {
@@ -1024,11 +1074,12 @@ impl LibrarySpec {
         .max(1);
         let available = available.max(1);
         let cols = columns as i32;
-        let max_cover_w = if landscape {
+        let spec_max = if landscape {
             self.landscape_max_cover_w
         } else {
             self.max_cover_w
         };
+        let max_cover_w = max_cover_w.min(spec_max);
         let widest = (available - (cols - 1) * self.min_gap) / cols;
         let fill = (available - (cols - 1) * self.target_gap) / cols;
         let cover_w = fill.clamp(self.min_cover_w, max_cover_w).min(widest.max(1));
@@ -1746,6 +1797,48 @@ mod tests {
         assert_eq!(six.grid(1272, true).columns, 4);
         // The 10-inch page takes six columns sideways.
         assert_eq!(library(1860, 2480, 300).grid(2304, true).columns, 6);
+    }
+
+    #[test]
+    fn the_grid_page_fits_two_rows_whatever_the_chrome_costs() {
+        // FIX-KO2-CLOUD-QR-001 (#3): the covers are solved from the height a
+        // grid page has, so a narrower page shrinks them instead of leaving
+        // the second row blank.
+        let spec = library(1264, 1680, 300);
+        let info = 113;
+        let wide = spec.grid(1088, false);
+        assert_eq!(wide.columns, 3);
+        // A page taller than two rows changes nothing.
+        let roomy = spec.grid_page(1088, false, 2400, info, LibraryGrid::ROWS);
+        assert_eq!(roomy, wide);
+        // A page that only holds one row at the spec's cover shrinks them.
+        let tight = spec.grid_page(1088, false, 968, info, LibraryGrid::ROWS);
+        assert!(tight.cover_w < wide.cover_w, "{tight:?} vs {wide:?}");
+        assert!(tight.cover_w >= spec.min_cover_w, "{tight:?}");
+        let rows = LibraryGrid::ROWS as i32;
+        let row = tight.cover_h + info;
+        assert!(
+            rows * row + (rows - 1) * spec.page_gap <= 968,
+            "{tight:?} does not fit two rows in 968"
+        );
+        assert!(tight.cover_h > tight.cover_w, "the cover stays upright");
+        let width = tight.columns as i32 * tight.cover_w + (tight.columns as i32 - 1) * tight.gap;
+        assert!(width <= 1088, "{tight:?} is wider than the page");
+        // A page too short for the narrowest cover keeps the spec: the fit
+        // gives up rather than draw an unreadable card.
+        let hopeless = spec.grid_page(1088, false, 400, info, LibraryGrid::ROWS);
+        assert_eq!(hopeless, wide);
+        // The three-column panels keep the two rows the shelf is designed
+        // for; the 10-inch page keeps four columns and two rows.
+        for (w, h, dpi, columns) in [
+            (600, 800, 167, 3),
+            (758, 1024, 212, 3),
+            (1072, 1448, 300, 3),
+            (1264, 1680, 300, 3),
+            (1860, 2480, 300, 4),
+        ] {
+            assert_eq!(library(w, h, dpi).columns, columns, "{w}x{h}");
+        }
     }
 
     #[test]

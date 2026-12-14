@@ -481,3 +481,268 @@ fn kf8_vertical_style_renders_with_or_without_a_cjk_font() {
         assert!(ink > 1000, "page {location} has only {ink} dark pixels");
     }
 }
+
+#[cfg(feature = "moyue-engine")]
+fn minimal_epub_bytes(title: &str, body_html: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut archive = ZipWriter::new(std::io::Cursor::new(&mut out));
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        archive.start_file("mimetype", stored).unwrap();
+        archive.write_all(b"application/epub+zip").unwrap();
+        archive
+            .start_file("META-INF/container.xml", deflated)
+            .unwrap();
+        archive
+            .write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+            )
+            .unwrap();
+        archive.start_file("OEBPS/content.opf", deflated).unwrap();
+        archive
+            .write_all(
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>{title}</dc:title>
+    <dc:creator>Moyue Test</dc:creator>
+    <dc:language>zh</dc:language>
+    <dc:identifier id="uid">urn:uuid:moyue-render-test</dc:identifier>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        archive.start_file("OEBPS/ch1.xhtml", deflated).unwrap();
+        archive
+            .write_all(
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>{title}</title></head>
+  <body>{body_html}</body>
+</html>"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        archive.finish().unwrap();
+    }
+    out
+}
+
+#[cfg(feature = "moyue-engine")]
+fn minimal_mobi6_bytes() -> Vec<u8> {
+    let text = b"<html><body><h1>MOBI Six</h1><p>Pure Rust moyue-engine renders MOBI cleanly.</p></body></html>";
+    let mut header = vec![0u8; 16 + 0x108];
+    header[0..2].copy_from_slice(&1u16.to_be_bytes());
+    header[4..8].copy_from_slice(&(text.len() as u32).to_be_bytes());
+    header[8..10].copy_from_slice(&1u16.to_be_bytes());
+    header[16..20].copy_from_slice(b"MOBI");
+    header[20..24].copy_from_slice(&0x108u32.to_be_bytes());
+    header[28..32].copy_from_slice(&65001u32.to_be_bytes());
+    header[36..40].copy_from_slice(&6u32.to_be_bytes());
+    let records: [&[u8]; 2] = [&header, text];
+    let mut file = vec![0u8; 78 + 8 * records.len() + 2];
+    file[60..68].copy_from_slice(b"BOOKMOBI");
+    file[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+    for (n, record) in records.iter().enumerate() {
+        let offset = (file.len() as u32).to_be_bytes();
+        file[78 + 8 * n..82 + 8 * n].copy_from_slice(&offset);
+        file.extend_from_slice(record);
+    }
+    file
+}
+
+#[cfg(feature = "moyue-engine")]
+fn minimal_pdf_bytes() -> Vec<u8> {
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    let content = b"BT /F1 24 Tf 72 700 Td (Moyue PDF Page) Tj ET\n";
+    let objs = vec![
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_vec(),
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_vec(),
+        format!(
+            "5 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        )
+        .into_bytes(),
+    ];
+    for obj in objs {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(&obj);
+    }
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len() + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+#[cfg(feature = "moyue-engine")]
+#[test]
+fn moyue_opens_and_renders_text_in_both_writing_modes() {
+    use aristotle_render::style::WritingMode;
+
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("aristotle-moyue-{}.txt", std::process::id()));
+    std::fs::write(
+        &path,
+        "First English line for a short rendering fixture.\n墨阅新引擎中英文混排测试。\nSecond line.",
+    )
+    .unwrap();
+    let mut style = Style::pw4();
+    for mode in [WritingMode::Horizontal, WritingMode::VerticalRtl] {
+        style.writing_mode = mode;
+        let mut book = Book::open(&path, &style, None).unwrap();
+        assert_eq!(book.engine(), Engine::Moyue);
+        let first = book.locate(0).unwrap();
+        let body = book.render_body(first).unwrap();
+        assert!(body.data.iter().any(|&p| p < 128), "mode={mode:?}");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(feature = "moyue-engine")]
+#[test]
+fn moyue_routes_all_supported_ko2_formats_without_legacy_fallback() {
+    let dir = Scratch(std::env::temp_dir().join(format!(
+        "aristotle-moyue-formats-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    std::fs::create_dir_all(&dir.0).unwrap();
+
+    let epub_path = dir.0.join("sample.epub");
+    std::fs::write(
+        &epub_path,
+        minimal_epub_bytes(
+            "EPUB Fixture",
+            "<h1>Chapter One</h1><p>Pure Rust EPUB layout with English and 中文排版.</p>",
+        ),
+    )
+    .unwrap();
+
+    let kepub_path = dir.0.join("sample.kepub.epub");
+    std::fs::write(
+        &kepub_path,
+        minimal_epub_bytes(
+            "KEPUB Fixture",
+            "<p><span class=\"koboSpan\" id=\"kobo.1.1\">KEPUB content routed to moyue-engine.</span></p>",
+        ),
+    )
+    .unwrap();
+
+    let txt_path = dir.0.join("sample.txt");
+    std::fs::write(&txt_path, "Plain text chapter.\n第二段中文内容测试。\n").unwrap();
+
+    let mobi_path = dir.0.join("sample.mobi");
+    std::fs::write(&mobi_path, minimal_mobi6_bytes()).unwrap();
+
+    let azw3_path = dir.0.join("sample.azw3");
+    std::fs::write(&azw3_path, azw3_fixture(true)).unwrap();
+
+    let cbz_path = comic(&dir, "sample.cbz", &[("page2.png", 180), ("page1.png", 32)]);
+
+    let pdf_path = dir.0.join("sample.pdf");
+    std::fs::write(&pdf_path, minimal_pdf_bytes()).unwrap();
+
+    let style = Style::pw4();
+    for (label, path, expect_fixed) in [
+        ("epub", &epub_path, false),
+        ("kepub", &kepub_path, false),
+        ("txt", &txt_path, false),
+        ("mobi", &mobi_path, false),
+        ("azw3", &azw3_path, false),
+        ("cbz", &cbz_path, true),
+        ("pdf", &pdf_path, true),
+    ] {
+        let mut book = Book::open(path, &style, None)
+            .unwrap_or_else(|e| panic!("moyue-engine failed to open {label}: {e:#}"));
+        assert_eq!(
+            book.engine(),
+            Engine::Moyue,
+            "{label} must route to Engine::Moyue"
+        );
+        assert_eq!(
+            book.is_fixed_layout(),
+            expect_fixed,
+            "{label} fixed_layout flag mismatch"
+        );
+        let loc = book
+            .locate(0)
+            .unwrap_or_else(|| panic!("{label}: missing page 0"));
+        let body = book
+            .render_body(loc)
+            .unwrap_or_else(|| panic!("{label}: failed to render page 0"));
+        assert!(
+            body.data.iter().any(|&p| p < 200),
+            "{label}: rendered page should contain visible ink"
+        );
+    }
+
+    // Verify vertical EPUB routing & restyle via set_layout under moyue-engine.
+    let mut vstyle = Style::pw4();
+    vstyle.writing_mode = aristotle_render::style::WritingMode::VerticalRtl;
+    let mut vbook = Book::open(&epub_path, &vstyle, None).unwrap();
+    assert_eq!(vbook.engine(), Engine::Moyue);
+    let loc = vbook.locate(0).unwrap();
+    assert!(vbook
+        .render_body(loc)
+        .unwrap()
+        .data
+        .iter()
+        .any(|&p| p < 200));
+    vstyle.font_size = 12.0;
+    vbook.set_layout(&vstyle).unwrap();
+    assert_eq!(vbook.engine(), Engine::Moyue);
+    assert!(vbook.render_body(0).unwrap().data.iter().any(|&p| p < 200));
+}
+
+#[cfg(feature = "moyue-engine")]
+#[test]
+fn moyue_configures_kindle_font_dirs_and_loads_registered_font_dir() {
+    use aristotle_render::moyue::{
+        font_names, register_font_dir, DEVICE_FONT_DIRS, KINDLE_SYSTEM_FONTS,
+    };
+
+    assert!(DEVICE_FONT_DIRS.contains(&"/mnt/us/fonts"));
+    assert!(DEVICE_FONT_DIRS.contains(&KINDLE_SYSTEM_FONTS));
+    assert_eq!(KINDLE_SYSTEM_FONTS, "/usr/java/lib/fonts");
+    assert!(DEVICE_FONT_DIRS.contains(&"/mnt/us/extensions/aristotle/fonts"));
+
+    let assets_fonts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+    assert!(assets_fonts.is_dir());
+    register_font_dir(&assets_fonts);
+    let names = font_names(&assets_fonts);
+    assert!(
+        names.iter().any(|n| n.eq_ignore_ascii_case("Literata")),
+        "expected Literata in {names:?}"
+    );
+}

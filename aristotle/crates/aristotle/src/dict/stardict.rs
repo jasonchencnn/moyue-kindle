@@ -198,21 +198,69 @@ impl Index {
     /// Walk every `.idx` entry: (byte position, word). Streams the file in
     /// blocks, for building the fold index.
     pub fn walk_idx(&self, mut f: impl FnMut(u64, &str)) -> io::Result<()> {
-        walk(&self.idx, self.entry_tail(), |pos, w, _| f(pos, w))
+        walk(&self.idx, self.entry_tail(), |pos, w, _| {
+            f(pos, w);
+            true
+        })
+        .map(|_| ())
     }
 
     /// Walk every `.syn` entry: (byte position, word, `.idx` number).
     pub fn walk_syn(&self, mut f: impl FnMut(u64, &str, u32)) -> io::Result<()> {
         match &self.syn {
             Some(file) => walk(file, 4, |pos, w, tail| {
-                f(pos, w, u32::from_be_bytes(tail[..4].try_into().unwrap()))
-            }),
+                f(pos, w, u32::from_be_bytes(tail[..4].try_into().unwrap()));
+                true
+            })
+            .map(|_| ()),
             None => Ok(()),
         }
     }
+
+    /// The `.idx` entry for `word`, stopping as soon as the sorted file
+    /// passes the word. Used while the fold index is still being built, so
+    /// a lookup does not have to wait for the whole index.
+    pub fn find_exact(&self, word: &str) -> io::Result<Option<IdxEntry>> {
+        let mut hit = None;
+        walk(&self.idx, self.entry_tail(), |pos, w, _| {
+            match w.cmp(word) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => {
+                    hit = Some(pos);
+                    false
+                }
+                std::cmp::Ordering::Greater => false,
+            }
+        })?;
+        hit.map(|pos| self.idx_at(pos)).transpose()
+    }
+
+    /// The first `.idx` entry whose headword matches `pred`, scanning from
+    /// the start. The fallback for folded matches while the fold index is
+    /// missing; a dictionary with no match reads its whole `.idx`, which is
+    /// a few megabytes for the built-in sets.
+    pub fn find_first(&self, mut pred: impl FnMut(&str) -> bool) -> io::Result<Option<IdxEntry>> {
+        let mut hit = None;
+        walk(&self.idx, self.entry_tail(), |pos, w, _| {
+            if pred(w) {
+                hit = Some(pos);
+                false
+            } else {
+                true
+            }
+        })?;
+        hit.map(|pos| self.idx_at(pos)).transpose()
+    }
 }
 
-fn walk(file: &File, tail: usize, mut f: impl FnMut(u64, &str, &[u8])) -> io::Result<()> {
+/// Stream the entries of an `.idx` or `.syn` file in blocks. `f` returns
+/// whether to continue; the position and word of the entry that stopped the
+/// walk are returned.
+fn walk(
+    file: &File,
+    tail: usize,
+    mut f: impl FnMut(u64, &str, &[u8]) -> bool,
+) -> io::Result<Option<(u64, String)>> {
     const BLOCK: usize = 1 << 20;
     let mut buf = vec![0u8; BLOCK];
     let mut base = 0u64; // file position of buf[0]
@@ -228,7 +276,7 @@ fn walk(file: &File, tail: usize, mut f: impl FnMut(u64, &str, &[u8])) -> io::Re
             .filter(|&z| i + z + 1 + tail <= have);
         let Some(z) = complete else {
             if eof {
-                return Ok(());
+                return Ok(None);
             }
             base += i as u64;
             buf.copy_within(i..have, 0);
@@ -240,7 +288,10 @@ fn walk(file: &File, tail: usize, mut f: impl FnMut(u64, &str, &[u8])) -> io::Re
             continue;
         };
         let word = String::from_utf8_lossy(&buf[i..i + z]);
-        f(base + i as u64, &word, &buf[i + z + 1..i + z + 1 + tail]);
+        let pos = base + i as u64;
+        if !f(pos, &word, &buf[i + z + 1..i + z + 1 + tail]) {
+            return Ok(Some((pos, word.into_owned())));
+        }
         i += z + 1 + tail;
     }
 }

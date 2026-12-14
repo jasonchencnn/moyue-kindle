@@ -4,21 +4,175 @@
 //! Renders the bottom sheet popup for reader typesetting settings with a live
 //! text preview above it.
 
-use crate::geom::{Insets, Size, SCREEN_HEIGHT, SCREEN_WIDTH};
+use crate::geom::{Insets, Rect, Size, SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::layout_spec::TypesetSpec;
 use crate::text::{Align, FamilyId, Paragraph, TextEngine, TextStyle};
 use crate::theme::{Styles, CARD, INK, INK_2, PAPER};
-use crate::tree::{ActionId, Cross, Feedback, Kind, Node, NodeId, Tree};
+use crate::tree::{
+    ActionId, Constraints, Cross, Feedback, Kind, Node, NodeId, PaintCx, Tree, Widget,
+};
+use crate::widgets::GrayImage;
 use aristotle_i18n::{tr, Msg};
 
+/// Common English package and family names of Chinese fonts, mapped to the
+/// standard Chinese name the Chinese UI shows. The keys are lowercase with
+/// separators folded to spaces; a family whose normalized name starts with a
+/// key on a word boundary takes the value, the longest key winning.
+///
+/// The app crate keeps the authoritative table in `fonts.rs`, next to the
+/// `name` table parser; this copy exists because the UI crate cannot depend on
+/// the app crate, and covers the fonts the panel can list.
+const CHINESE_FONT_NAMES: &[(&str, &str)] = &[
+    ("source han sans cn", "思源黑体"),
+    ("source han sans sc", "思源黑体"),
+    ("source han sans tw", "思源黑体（繁体）"),
+    ("source han sans hk", "思源黑体（繁体）"),
+    ("source han serif cn", "思源宋体"),
+    ("source han serif sc", "思源宋体"),
+    ("source han serif tw", "思源宋体（繁体）"),
+    ("source han serif hk", "思源宋体（繁体）"),
+    ("noto sans cjk sc", "思源黑体"),
+    ("noto sans cjk tc", "思源黑体（繁体）"),
+    ("noto sans cjk hk", "思源黑体（繁体）"),
+    ("noto serif cjk sc", "思源宋体"),
+    ("noto serif cjk tc", "思源宋体（繁体）"),
+    ("noto serif cjk hk", "思源宋体（繁体）"),
+    ("noto sans sc", "思源黑体"),
+    ("noto sans tc", "思源黑体（繁体）"),
+    ("noto sans hk", "思源黑体（繁体）"),
+    ("noto serif sc", "思源宋体"),
+    ("noto serif tc", "思源宋体（繁体）"),
+    ("noto serif hk", "思源宋体（繁体）"),
+    ("lxgw marker gothic", "霞鹜漫黑"),
+    ("lxgw wenkai", "霞鹜文楷"),
+    ("wenkai", "霞鹜文楷"),
+    ("zhuque fangsong", "朱雀仿宋"),
+    ("kinghwa oldsong", "京华老宋体"),
+    ("sarasa gothic sc", "更纱黑体"),
+    ("sarasa gothic tc", "更纱黑体（繁体）"),
+    ("sarasa gothic", "更纱黑体"),
+    ("smiley sans", "得意黑"),
+    ("wenquanyi zen hei", "文泉驿正黑"),
+    ("wenquanyi micro hei", "文泉驿微米黑"),
+    ("alibaba puhuiti", "阿里巴巴普惠体"),
+    ("alibaba sans", "阿里巴巴普惠体"),
+    ("misans", "小米兰亭"),
+    ("harmonyos sans sc", "鸿蒙黑体"),
+    ("harmonyos sans tc", "鸿蒙黑体（繁体）"),
+    ("harmonyos sans", "鸿蒙黑体"),
+    ("fzshusong", "方正书宋"),
+    ("fzfangsong", "方正仿宋"),
+    ("fzkaiti", "方正楷体"),
+    ("fzhei", "方正黑体"),
+    ("fzsong", "方正宋体"),
+    ("fzyasong", "方正雅宋"),
+    ("hyqihei", "汉仪旗黑"),
+    ("pingfang sc", "苹方"),
+    ("pingfang tc", "苹方（繁体）"),
+    ("pingfang", "苹方"),
+    ("stsong", "华文宋体"),
+    ("stkaiti", "华文楷体"),
+    ("stfangsong", "华文仿宋"),
+    ("stheiti", "华文黑体"),
+    ("nsimsun", "新宋体"),
+    ("simsun", "宋体"),
+    ("simhei", "黑体"),
+    ("simkai", "楷体"),
+    ("simfang", "仿宋"),
+    ("kaiti", "楷体"),
+    ("fangsong", "仿宋"),
+    ("songti", "宋体"),
+    ("heiti", "黑体"),
+    ("microsoft yahei", "微软雅黑"),
+    ("microsoft jhenghei", "微软正黑体"),
+    ("dengxian", "等线"),
+];
+
+/// Chinese names read from font files at scan time, keyed by the real family
+/// name the engine uses. The app registers them when it scans the font list;
+/// the names are a small, one-time catalog, so they are leaked to `&'static`
+/// and the panel can return a borrowed label.
+static FONT_DISPLAY_NAMES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, &'static str>>,
+> = std::sync::OnceLock::new();
+
+fn font_display_names() -> &'static std::sync::Mutex<std::collections::HashMap<String, &'static str>>
+{
+    FONT_DISPLAY_NAMES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Record the Chinese name a font file declares for `family`.
+///
+/// The first name wins; the font list is scanned once per folder change, so a
+/// later scan only repeats it. The value is leaked so [`display_font_name`]
+/// can keep returning a borrowed `&str` to the UI.
+pub fn register_font_display_name(family: &str, display: &str) {
+    let family = family.trim();
+    let display = display.trim();
+    if family.is_empty() || display.is_empty() || family.eq_ignore_ascii_case(display) {
+        return;
+    }
+    let mut names = font_display_names()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if names.contains_key(family) {
+        return;
+    }
+    let display: &'static str = Box::leak(display.to_owned().into_boxed_str());
+    names.insert(family.to_owned(), display);
+}
+
+/// Normalize a family name for the alias table: lowercase, with underscores,
+/// hyphens and runs of whitespace folded to one space.
+fn normalize_font_family(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_whitespace() || c == '_' || c == '-' {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// The standard Chinese name for a known English family, longest match on a
+/// word boundary first.
+fn chinese_font_name(name: &str) -> Option<&'static str> {
+    let normalized = normalize_font_family(name);
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut best: Option<(&'static str, &'static str)> = None;
+    for &(key, chinese) in CHINESE_FONT_NAMES {
+        let matches = normalized == key
+            || normalized
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with(' '));
+        if matches && best.is_none_or(|(best, _)| key.len() > best.len()) {
+            best = Some((key, chinese));
+        }
+    }
+    best.map(|(_, chinese)| chinese)
+}
+
 /// Localized display name for a font (e.g. "Noto Sans SC" -> "思源黑体" in Chinese UI).
+///
+/// The underlying family name is what the engine and preferences use; only
+/// the label changes. An unknown name is shown as-is rather than translated.
 pub fn display_font_name(name: &str) -> &str {
     if aristotle_i18n::language().starts_with("zh") {
-        match name {
-            "Noto Sans SC" => "思源黑体",
-            "Noto Serif SC" => "思源宋体",
-            _ => name,
+        if let Some(display) = font_display_names()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(name)
+            .copied()
+        {
+            return display;
         }
+        chinese_font_name(name).unwrap_or(name)
     } else {
         name
     }
@@ -75,6 +229,13 @@ pub const GAP_MIN_TENTHS: u8 = 0;
 pub const GAP_DEFAULT_TENTHS: u8 = 6;
 pub const GAP_MAX_TENTHS: u8 = 20;
 pub const GAP_STEP_TENTHS: u8 = 1;
+
+/// Letter spacing stepper bounds in hundredths of an em (`-10` = -0.10em, `0` = 0.00em,
+/// `50` = +0.50em), stepping by `0.05em` (`5` hundredths).
+pub const LETTER_SPACING_MIN_HUNDREDTHS: i16 = -10;
+pub const LETTER_SPACING_DEFAULT_HUNDREDTHS: i16 = 0;
+pub const LETTER_SPACING_MAX_HUNDREDTHS: i16 = 50;
+pub const LETTER_SPACING_STEP_HUNDREDTHS: i16 = 5;
 
 /// Number of font buttons shown per page in a font row.
 pub const FONTS_PER_PAGE: usize = 3;
@@ -168,6 +329,12 @@ pub mod action {
     pub const SPLIT_SPREAD_BASE: ActionId = 830;
     /// Fixed-layout night mode image preservation: `NIGHT_KEEP_IMG_BASE + i` (0 on, 1 off).
     pub const NIGHT_KEEP_IMG_BASE: ActionId = 835;
+    /// High-contrast black-and-white mode: `BW_BASE + i` (0 on, 1 off).
+    pub const BW_BASE: ActionId = 840;
+    /// Letter spacing stepper: decrease by 0.05em.
+    pub const LETTER_SPACING_DOWN: ActionId = 845;
+    /// Letter spacing stepper: increase by 0.05em.
+    pub const LETTER_SPACING_UP: ActionId = 846;
 }
 
 /// A font family option in the typography sheet.
@@ -175,6 +342,29 @@ pub mod action {
 pub struct FontOption {
     pub name: String,
     pub sample_font: FamilyId,
+}
+
+/// Active letter spacing in hundredths of an em displayed by the typeset
+/// stepper (`-10..=50`, step `5` = `0.05em`).
+///
+/// Stored atomically so the UI control can be wired without changing
+/// `TypesetView`'s struct layout for callers that construct it explicitly.
+static ACTIVE_LETTER_SPACING_HUNDREDTHS: std::sync::atomic::AtomicI16 =
+    std::sync::atomic::AtomicI16::new(LETTER_SPACING_DEFAULT_HUNDREDTHS);
+
+/// Update the letter spacing readout shown by the typeset stepper (`-10..=50`).
+pub fn set_active_letter_spacing_hundredths(hundredths: i16) {
+    ACTIVE_LETTER_SPACING_HUNDREDTHS.store(
+        letter_spacing_hundredths_clamped(hundredths),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Read the active letter spacing displayed by the typeset stepper (`-10..=50`).
+pub fn active_letter_spacing_hundredths() -> i16 {
+    letter_spacing_hundredths_clamped(
+        ACTIVE_LETTER_SPACING_HUNDREDTHS.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// The state of the typography panel and its preview.
@@ -226,6 +416,11 @@ pub struct TypesetView {
     /// Whether the currently open book's CSS sets body `line-height` (locks
     /// line spacing when `fine_typesetting`).
     pub fine_locks_spacing: bool,
+    /// High-contrast black-and-white text enhancement for this book.
+    pub bw_enhance: bool,
+    /// The sample page drawn by the book engine for the settings in force.
+    /// `None` falls back to the UI-drawn sample text.
+    pub preview_image: Option<GrayImage>,
     /// Body text weight as a CSS `font-weight` number (100..=900).
     pub font_weight: u16,
     pub trim_index: usize,
@@ -297,6 +492,8 @@ impl Default for TypesetView {
             embedded_fonts: true,
             fine_locks_fonts: false,
             fine_locks_spacing: false,
+            bw_enhance: false,
+            preview_image: None,
             font_weight: WEIGHT_NORMAL,
             trim_index: 0, // 开
             anim_enabled: false,
@@ -319,6 +516,49 @@ pub struct TypesetIds {
     pub root: NodeId,
     pub collapse: NodeId,
     pub preview: NodeId,
+}
+
+/// The engine-rendered sample page: a grayscale picture scaled down to the
+/// room the preview area has.
+struct PreviewSample {
+    image: GrayImage,
+}
+
+impl Widget for PreviewSample {
+    fn measure(&mut self, c: Constraints, _text: &mut TextEngine) -> Size {
+        self.image.fit(c.max.w, c.max.h)
+    }
+
+    fn paint(&self, rect: Rect, cx: &mut PaintCx) {
+        let (iw, ih) = (self.image.width as i32, self.image.height as i32);
+        if iw <= 0 || ih <= 0 || rect.w <= 0 || rect.h <= 0 {
+            return;
+        }
+        if iw == rect.w && ih == rect.h {
+            cx.painter.blit_gray(
+                rect.x,
+                rect.y,
+                rect.w as u32,
+                rect.h as u32,
+                self.image.width as usize,
+                &self.image.pixels,
+            );
+            return;
+        }
+        // Nearest-neighbour is right for e-ink: a smooth filter would invent
+        // gray levels the panel does not have.
+        let mut row = Vec::with_capacity(rect.w as usize);
+        for y in 0..rect.h {
+            row.clear();
+            let sy = (y as i64 * ih as i64 / rect.h as i64).clamp(0, ih as i64 - 1) as usize;
+            for x in 0..rect.w {
+                let sx = (x as i64 * iw as i64 / rect.w as i64).clamp(0, iw as i64 - 1) as usize;
+                row.push(self.image.pixels[sy * self.image.width as usize + sx]);
+            }
+            cx.painter
+                .blit_gray(rect.x, rect.y + y, rect.w as u32, 1, rect.w as usize, &row);
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -556,6 +796,47 @@ pub fn gap_em_from_tenths(tenths: u8) -> f32 {
 pub fn format_gap_tenths(tenths: u8) -> String {
     let t = gap_tenths_clamped(tenths);
     format!("{}.{}em", t / 10, t % 10)
+}
+
+/// Clamp letter spacing in hundredths of an em to
+/// [`LETTER_SPACING_MIN_HUNDREDTHS`]..=[`LETTER_SPACING_MAX_HUNDREDTHS`].
+pub fn letter_spacing_hundredths_clamped(hundredths: i16) -> i16 {
+    hundredths.clamp(LETTER_SPACING_MIN_HUNDREDTHS, LETTER_SPACING_MAX_HUNDREDTHS)
+}
+
+/// Step letter spacing in hundredths of an em by [`LETTER_SPACING_STEP_HUNDREDTHS`] (`0.05em`)
+/// down or up, clamped to valid bounds.
+pub fn letter_spacing_hundredths_stepped(hundredths: i16, up: bool) -> i16 {
+    let clamped = letter_spacing_hundredths_clamped(hundredths);
+    if up {
+        clamped
+            .saturating_add(LETTER_SPACING_STEP_HUNDREDTHS)
+            .min(LETTER_SPACING_MAX_HUNDREDTHS)
+    } else {
+        clamped
+            .saturating_sub(LETTER_SPACING_STEP_HUNDREDTHS)
+            .max(LETTER_SPACING_MIN_HUNDREDTHS)
+    }
+}
+
+/// Convert letter spacing in hundredths of an em to a float em value (e.g. `15` -> `0.15`).
+pub fn letter_spacing_em_from_hundredths(hundredths: i16) -> f32 {
+    f32::from(letter_spacing_hundredths_clamped(hundredths)) / 100.0
+}
+
+/// Format letter spacing in hundredths of an em for display (e.g. `0` -> `"0.00em"`,
+/// `15` -> `"+0.15em"`, `-5` -> `"-0.05em"`).
+pub fn format_letter_spacing_hundredths(hundredths: i16) -> String {
+    let h = letter_spacing_hundredths_clamped(hundredths);
+    let sign = if h > 0 {
+        "+"
+    } else if h < 0 {
+        "-"
+    } else {
+        ""
+    };
+    let abs = h.unsigned_abs();
+    format!("{sign}{}.{:02}em", abs / 100, abs % 100)
 }
 
 /// The guide under every line of body text (0: 无, 1: 实线, 2: 虚线).
@@ -1021,7 +1302,11 @@ pub fn build_typeset_screen_for_size(
     );
 
     // 2. Middle preview area
-    let preview_pad_px = i32::from(margin_ref_px_clamped(v.margin_ref_px));
+    let preview_pad_px = if v.preview_image.is_some() {
+        0
+    } else {
+        i32::from(margin_ref_px_clamped(v.margin_ref_px))
+    };
     let preview_title = t.label(tr(Msg::TypesetPreviewTitle), st.font_xs().gray(INK_2));
     let gap_14 = t.gap_pixels(1, 14);
 
@@ -1049,6 +1334,15 @@ pub fn build_typeset_screen_for_size(
     p1_para.style.indent = indent_px;
     p1_para.style.max_lines = Some(spec.preview_lines);
     let p1_node = t.text(p1_para);
+    let sample_node = match &v.preview_image {
+        Some(image) => {
+            let image = t.custom(PreviewSample {
+                image: image.clone(),
+            });
+            t.align(0.5, 0.0, image)
+        }
+        None => p1_node,
+    };
 
     // A panel without a live preview has no room for both the sample and
     // every control: the sheet takes the screen, and the preview area is kept
@@ -1064,7 +1358,7 @@ pub fn build_typeset_screen_for_size(
     } else {
         let preview_content = t.add(
             Node::column(0).cross(Cross::Stretch),
-            [preview_title, gap_14, p1_node],
+            [preview_title, gap_14, sample_node],
         );
         let preview_pad = t.pad(
             Insets::new(8, preview_pad_px, 0, preview_pad_px),
@@ -1164,7 +1458,9 @@ pub fn build_typeset_screen_for_size(
     // other dimension of the sheet. A native-pixel gap would take a larger
     // share of the height on a narrow panel, and the six-inch one has none to
     // spare (VERT-101).
-    let compact_vert = compact || size.w > size.h;
+    let compact_vert = compact
+        || size.w > size.h
+        || (size.h <= 1500 && !aristotle_i18n::language().starts_with("zh"));
     let sheet_row_gap = if compact_vert {
         spec.row_gap.min(8)
     } else {
@@ -1946,50 +2242,325 @@ pub fn build_typeset_screen_for_size(
         )
     };
 
-    // 划线范围 (文字划线 / 整行划线): how wide the guide is, right beside the
-    // guide's own three styles. A render option like the guide itself.
+    // Row 7: 划线范围 (文字划线 / 整行划线) | 繁简转换 (简体 / 繁体).
+    // Paired into one row when both fit, stacking cleanly on narrow/verbose locales.
     let scope_text = tr(Msg::TypesetUnderlineScope);
-    let scope_label_w = label_width(&mut m, scope_text, 224);
     let scope_names = [tr(Msg::TypesetScopeText), tr(Msg::TypesetScopeFull)];
     let scope = underline_scope_index(v.underline_scope);
     let (scope_hard, scope_pref) = chip_group_widths(&mut m, st, &scope_names, scope);
-    let scope_beside = content_width - scope_label_w - 20 - CHIP_GAP;
-    let scope_stacked = chip_weights(&scope_hard, &scope_pref, scope_beside, 2, true).is_none();
-    let scope_weights = chip_weights(
-        &scope_hard,
-        &scope_pref,
-        if scope_stacked {
-            content_width - CHIP_GAP
-        } else {
-            scope_beside
-        },
-        2,
-        true,
-    )
-    .unwrap_or_else(|| vec![1; 2]);
-    let scope_buttons: Vec<NodeId> = scope_names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            chip_button(
-                t,
-                st,
-                name,
-                action::UNDERLINE_SCOPE_BASE + i as ActionId,
-                i == scope,
-                None,
-                row_h,
-                scope_weights[i],
-            )
-        })
-        .collect();
-    let scope_chips = t.add(Node::row(CHIP_GAP).flex(1), scope_buttons);
-    let scope_row = if scope_stacked {
-        let label = make_stacked_label(t, scope_text);
-        t.add(Node::column(8).cross(Cross::Stretch), [label, scope_chips])
+
+    let script_text = tr(Msg::TypesetScript);
+    let script_names = [
+        tr(Msg::TypesetScriptSimplified),
+        tr(Msg::TypesetScriptTraditional),
+    ];
+    let script_idx = v.script_index.min(1);
+    let (script_hard, script_pref) = chip_group_widths(&mut m, st, &script_names, script_idx);
+
+    let scope_pair_gap = if compact { 10 } else { 20 };
+    let scope_lbl_gap = if compact { 8 } else { 12 };
+    let scope_cg = if compact { 8 } else { CHIP_GAP };
+    let scope_compact_lw = label_width(&mut m, scope_text, 0);
+    let script_compact_lw = label_width(&mut m, script_text, 0);
+    let scope_min = scope_compact_lw + scope_lbl_gap + scope_hard.iter().sum::<i32>() + scope_cg;
+    let script_min = script_compact_lw + scope_lbl_gap + script_hard.iter().sum::<i32>() + scope_cg;
+    let scope_pair_avail = content_width - scope_pair_gap;
+    let (s_col_w, sc_col_w, s_flex, sc_flex) = if scope_min + script_min <= scope_pair_avail {
+        let extra = scope_pair_avail - scope_min - script_min;
+        let sw = scope_min + (extra * 3) / 5;
+        let scw = scope_pair_avail - sw;
+        (
+            sw,
+            scw,
+            sw.clamp(1, u16::MAX as i32) as u16,
+            scw.clamp(1, u16::MAX as i32) as u16,
+        )
     } else {
-        let label = make_label(t, scope_text, scope_label_w);
-        t.add(Node::row(20).cross(Cross::Center), [label, scope_chips])
+        (half_w, scope_pair_avail - half_w, 1u16, 1u16)
+    };
+    let scope_share_free = s_col_w - scope_compact_lw - scope_lbl_gap - scope_cg;
+    let script_share_free = sc_col_w - script_compact_lw - scope_lbl_gap - scope_cg;
+    let scope_fit =
+        chip_weights(&scope_hard, &scope_pref, scope_share_free, 2, !compact).or_else(|| {
+            let sum: i32 = scope_hard.iter().sum();
+            (sum <= scope_share_free).then(|| {
+                scope_hard
+                    .iter()
+                    .map(|&w| w.clamp(1, u16::MAX as i32) as u16)
+                    .collect()
+            })
+        });
+    let script_fit = chip_weights(&script_hard, &script_pref, script_share_free, 2, !compact)
+        .or_else(|| {
+            let sum: i32 = script_hard.iter().sum();
+            (sum <= script_share_free).then(|| {
+                script_hard
+                    .iter()
+                    .map(|&w| w.clamp(1, u16::MAX as i32) as u16)
+                    .collect()
+            })
+        });
+
+    let scope_row = if let (Some(swts), Some(scwts)) = (scope_fit, script_fit) {
+        let scope_buttons: Vec<NodeId> = scope_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                chip_button(
+                    t,
+                    st,
+                    name,
+                    action::UNDERLINE_SCOPE_BASE + i as ActionId,
+                    i == scope,
+                    None,
+                    row_h,
+                    swts[i],
+                )
+            })
+            .collect();
+        let scope_chips = t.add(Node::row(scope_cg).flex(1), scope_buttons);
+        let scope_lbl = make_label(t, scope_text, scope_compact_lw);
+        let col_scope = t.add(
+            Node::row(scope_lbl_gap).cross(Cross::Center).flex(s_flex),
+            [scope_lbl, scope_chips],
+        );
+
+        let script_buttons: Vec<NodeId> = script_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                chip_button(
+                    t,
+                    st,
+                    name,
+                    action::SCRIPT_BASE + i as ActionId,
+                    i == script_idx,
+                    None,
+                    row_h,
+                    scwts[i],
+                )
+            })
+            .collect();
+        let script_chips = t.add(Node::row(scope_cg).flex(1), script_buttons);
+        let script_lbl = make_label(t, script_text, script_compact_lw);
+        let col_script = t.add(
+            Node::row(scope_lbl_gap).cross(Cross::Center).flex(sc_flex),
+            [script_lbl, script_chips],
+        );
+        t.add(
+            Node::row(scope_pair_gap).cross(Cross::Center),
+            [col_scope, col_script],
+        )
+    } else {
+        let scope_label_w = label_width(&mut m, scope_text, 224);
+        let scope_beside = content_width - scope_label_w - 20 - CHIP_GAP;
+        let scope_stacked = chip_weights(&scope_hard, &scope_pref, scope_beside, 2, true).is_none();
+        let scope_weights = chip_weights(
+            &scope_hard,
+            &scope_pref,
+            if scope_stacked {
+                content_width - CHIP_GAP
+            } else {
+                scope_beside
+            },
+            2,
+            true,
+        )
+        .unwrap_or_else(|| vec![1; 2]);
+        let scope_buttons: Vec<NodeId> = scope_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                chip_button(
+                    t,
+                    st,
+                    name,
+                    action::UNDERLINE_SCOPE_BASE + i as ActionId,
+                    i == scope,
+                    None,
+                    row_h,
+                    scope_weights[i],
+                )
+            })
+            .collect();
+        let scope_chips = t.add(Node::row(CHIP_GAP).flex(1), scope_buttons);
+        let scope_line = if scope_stacked {
+            let label = make_stacked_label(t, scope_text);
+            t.add(Node::column(8).cross(Cross::Stretch), [label, scope_chips])
+        } else {
+            let label = make_label(t, scope_text, scope_label_w);
+            t.add(Node::row(20).cross(Cross::Center), [label, scope_chips])
+        };
+
+        let script_label_w = label_width(&mut m, script_text, 224);
+        let script_beside = content_width - script_label_w - 20 - CHIP_GAP;
+        let script_stacked =
+            chip_weights(&script_hard, &script_pref, script_beside, 2, true).is_none();
+        let script_weights = chip_weights(
+            &script_hard,
+            &script_pref,
+            if script_stacked {
+                content_width - CHIP_GAP
+            } else {
+                script_beside
+            },
+            2,
+            true,
+        )
+        .unwrap_or_else(|| vec![1; 2]);
+        let script_buttons: Vec<NodeId> = script_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                chip_button(
+                    t,
+                    st,
+                    name,
+                    action::SCRIPT_BASE + i as ActionId,
+                    i == script_idx,
+                    None,
+                    row_h,
+                    script_weights[i],
+                )
+            })
+            .collect();
+        let script_chips = t.add(Node::row(CHIP_GAP).flex(1), script_buttons);
+        let script_line = if script_stacked {
+            let label = make_stacked_label(t, script_text);
+            t.add(Node::column(8).cross(Cross::Stretch), [label, script_chips])
+        } else {
+            let label = make_label(t, script_text, script_label_w);
+            t.add(Node::row(20).cross(Cross::Center), [label, script_chips])
+        };
+        t.add(
+            Node::column(STACK_GAP).cross(Cross::Stretch),
+            [scope_line, script_line],
+        )
+    };
+
+    // Row 8: 字距 (-0.10em..=+0.50em stepper) | 黑白模式 (开 / 关).
+    // Paired into one row when both fit, stacking cleanly on narrow/verbose locales.
+    let letter_text = match aristotle_i18n::language() {
+        lang if lang.starts_with("zh") => "字距",
+        lang if lang.starts_with("pl") => "Odstęp",
+        _ => "Tracking",
+    };
+    let letter_label_w = label_width(&mut m, letter_text, 120);
+    let letter_label = make_label(t, letter_text, letter_label_w);
+    let letter_str = format_letter_spacing_hundredths(active_letter_spacing_hundredths());
+    let letter_stepper = numeric_stepper(
+        t,
+        st,
+        &letter_str,
+        action::LETTER_SPACING_DOWN,
+        action::LETTER_SPACING_UP,
+        STEP_VALUE_W,
+        row_h,
+    );
+
+    let bw_text = tr(Msg::TypesetBwEnhance);
+    let bw_names = [tr(Msg::TypesetOn), tr(Msg::TypesetOff)];
+    let bw_idx = if v.bw_enhance { 0 } else { 1 };
+    let (bw_hard, bw_pref) = chip_group_widths(&mut m, st, &bw_names, bw_idx);
+    let bw_compact_lw = label_width(&mut m, bw_text, 0);
+    let bw_cg = if compact { 8 } else { CHIP_GAP };
+    let letter_col_min = letter_label_w + stepper_w;
+    let bw_pair_avail = content_width - col_gap;
+    let bw_min = bw_compact_lw + 10 + bw_hard.iter().sum::<i32>() + bw_cg;
+    let (l_col_w, bw_col_w, l_flex, bw_flex) =
+        if letter_col_min + bw_min + BUDGET_SLACK <= bw_pair_avail {
+            let extra = bw_pair_avail - letter_col_min - bw_min;
+            let lw = letter_col_min + extra / 2;
+            let bww = bw_pair_avail - lw;
+            (
+                lw,
+                bww,
+                lw.clamp(1, u16::MAX as i32) as u16,
+                bww.clamp(1, u16::MAX as i32) as u16,
+            )
+        } else {
+            (half_w, bw_pair_avail - half_w, 1u16, 1u16)
+        };
+    let bw_col_free = bw_col_w - bw_compact_lw - 10 - bw_cg;
+    let bw_half_weights =
+        chip_weights(&bw_hard, &bw_pref, bw_col_free, 2, !compact).or_else(|| {
+            let sum: i32 = bw_hard.iter().sum();
+            (sum <= bw_col_free).then(|| {
+                bw_hard
+                    .iter()
+                    .map(|&w| w.clamp(1, u16::MAX as i32) as u16)
+                    .collect()
+            })
+        });
+    let letter_fits = letter_col_min + BUDGET_SLACK <= l_col_w;
+
+    let bw_row = if let Some(bw_wts) = letter_fits.then_some(bw_half_weights).flatten() {
+        let bw_buttons: Vec<NodeId> = bw_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                chip_button(
+                    t,
+                    st,
+                    name,
+                    action::BW_BASE + i as ActionId,
+                    i == bw_idx,
+                    None,
+                    row_h,
+                    bw_wts[i],
+                )
+            })
+            .collect();
+        let bw_chips = t.add(Node::row(bw_cg).flex(1), bw_buttons);
+        let bw_label = make_label(t, bw_text, bw_compact_lw);
+        let sp_l = t.spacer(1);
+        let col_letter = t.add(
+            Node::row(0).cross(Cross::Center).flex(l_flex),
+            [letter_label, sp_l, letter_stepper],
+        );
+        let col_bw = t.add(
+            Node::row(10).cross(Cross::Center).flex(bw_flex),
+            [bw_label, bw_chips],
+        );
+        t.add(
+            Node::row(col_gap).cross(Cross::Center),
+            [col_letter, col_bw],
+        )
+    } else {
+        let bw_label_w = label_width(&mut m, bw_text, 224);
+        let bw_free = content_width - bw_label_w - 20 - CHIP_GAP;
+        let bw_weights = chip_weights(&bw_hard, &bw_pref, bw_free, 2, true).unwrap_or_else(|| {
+            let free = content_width - 2 * 20;
+            chip_weights(&bw_hard, &bw_pref, free, 2, true).unwrap_or_else(|| vec![1; 2])
+        });
+        let bw_buttons: Vec<NodeId> = bw_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                chip_button(
+                    t,
+                    st,
+                    name,
+                    action::BW_BASE + i as ActionId,
+                    i == bw_idx,
+                    None,
+                    row_h,
+                    bw_weights[i],
+                )
+            })
+            .collect();
+        let bw_chips = t.add(Node::row(CHIP_GAP).flex(1), bw_buttons);
+        let bw_label = make_label(t, bw_text, bw_label_w);
+        let sp_l = t.spacer(1);
+        let letter_line = t.add(
+            Node::row(0).cross(Cross::Center),
+            [letter_label, sp_l, letter_stepper],
+        );
+        let bw_line = t.add(Node::row(20).cross(Cross::Center), [bw_label, bw_chips]);
+        t.add(
+            Node::column(STACK_GAP).cross(Cross::Stretch),
+            [letter_line, bw_line],
+        )
     };
 
     // Screen orientation row: Portrait / Inverted / LandscapeLeft / LandscapeRight.
@@ -2041,6 +2612,7 @@ pub fn build_typeset_screen_for_size(
     let g_sheet_6 = row_gap(t);
     let g_sheet_7 = row_gap(t);
     let g_sheet_8 = row_gap(t);
+    let g_sheet_9 = row_gap(t);
     let sheet_content = t.add(
         Node::column(0).cross(Cross::Stretch),
         [
@@ -2062,6 +2634,8 @@ pub fn build_typeset_screen_for_size(
             g_sheet_7,
             scope_row,
             g_sheet_8,
+            bw_row,
+            g_sheet_9,
             orientation_row,
         ],
     );
@@ -2104,7 +2678,9 @@ fn build_fixed_typeset_screen(
     let dpi = st.density.dpi() as f32;
     let spec = TypesetSpec::for_size(size, st.density);
     let compact = spec.compact;
-    let compact_vert = compact || size.w > size.h;
+    let compact_vert = compact
+        || size.w > size.h
+        || (size.h <= 1500 && !aristotle_i18n::language().starts_with("zh"));
     let reference_width = (size.w as f32 * 300.0 / dpi).round() as i32;
     let natural_width = (reference_width - 2 * spec.sheet_pad_x).max(1);
     let content_width = if spec.max_content_w > 0 {
@@ -2625,6 +3201,19 @@ mod tests {
         assert_eq!(format_gap_tenths(7), "0.7em");
         assert_eq!(gap_tenths_stepped(0, false), 0);
         assert_eq!(gap_tenths_stepped(20, true), 20);
+
+        // Letter spacing: 0.05em step, -0.10em..=+0.50em
+        assert_eq!(
+            format_letter_spacing_hundredths(LETTER_SPACING_DEFAULT_HUNDREDTHS),
+            "0.00em"
+        );
+        assert_eq!(letter_spacing_hundredths_stepped(0, true), 5);
+        assert_eq!(format_letter_spacing_hundredths(5), "+0.05em");
+        assert_eq!(letter_spacing_hundredths_stepped(0, false), -5);
+        assert_eq!(format_letter_spacing_hundredths(-5), "-0.05em");
+        assert_eq!(letter_spacing_hundredths_stepped(-10, false), -10);
+        assert_eq!(letter_spacing_hundredths_stepped(50, true), 50);
+        assert!((letter_spacing_em_from_hundredths(25) - 0.25).abs() < 1e-6);
     }
 
     /// The ends of the weight range, for the clamping test.
@@ -2687,12 +3276,50 @@ mod tests {
     #[test]
     fn test_display_font_name() {
         aristotle_i18n::with_language("zh", || {
-            assert_eq!(display_font_name("Noto Sans SC"), "思源黑体");
-            assert_eq!(display_font_name("Noto Serif SC"), "思源宋体");
-            assert_eq!(display_font_name("Literata"), "Literata");
+            for (name, chinese) in [
+                ("Noto Sans SC", "思源黑体"),
+                ("Noto Sans CJK SC", "思源黑体"),
+                ("Source Han Sans CN", "思源黑体"),
+                ("Source Han Serif CN", "思源宋体"),
+                ("Noto Serif SC", "思源宋体"),
+                ("LXGW WenKai Lite", "霞鹜文楷"),
+                ("Zhuque Fangsong", "朱雀仿宋"),
+                ("FZShuSong-Z01", "方正书宋"),
+                ("PingFang SC", "苹方"),
+                ("SimSun", "宋体"),
+                ("SimHei", "黑体"),
+                ("KaiTi", "楷体"),
+                ("FangSong", "仿宋"),
+                ("MiSans VF", "小米兰亭"),
+                ("HarmonyOS Sans SC", "鸿蒙黑体"),
+                ("KingHwa_OldSong", "京华老宋体"),
+                ("霞鹜文楷", "霞鹜文楷"),
+                ("Literata", "Literata"),
+            ] {
+                assert_eq!(display_font_name(name), chinese, "{name}");
+            }
         });
         aristotle_i18n::with_language("en", || {
             assert_eq!(display_font_name("Noto Sans SC"), "Noto Sans SC");
+            assert_eq!(display_font_name("LXGW WenKai Lite"), "LXGW WenKai Lite");
+        });
+    }
+
+    #[test]
+    fn test_display_font_name_uses_the_name_scanned_from_the_file() {
+        assert_eq!(
+            display_font_name("Private Foundry Face"),
+            "Private Foundry Face"
+        );
+        register_font_display_name("Private Foundry Face", "私家字坊体");
+        aristotle_i18n::with_language("zh", || {
+            assert_eq!(display_font_name("Private Foundry Face"), "私家字坊体");
+        });
+        aristotle_i18n::with_language("en", || {
+            assert_eq!(
+                display_font_name("Private Foundry Face"),
+                "Private Foundry Face"
+            );
         });
     }
 }

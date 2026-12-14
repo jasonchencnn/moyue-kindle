@@ -29,9 +29,13 @@ use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::framebuffer::{Framebuffer, Rect, Waveform};
 use crate::input::monotonic_us;
+
+/// Maximum time the UI waits for the display worker to submit queued damage.
+pub const SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Reports finished EPDC updates without blocking the caller.
 ///
@@ -52,8 +56,8 @@ impl Completions {
             .name("epdc-completions".into())
             .spawn(move || {
                 for marker in pending {
-                    // An error means the driver forgot the marker; report it anyway
-                    // so nothing waits on it forever.
+                    // Retire the marker even when the driver returns an error,
+                    // so it cannot keep the display busy indefinitely.
                     let _ = waiter.wait(marker);
                     if finished.send((marker, monotonic_us())).is_err() {
                         break;
@@ -143,7 +147,13 @@ impl Display {
                         )
                     };
                     // Blocks while the panel finishes the previous update.
-                    let marker = updater.update(rect, waveform, full).ok().flatten();
+                    let marker = match updater.update(rect, waveform, full) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            eprintln!("aristotle: display update failed: {e}");
+                            None
+                        }
+                    };
                     let mut p = lock.lock().expect("display lock");
                     p.submitting = false;
                     if let Some(m) = marker {
@@ -210,25 +220,75 @@ impl Display {
         p.rect.is_some() || p.submitting || !p.in_flight.is_empty()
     }
 
-    /// Block until everything queued so far has been submitted.
+    /// Wait up to [`SYNC_TIMEOUT`] for queued damage to be submitted.
     pub fn sync(&self) {
+        let deadline = Instant::now() + SYNC_TIMEOUT;
         let (lock, cvar) = &*self.shared;
         let mut p = lock.lock().expect("display lock");
         while p.rect.is_some() || p.submitting {
-            p = cvar.wait(p).expect("display lock");
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let queued = p.rect.is_some();
+                let submitting = p.submitting;
+                drop(p);
+                eprintln!(
+                    "aristotle: warning: Display::sync timed out after {SYNC_TIMEOUT:?} (queued={queued}, submitting={submitting})"
+                );
+                return;
+            }
+            (p, _) = cvar.wait_timeout(p, remaining).expect("display lock");
         }
     }
 }
 
 impl Drop for Display {
     fn drop(&mut self) {
-        {
+        let stuck = {
             let (lock, cvar) = &*self.shared;
-            lock.lock().expect("display lock").shutdown = true;
+            let mut p = lock.lock().expect("display lock");
+            p.shutdown = true;
             cvar.notify_all();
+            p.submitting
+        };
+        if !stuck {
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
         }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_times_out_while_submitting() {
+        let (finished, done) = mpsc::channel();
+        thread::spawn(move || {
+            let pending = Pending {
+                submitting: true,
+                ..Pending::default()
+            };
+            let (submit, _) = mpsc::channel();
+            let (_, completions) = mpsc::channel();
+            let display = Display {
+                shared: Arc::new((Mutex::new(pending), Condvar::new())),
+                thread: None,
+                completions: Completions {
+                    submit,
+                    done: completions,
+                },
+            };
+            let start = Instant::now();
+            display.sync();
+            assert!(display.shared.0.lock().unwrap().submitting);
+            finished.send(start.elapsed()).unwrap();
+        });
+
+        let elapsed = done
+            .recv_timeout(SYNC_TIMEOUT + Duration::from_secs(1))
+            .expect("sync must return even when the display worker is stuck");
+        assert!(elapsed >= SYNC_TIMEOUT);
     }
 }

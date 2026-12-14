@@ -275,7 +275,7 @@ pub fn progress_to_db_book_config(
 
 /// The connection settings a login request uses: the endpoints from the
 /// settings screen, not the defaults.
-fn login_config(accounts: &Accounts) -> SyncConfig {
+pub(crate) fn login_config(accounts: &Accounts) -> SyncConfig {
     accounts.readest_config()
 }
 
@@ -286,16 +286,32 @@ impl App {
         // request itself must be allowed, not just the ones after it.
         self.net
             .ensure_allow_entries(self.net.accounts.readest_allow_entries());
-        let state = ReadestLoginState::new();
+        self.render_account_login(refresh, false)
+    }
+
+    pub(crate) fn render_account_login(
+        &mut self,
+        refresh: Refresh,
+        moyue: bool,
+    ) -> Result<(), Error> {
+        let mut state = ReadestLoginState::new();
+        state.moyue = moyue;
+        self.screen = Screen::ReadestLogin(Box::new(state));
+        self.redraw_account_login(refresh)
+    }
+
+    pub(crate) fn redraw_account_login(&mut self, refresh: Refresh) -> Result<(), Error> {
+        let Screen::ReadestLogin(state) = &self.screen else {
+            return Ok(());
+        };
         let facts = Facts::status(&self.battery);
         let status = facts.status_line();
         let mut tree = Tree::new();
         let root =
-            ui_readest_login::build_readest_login_screen(&mut tree, &self.styles, &state, &status);
+            ui_readest_login::build_readest_login_screen(&mut tree, &self.styles, state, &status);
         tree.set_root(root);
         self.ui.set_tree_with(tree, refresh);
         self.ui.layout();
-        self.screen = Screen::ReadestLogin(Box::new(state));
         self.render_ui()
     }
 
@@ -1476,54 +1492,116 @@ impl App {
         let UiEvent::Action { id, .. } = ev else {
             return Ok(Flow::Continue);
         };
-        match state.handle_action(id) {
+        let moyue = state.moyue;
+        let outcome = state.handle_action(id);
+        if state.lan_qr_url.is_none() {
+            self.lan_input = None;
+        }
+        match outcome {
+            ReadestLoginOutcome::Cancel if moyue => {
+                self.lan_input = None;
+                self.cancel_moyue_login()?;
+            }
             ReadestLoginOutcome::Cancel => {
+                self.lan_input = None;
                 self.show_mine(Refresh::Full)?;
             }
-            ReadestLoginOutcome::OpenSettings => {
+            ReadestLoginOutcome::OpenSettings if !moyue => {
+                self.lan_input = None;
                 self.show_readest_status(Refresh::Full)?;
             }
+            ReadestLoginOutcome::ToggleLanQr => {
+                self.toggle_login_lan_qr()?;
+            }
+            ReadestLoginOutcome::PairStart if moyue => {
+                self.lan_input = None;
+                if let Screen::ReadestLogin(state) = &mut self.screen {
+                    state.pair_mode = true;
+                    state.lan_qr_url = None;
+                    state.lan_qr_error = None;
+                }
+                self.start_moyue_pairing()?;
+            }
+            ReadestLoginOutcome::PairPoll if moyue => {
+                self.poll_moyue_pairing()?;
+            }
+            ReadestLoginOutcome::PairCancel if moyue => {
+                if let Screen::ReadestLogin(state) = &mut self.screen {
+                    state.pair_mode = false;
+                }
+                self.cancel_moyue_pairing()?;
+            }
             ReadestLoginOutcome::Submit { email, password } => {
-                let policy = Net::policy();
-                let config = login_config(&self.net.accounts);
-                self.net.spawn("readest-login", move |_| {
-                    let transport = ReadestTransport::new(policy);
-                    let client = SyncClient::new(transport, config);
-                    let res = client.login(&email, &password).map_err(|e| e.kind());
-                    Done::ReadestLogin { result: res }
-                });
-                let facts = Facts::status(&self.battery);
-                let status = facts.status_line();
-                let mut tree = Tree::new();
-                let root = ui_readest_login::build_readest_login_screen(
-                    &mut tree,
-                    &self.styles,
-                    state,
-                    &status,
-                );
-                tree.set_root(root);
-                self.ui.set_tree_with(tree, Refresh::Auto);
-                self.ui.layout();
-                self.render_ui()?;
+                self.lan_input = None;
+                if moyue {
+                    self.login_moyue(email, password);
+                } else {
+                    let policy = Net::policy();
+                    let config = login_config(&self.net.accounts);
+                    self.net.spawn("readest-login", move |_| {
+                        let transport = ReadestTransport::new(policy);
+                        let client = SyncClient::new(transport, config);
+                        let res = client.login(&email, &password).map_err(|e| e.kind());
+                        Done::ReadestLogin { result: res }
+                    });
+                }
+                self.redraw_account_login(Refresh::Auto)?;
             }
-            ReadestLoginOutcome::Changed => {
-                let facts = Facts::status(&self.battery);
-                let status = facts.status_line();
-                let mut tree = Tree::new();
-                let root = ui_readest_login::build_readest_login_screen(
-                    &mut tree,
-                    &self.styles,
-                    state,
-                    &status,
-                );
-                tree.set_root(root);
-                self.ui.set_tree_with(tree, Refresh::Auto);
-                self.ui.layout();
-                self.render_ui()?;
-            }
-            ReadestLoginOutcome::None => {}
+            ReadestLoginOutcome::Changed => self.redraw_account_login(Refresh::Auto)?,
+            _ => {}
         }
         Ok(Flow::Continue)
+    }
+
+    fn toggle_login_lan_qr(&mut self) -> Result<(), Error> {
+        let closing = matches!(
+            &self.screen,
+            Screen::ReadestLogin(state) if state.lan_qr_url.is_some()
+        );
+        if closing {
+            self.lan_input = None;
+            if let Screen::ReadestLogin(state) = &mut self.screen {
+                state.lan_qr_url = None;
+                state.lan_qr_error = None;
+            }
+            return self.redraw_account_login(Refresh::Auto);
+        }
+
+        let (title, initial_email) = match &mut self.screen {
+            Screen::ReadestLogin(state) => {
+                state.sync_committed_from_keyboard();
+                let title = if state.moyue {
+                    "墨阅云账号登录".to_string()
+                } else {
+                    "Readest 账号登录".to_string()
+                };
+                (title, state.email.clone())
+            }
+            _ => return Ok(()),
+        };
+        let mode = aristotle_net::lan_input::Mode::Login {
+            title,
+            initial_email,
+        };
+        match aristotle_net::lan_input::LanInputServer::start(mode, crate::wake::notify) {
+            Ok(srv) => {
+                let url = srv.url.clone();
+                self.lan_input = Some(srv);
+                if let Screen::ReadestLogin(state) = &mut self.screen {
+                    state.pair_mode = false;
+                    state.lan_qr_url = Some(url);
+                    state.lan_qr_error = None;
+                }
+            }
+            Err(e) => {
+                self.lan_input = None;
+                if let Screen::ReadestLogin(state) = &mut self.screen {
+                    state.lan_qr_url = None;
+                    state.lan_qr_error = Some(format!("无法开启局域网扫码输入：{e}"));
+                }
+            }
+        }
+        self.redraw_account_login(Refresh::Auto)
     }
 
     /// Handles completion of login request worker.
@@ -1531,6 +1609,9 @@ impl App {
         &mut self,
         result: Result<Session, inkread_core::sync::SyncErrorKind>,
     ) -> Result<(), Error> {
+        if !matches!(&self.screen, Screen::ReadestLogin(state) if !state.moyue) {
+            return Ok(());
+        }
         match result {
             Ok(session) => {
                 let before = self.net.accounts.allow_entries();
@@ -1744,13 +1825,18 @@ impl App {
             }
             a::LOGOUT => {
                 let before = self.net.accounts.allow_entries();
+                if let Some(cancel) = &self.cloud.cancel {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 self.net.accounts.readest = None;
                 // The shared session goes with the account: a request in
                 // flight must not keep using it, and its result must not be
                 // taken for the account that signs in next.
                 self.net.readest_session = inkread_core::sync::SessionStore::new();
                 self.cloud = crate::cloud::CloudState::default();
+                crate::cloud::clear_disk_cache(self.lib.data_dir());
                 self.readest.pending_pull = None;
+                self.readest.pending_pull_manual = false;
                 self.net.save();
                 self.net.update_allowlist(&before);
                 // Results of requests already in flight must not land in the
@@ -1758,6 +1844,10 @@ impl App {
                 self.readest.opened_book = None;
                 self.readest.next_token = self.readest.next_token.wrapping_add(1);
                 self.readest.jobs = BookJobs::new();
+                self.readest.last_sync_time = None;
+                self.readest.pending_count = 0;
+                self.readest.message = None;
+                self.readest.offer = None;
                 self.readest.manual_message = None;
                 self.readest.is_syncing = false;
                 self.show_mine(Refresh::Full)?;

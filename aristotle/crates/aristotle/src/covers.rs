@@ -416,6 +416,7 @@ mod tests {
                 stats: None,
                 quote: None,
                 pet: false,
+                pet_kind: home_screen::pet::PetKind::FishingCat,
             };
             let (tree, _) = home_screen::HomeUi::build(&mut text, &styles, &home, 1264);
             let mut ui = aristotle_ui::ui::Ui::with_screen(tree, text, screen);
@@ -444,6 +445,7 @@ mod tests {
                 stats: None,
                 quote: None,
                 pet: false,
+                pet_kind: home_screen::pet::PetKind::FishingCat,
             };
             let (tree, _) = home_screen::HomeUi::build(&mut text, &styles, &home, 1264);
             let mut ui = aristotle_ui::ui::Ui::with_screen(tree, text, screen);

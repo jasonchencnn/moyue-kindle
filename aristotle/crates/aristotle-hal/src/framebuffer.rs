@@ -40,12 +40,14 @@
 //! a request in another layout with EINVAL, so guessing would leave the panel
 //! blank.
 
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use aristotle_screen::model::KoboModel;
 
@@ -511,16 +513,7 @@ pub struct UpdateWaiter {
 
 impl UpdateWaiter {
     pub fn wait(&self, marker: u32) -> io::Result<()> {
-        match self.backend {
-            Backend::Kobo(_) => crate::kobo::wait_for_update(&self.file, marker),
-            Backend::Kindle(_) => {
-                let mut data = UpdateMarkerData {
-                    update_marker: marker,
-                    collision_test: 0,
-                };
-                ioctl(&self.file, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &mut data)
-            }
-        }
+        wait_for_update(&self.file, self.backend, marker)
     }
 }
 
@@ -636,6 +629,13 @@ fn full_update(platform: Platform, waveform: Waveform, full: bool) -> bool {
 
 /// The flags for this platform/waveform, on top of the caller's.
 fn platform_flags(platform: Platform, waveform: Waveform, flags: u32) -> u32 {
+    // MTK hwtcon has no i.MX PXP inversion flag. Its day waveforms receive
+    // already inverted pixels in software night mode.
+    let flags = if platform == Platform::Mtk {
+        flags & !EPDC_FLAG_ENABLE_INVERSION
+    } else {
+        flags
+    };
     // An any-to-2-bit DU update needs the monochrome flag when it is not
     // dithered. A2 is left alone: forcing it would crush antialiased glyphs.
     if matches!(platform, Platform::K51 | Platform::Mtk) && waveform == Waveform::DU {
@@ -732,13 +732,68 @@ fn send_update_kindle(
                 swipe_data: SwipeData::default(),
                 ..Default::default()
             };
-            ioctl(file, MXCFB_SEND_UPDATE_MTK, &mut mtk)
+            traced_update_ioctl(
+                file,
+                MXCFB_SEND_UPDATE_MTK,
+                &mut mtk,
+                format_args!(
+                    "MXCFB_SEND_UPDATE_MTK marker={marker:#x} waveform={} full={full} flags={flags:#x} rect={rect:?}",
+                    waveform.0
+                ),
+            )
         }
         Platform::KoboImx => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Platform::KoboImx is a label; Kobo updates go through crate::kobo",
         )),
     }
+}
+
+fn wait_for_update(file: &File, backend: Backend, marker: u32) -> io::Result<()> {
+    match backend {
+        Backend::Kobo(_) => crate::kobo::wait_for_update(file, marker),
+        Backend::Kindle(platform) => {
+            let mut data = UpdateMarkerData {
+                update_marker: marker,
+                collision_test: 0,
+            };
+            traced_update_ioctl(
+                file,
+                MXCFB_WAIT_FOR_UPDATE_COMPLETE,
+                &mut data,
+                format_args!(
+                    "MXCFB_WAIT_FOR_UPDATE_COMPLETE platform={platform:?} marker={marker:#x}"
+                ),
+            )
+        }
+    }
+}
+
+fn traced_update_ioctl<T>(
+    file: &File,
+    request: libc::c_ulong,
+    data: &mut T,
+    operation: fmt::Arguments<'_>,
+) -> io::Result<()> {
+    static PERF: OnceLock<bool> = OnceLock::new();
+    let trace = *PERF.get_or_init(|| std::env::var("ARISTOTLE_PERF").is_ok_and(|v| v == "1"));
+    let start = Instant::now();
+    if trace {
+        eprintln!("[perf] {operation}: begin");
+    }
+    let result = ioctl(file, request, data);
+    if let Err(error) = &result {
+        // A failed submit has no marker to wait on. A failed completion wait
+        // retires the marker in the caller. Reissuing either ioctl could
+        // submit duplicate work or wait again on a consumed marker.
+        eprintln!(
+            "aristotle: {operation}: {error} after {:?}",
+            start.elapsed()
+        );
+    } else if trace {
+        eprintln!("[perf] {operation}: finished in {:?}", start.elapsed());
+    }
+    result
 }
 
 pub(crate) fn ioctl<T>(file: &File, request: libc::c_ulong, arg: *mut T) -> io::Result<()> {
@@ -938,9 +993,10 @@ impl Framebuffer {
     /// framebuffer keeps day pixels, so screenshots of `/dev/fb0` show the
     /// day picture. The inversion only reaches the panel with the next
     /// update of each region, so follow a switch with a full update of the
-    /// whole screen.
+    /// whole screen. MTK framebuffers support software inversion only.
     pub fn set_hw_invert(&self, on: bool) {
-        self.invert.store(on, Ordering::Relaxed);
+        self.invert
+            .store(on && self.platform() != Platform::Mtk, Ordering::Relaxed);
     }
 
     pub fn hw_invert(&self) -> bool {
@@ -1147,16 +1203,7 @@ impl Framebuffer {
     /// Block until the update with `marker` has been displayed.
     pub fn wait(&self, marker: Option<u32>) -> io::Result<()> {
         let Some(marker) = marker else { return Ok(()) };
-        match self.backend {
-            Backend::Kobo(_) => crate::kobo::wait_for_update(&self.file, marker),
-            Backend::Kindle(_) => {
-                let mut data = UpdateMarkerData {
-                    update_marker: marker,
-                    collision_test: 0,
-                };
-                ioctl(&self.file, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &mut data)
-            }
-        }
+        wait_for_update(&self.file, self.backend, marker)
     }
 
     /// Draw a thick line by stamping squares of half-width `r` along it, spaced
@@ -1523,6 +1570,20 @@ mod tests {
         );
         assert_eq!(platform_flags(Platform::Rex, Waveform::DU, 0), 0);
         assert_eq!(platform_flags(Platform::Mtk, Waveform::A2, 0), 0);
+    }
+
+    #[test]
+    fn mtk_strips_pxp_inversion_from_update_flags() {
+        let invert = EPDC_FLAG_ENABLE_INVERSION;
+        assert_eq!(platform_flags(Platform::Mtk, Waveform::GC16, invert), 0);
+        assert_eq!(
+            platform_flags(Platform::Mtk, Waveform::DU, invert),
+            EPDC_FLAG_FORCE_MONOCHROME
+        );
+        assert_eq!(
+            platform_flags(Platform::Rex, Waveform::GC16, invert),
+            invert
+        );
     }
 
     #[test]

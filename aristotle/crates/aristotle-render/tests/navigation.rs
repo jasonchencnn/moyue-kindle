@@ -15,6 +15,10 @@ use aristotle_render::mobi::{write_epub, Mobi, MobiInfo};
 use aristotle_render::style::Style;
 
 fn data_dir() -> Option<PathBuf> {
+    // This test binary exercises Plato's byte locations, including for MOBI
+    // conversions. Keep its backend explicit in builds that also link crengine.
+    static SELECT_ENGINE: std::sync::Once = std::sync::Once::new();
+    SELECT_ENGINE.call_once(|| std::env::set_var("ARISTOTLE_EPUB_ENGINE", "plato"));
     let dir = std::env::var_os("ARISTOTLE_RENDER_DATA")
         .map(PathBuf::from)
         .or_else(|| cache_dir().map(|c| c.join("render/host/data")))?;

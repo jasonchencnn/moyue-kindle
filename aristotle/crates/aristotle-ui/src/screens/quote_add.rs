@@ -96,7 +96,7 @@ impl QuoteAddState {
             if !self.keyboard.all_candidates.is_empty() {
                 self.keyboard
                     .committed
-                    .push(self.keyboard.all_candidates[0]);
+                    .push_str(&self.keyboard.all_candidates[0]);
             } else {
                 self.keyboard.committed.push_str(&self.keyboard.pinyin);
             }
@@ -172,6 +172,13 @@ impl QuoteAddState {
             kb_action::MODE_EN => {
                 self.keyboard.set_mode(InputMode::English);
                 self.sync_committed_from_keyboard();
+                QuoteAddOutcome::Changed
+            }
+            kb_action::SCHEME_FULL
+            | kb_action::SCHEME_XIAOHE
+            | kb_action::SCHEME_ZIRANMA
+            | kb_action::SCHEME_CYCLE => {
+                crate::keyboard::handle_action(&mut self.keyboard, id);
                 QuoteAddOutcome::Changed
             }
             kb_action::TOGGLE_PAGE => {

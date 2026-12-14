@@ -362,6 +362,63 @@ impl ReaderBarConfig {
         self.text_top_ref_px() != other.text_top_ref_px()
             || self.text_bottom_ref_px() != other.text_bottom_ref_px()
     }
+
+    /// Whether the active header or footer displays a live clock (either
+    /// directly via [`BarItem::Clock`] or inside [`BarItem::DeviceStatusGroup`]).
+    pub const fn shows_clock(self) -> bool {
+        let mut i = 0;
+        while i < 3 {
+            if self.show_header
+                && matches!(
+                    self.header_slots[i],
+                    BarItem::Clock | BarItem::DeviceStatusGroup
+                )
+            {
+                return true;
+            }
+            if self.show_footer
+                && matches!(
+                    self.footer_slots[i],
+                    BarItem::Clock | BarItem::DeviceStatusGroup
+                )
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Whether the active header or footer displays live battery status
+    /// (either via [`BarItem::Battery`] or [`BarItem::DeviceStatusGroup`]).
+    pub const fn shows_battery(self) -> bool {
+        let mut i = 0;
+        while i < 3 {
+            if self.show_header
+                && matches!(
+                    self.header_slots[i],
+                    BarItem::Battery | BarItem::DeviceStatusGroup
+                )
+            {
+                return true;
+            }
+            if self.show_footer
+                && matches!(
+                    self.footer_slots[i],
+                    BarItem::Battery | BarItem::DeviceStatusGroup
+                )
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Whether any visible bar slot displays live system status (clock or battery).
+    pub const fn shows_live_status(self) -> bool {
+        self.shows_clock() || self.shows_battery()
+    }
 }
 
 #[cfg(test)]
@@ -412,5 +469,23 @@ mod tests {
         assert_eq!(full.text_bottom_ref_px(), FOOTER_BOTTOM_STANDARD_REF);
         assert_eq!(immersive.text_top_ref_px(), HEADER_TOP_HIDDEN_REF);
         assert_eq!(immersive.text_bottom_ref_px(), FOOTER_BOTTOM_HIDDEN_REF);
+    }
+
+    #[test]
+    fn live_status_detection_includes_device_status_group() {
+        let full = ReaderBarConfig::for_preset(ReaderBarPreset::Full);
+        assert!(full.shows_clock());
+        assert!(full.shows_battery());
+        assert!(full.shows_live_status());
+
+        let minimal = ReaderBarConfig::for_preset(ReaderBarPreset::Minimal);
+        assert!(minimal.shows_clock());
+        assert!(!minimal.shows_battery());
+        assert!(minimal.shows_live_status());
+
+        let immersive = ReaderBarConfig::for_preset(ReaderBarPreset::Immersive);
+        assert!(!immersive.shows_clock());
+        assert!(!immersive.shows_battery());
+        assert!(!immersive.shows_live_status());
     }
 }

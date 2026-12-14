@@ -39,7 +39,7 @@ use crate::tree::{
     pages, ActionId, Constraints, Cross, Feedback, Kind, Node, NodeId, PaintCx, Refresh, Tree,
     Widget,
 };
-use crate::widgets::{series_number, Cover, CoverMark, GrayImage};
+use crate::widgets::{series_number, Cover, CoverMark, CoverSyncState, GrayImage};
 use aristotle_i18n::{tf, tr, trn, Msg, Plural};
 
 /// Reading state of a book, as the library index keeps it.
@@ -57,6 +57,8 @@ pub enum Status {
 /// for the cover badge and for channel-isolated cloud sync.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BookSource {
+    /// Downloaded from the primary Moyue Cloud library.
+    Moyue,
     /// Side-loaded over USB or Wi-Fi transfer.
     #[default]
     Local,
@@ -72,6 +74,7 @@ impl BookSource {
     /// Short localized badge shown on the book cover and list metadata.
     pub fn label(self) -> &'static str {
         tr(match self {
+            BookSource::Moyue => return super::moyue::name(),
             BookSource::Local => Msg::LibrarySourceLocal,
             BookSource::Readest => Msg::LibrarySourceReadest,
             BookSource::WeRead => Msg::LibrarySourceWeread,
@@ -101,6 +104,12 @@ pub struct Book {
     pub folder: Option<String>,
     /// Origin channel of this book (Local / Readest / WeRead).
     pub source: BookSource,
+    /// Whether the book file is on the reader's cloud; drawn as a small
+    /// icon on the cover in the 3-column shelf.
+    pub sync: CoverSyncState,
+    /// True when the book is listed by Moyue Cloud but its file is not on
+    /// the device yet: tapping the card downloads it and then opens it.
+    pub cloud_only: bool,
 }
 
 impl Book {
@@ -124,12 +133,53 @@ impl Book {
             series: None,
             folder: None,
             source: BookSource::Local,
+            sync: CoverSyncState::Unsaved,
+            cloud_only: false,
         }
     }
 
     pub fn with_source(mut self, source: BookSource) -> Self {
         self.source = source;
         self
+    }
+
+    pub fn with_sync(mut self, sync: CoverSyncState) -> Self {
+        self.sync = sync;
+        self.cloud_only = sync == CoverSyncState::CloudOnly;
+        self
+    }
+
+    /// Marks a book that Moyue Cloud lists and the device does not hold yet.
+    /// Such a book always belongs to the cloud, so its source says so.
+    pub fn with_cloud_only(mut self) -> Self {
+        self.cloud_only = true;
+        self.sync = CoverSyncState::CloudOnly;
+        self.source = BookSource::Moyue;
+        self
+    }
+
+    /// The unified storage provenance label for this book:
+    /// - `本地` (Local only)
+    /// - `云端` (Cloud only, not downloaded)
+    /// - `本地+云端` (Local + Cloud synced)
+    /// - `同步中` (Pending upload)
+    pub fn storage_state_label(&self) -> &'static str {
+        if self.cloud_only || self.sync == CoverSyncState::CloudOnly {
+            super::moyue::text("云端", "Cloud")
+        } else {
+            match self.sync {
+                CoverSyncState::Synced => super::moyue::text("本地+云端", "Local + Cloud"),
+                CoverSyncState::Pending => self.sync.label(),
+                CoverSyncState::CloudOnly => super::moyue::text("云端", "Cloud"),
+                CoverSyncState::Unsaved => super::moyue::text("本地", "Local"),
+            }
+        }
+    }
+
+    /// The cloud state in words, for the list rows; empty when the book was
+    /// never compared with the cloud (where `source.label()` already says "本地").
+    pub fn cloud_state_label(&self) -> Option<&'static str> {
+        (self.sync != CoverSyncState::Unsaved).then(|| self.storage_state_label())
     }
 
     pub fn with_format(mut self, format: &str) -> Self {
@@ -194,18 +244,26 @@ pub enum View {
     Shelves,
     Folders,
     Series,
+    Cloud,
 }
 
 impl View {
-    pub const ALL: [View; 4] = [View::Books, View::Shelves, View::Folders, View::Series];
+    pub const ALL: [View; 5] = [
+        View::Books,
+        View::Shelves,
+        View::Folders,
+        View::Series,
+        View::Cloud,
+    ];
 
     pub fn label(self) -> &'static str {
-        tr(match self {
-            View::Books => Msg::LibraryViewBooks,
-            View::Shelves => Msg::LibraryViewShelves,
-            View::Folders => Msg::LibraryViewFolders,
-            View::Series => Msg::LibraryViewSeries,
-        })
+        match self {
+            View::Books => tr(Msg::LibraryViewBooks),
+            View::Shelves => tr(Msg::LibraryViewShelves),
+            View::Folders => tr(Msg::LibraryViewFolders),
+            View::Series => tr(Msg::LibraryViewSeries),
+            View::Cloud => super::moyue::text("墨阅云", "Cloud"),
+        }
     }
 }
 
@@ -236,6 +294,37 @@ impl Filter {
             Filter::Reading => b.status == Status::Reading,
             Filter::New => b.status == Status::Unread,
             Filter::Finished => b.status == Status::Finished,
+        }
+    }
+}
+
+/// The scope of the unified shelf: the merged Moyue Library (local books
+/// first, then cloud-only books when signed in) or only the books whose files
+/// are already on the device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LibraryLens {
+    /// Unified Moyue Library: local books first, cloud-only books after.
+    #[default]
+    All,
+    /// Only the books whose file is stored on the device.
+    Downloaded,
+}
+
+impl LibraryLens {
+    pub const ALL: [LibraryLens; 2] = [LibraryLens::All, LibraryLens::Downloaded];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LibraryLens::All => super::moyue::text("墨阅书库", "Moyue Library"),
+            LibraryLens::Downloaded => super::moyue::text("已下载", "Downloaded"),
+        }
+    }
+
+    /// Whether `b` belongs to this lens.
+    pub fn accepts(self, b: &Book) -> bool {
+        match self {
+            LibraryLens::All => true,
+            LibraryLens::Downloaded => !b.cloud_only,
         }
     }
 }
@@ -353,6 +442,12 @@ pub mod action {
     pub const WIFI_TRANSFER: ActionId = 40;
     /// Cloud library segment
     pub const CLOUD_LIBRARY: ActionId = 41;
+    /// The primary Moyue Cloud shelf.
+    pub const MOYUE_LIBRARY: ActionId = 69_900;
+    /// Upload all books in the local index, independent of the active filter.
+    pub const MOYUE_SYNC_ALL: ActionId = 69_901;
+    /// Upload one book on the current page.
+    pub const MOYUE_SYNC_BOOK: ActionId = 74_000;
     /// Scan button
     pub const SCAN: ActionId = 42;
     /// WeRead library segment
@@ -390,6 +485,11 @@ pub mod action {
     /// `ALPHA_BASE + i` selects `ALPHA_BUCKETS[i]` (`0..27`).
     pub const ALPHA_BASE: ActionId = 60;
 
+    /// `LENS + i` selects `LibraryLens::ALL[i]`: the unified shelf's scope.
+    /// The three ids sit clear of the filter's, the view's, the jump
+    /// dialog's, the alphabet's and the status bar's.
+    pub const LENS: ActionId = 15;
+
     /// Bounded number of page-relative row action slots (`0..PAGE_ACTION_SLOTS`).
     ///
     /// Every rendered page (list or grid) fits far fewer than 64 items, so
@@ -408,6 +508,8 @@ pub mod action {
 /// Which cell of the "Local / Cloud" segmented control is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Segment {
+    /// The primary Moyue Cloud shelf.
+    Moyue,
     Local,
     Cloud,
     Weread,
@@ -432,8 +534,14 @@ pub struct ChannelVisibility {
 }
 
 thread_local! {
+    static MOYUE_VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BOOKSOURCE_VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ZLIBRARY_VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Show the primary cloud channel while building app shelves.
+pub fn with_moyue_channel<T>(render: impl FnOnce() -> T) -> T {
+    with_channel_visibility(&MOYUE_VISIBLE, true, render)
 }
 
 /// Apply the BookSource preference while the app builds its shared shelf chrome.
@@ -465,6 +573,11 @@ fn with_channel_visibility<T>(
 }
 
 impl ChannelVisibility {
+    /// Whether the app presents Moyue Cloud as its primary source.
+    pub fn moyue(self) -> bool {
+        MOYUE_VISIBLE.get()
+    }
+
     /// Whether the app enabled Cloud BookSource for this shelf.
     pub fn booksource(self) -> bool {
         BOOKSOURCE_VISIBLE.get()
@@ -646,6 +759,13 @@ pub fn segment_control_channels(
     channels: ChannelVisibility,
 ) -> NodeId {
     let mut cells: Vec<(Segment, String, Option<ActionId>)> = Vec::new();
+    if MOYUE_VISIBLE.get() || selected == Segment::Moyue {
+        cells.push((
+            Segment::Moyue,
+            super::moyue::name().into(),
+            (selected != Segment::Moyue).then_some(action::MOYUE_LIBRARY),
+        ));
+    }
     cells.push((Segment::Local, String::new(), local));
     if channels.readest {
         cells.push((
@@ -683,22 +803,87 @@ pub fn segment_control_channels(
         ));
     }
     let compact = cells.len() > 3;
-    let local_label = if cells.len() == 6 {
+    let local_label = if cells.len() >= 6 {
         BookSource::Local.label().to_string()
     } else {
         segment_local_label(local_books_count, compact)
     };
+    let cells = cells
+        .into_iter()
+        .map(|(segment, label, id)| {
+            let label = match segment {
+                Segment::Local => local_label.clone(),
+                Segment::Cloud if compact => BookSource::Readest.label().to_string(),
+                _ => label,
+            };
+            (label, segment == selected, id)
+        })
+        .collect();
+    segment_row(t, s, cells)
+}
+
+/// The segment of the unified shelf: its scope (`墨阅书库 / 已下载`), then
+/// the cloud channels Settings turns on.
+///
+/// `墨阅书库` merges the local shelf and Moyue Cloud into one unified library
+/// (local books first, cloud-only books after), so signing out leaves no
+/// separate cloud tab or residual cloud entries.
+pub fn segment_control_scope(
+    t: &mut Tree,
+    s: &Styles,
+    lens: LibraryLens,
+    readest: Option<ActionId>,
+    weread: Option<ActionId>,
+    jianguoyun: Option<ActionId>,
+    channels: ChannelVisibility,
+) -> NodeId {
+    let mut cells: Vec<(String, bool, Option<ActionId>)> = Vec::new();
+    for (i, candidate) in LibraryLens::ALL.iter().enumerate() {
+        let chosen = *candidate == lens;
+        let id = (!chosen).then_some(action::LENS + i as ActionId);
+        cells.push((candidate.label().to_string(), chosen, id));
+    }
+    if channels.readest {
+        cells.push((tr(Msg::LibrarySegmentCloud).to_string(), false, readest));
+    }
+    if channels.weread {
+        cells.push((tr(Msg::LibrarySegmentWeread).to_string(), false, weread));
+    }
+    if channels.jianguoyun {
+        cells.push((
+            tr(Msg::LibrarySegmentJianguoyun).to_string(),
+            false,
+            jianguoyun,
+        ));
+    }
+    if channels.booksource() {
+        cells.push((
+            tr(Msg::BooksourceChannel).to_string(),
+            false,
+            Some(super::booksource_shelf::action::CHANNEL),
+        ));
+    }
+    if channels.zlibrary() {
+        cells.push((
+            tr(Msg::ZlibraryTitle).to_string(),
+            false,
+            Some(super::zlibrary::action::CHANNEL),
+        ));
+    }
+    segment_row(t, s, cells)
+}
+
+/// Draws the cells of a segmented control: equal cells in a rounded frame,
+/// the chosen one inverted. Four or more cells use the compact font and share
+/// the row between spacers.
+fn segment_row(t: &mut Tree, s: &Styles, cells: Vec<(String, bool, Option<ActionId>)>) -> NodeId {
+    let compact = cells.len() > 3;
     let mut nodes = Vec::new();
     if compact {
         nodes.push(t.spacer(1));
     }
-    for (segment, label, id) in cells {
-        let label = match segment {
-            Segment::Local => &local_label,
-            Segment::Cloud if compact => BookSource::Readest.label(),
-            _ => &label,
-        };
-        nodes.push(segment_cell(t, s, label, segment == selected, id, compact));
+    for (label, chosen, id) in cells {
+        nodes.push(segment_cell(t, s, &label, chosen, id, compact));
         if compact {
             nodes.push(t.spacer(1));
         }
@@ -764,9 +949,13 @@ pub struct Shelf<'a> {
 
 /// Optional filters and controls layered onto the local library screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LibraryOptions {
+pub struct LibraryOptions<'a> {
+    /// The status of the most recent manual Moyue upload.
+    pub moyue_message: Option<&'a str>,
     /// Active A–Z / `#` letter filter, if any.
     pub alpha_filter: Option<char>,
+    /// The scope chosen in the unified shelf's filter row.
+    pub lens: LibraryLens,
 }
 
 /// Handles to the nodes the library updates in place.
@@ -928,7 +1117,7 @@ impl Library {
         shelf: &Shelf,
         size: Size,
         channels: ChannelVisibility,
-        options: LibraryOptions,
+        options: LibraryOptions<'_>,
     ) -> (Tree, Self) {
         Self::build_shelf_with_theme(text, s, shelf, size, channels, options, None)
     }
@@ -940,7 +1129,7 @@ impl Library {
         shelf: &Shelf,
         size: Size,
         channels: ChannelVisibility,
-        options: LibraryOptions,
+        options: LibraryOptions<'_>,
         theme: Option<(&PageTheme, Option<LibraryLayout>)>,
     ) -> (Tree, Self) {
         let card_template = theme.and_then(|(theme, _)| theme.page.library_card());
@@ -960,6 +1149,12 @@ impl Library {
         let bar = status_line(&mut t, s, &shelf.status);
         let status = t.pad(Insets::new(0, home_margin(), 0, home_margin()), bar.root);
         let mut column = vec![status];
+        // The reference-pixel height of the status bar; every other piece of
+        // chrome the screen stacks reports its own height below.
+        let mut chrome = GridChrome {
+            above: crate::status::STATUS_H,
+            below: crate::nav::HEIGHT + MIN_TARGET,
+        };
 
         // Build the sort button only where it is attached, avoiding orphaned nodes.
         let build_sort_btn = |t: &mut Tree, compact: bool| {
@@ -996,10 +1191,19 @@ impl Library {
                 let search_btn = icon_button(&mut t, Icon::Search, 44, action::SEARCH);
                 let wifi_btn = icon_button(&mut t, Icon::Upload, 44, action::WIFI_TRANSFER);
                 let toggle = icon_button(&mut t, toggle_icon, 44, action::TOGGLE_LAYOUT);
-                let buttons = t.add(
-                    Node::row(8).cross(Cross::Center),
-                    [alpha_btn, search_btn, wifi_btn, toggle],
-                );
+                // The cloud upload sits in the header on the unified shelf, so
+                // it costs no row of its own above the grid.
+                let mut buttons_row = vec![alpha_btn];
+                if MOYUE_VISIBLE.get() {
+                    buttons_row.push(moyue_button(
+                        &mut t,
+                        s,
+                        super::moyue::text("同步", "Sync"),
+                        action::MOYUE_SYNC_ALL,
+                    ));
+                }
+                buttons_row.extend([search_btn, wifi_btn, toggle]);
+                let buttons = t.add(Node::row(8).cross(Cross::Center), buttons_row);
                 let fill = t.spacer(1);
                 let header = t.add(Node::row(0).cross(Cross::Center), [title, fill, buttons]);
                 let header_h = if layout == LibraryLayout::Grid {
@@ -1010,21 +1214,36 @@ impl Library {
                 let header = t.fixed(None, Some(header_h), Some(header));
                 let header = t.pad(Insets::new(0, home_margin(), 0, home_margin()), header);
                 column.push(header);
+                chrome.above += header_h;
 
                 // Segmented control: Local + enabled cloud sources (omitted when
                 // every cloud channel is turned off in Settings).
-                if channels.count() > 0 {
-                    let seg_box = segment_control_channels(
-                        &mut t,
-                        s,
-                        shelf.local_books_count,
-                        Segment::Local,
-                        None,
-                        channels.readest.then_some(action::CLOUD_LIBRARY),
-                        channels.weread.then_some(action::WEREAD_LIBRARY),
-                        channels.jianguoyun.then_some(action::JIANGUOYUN_LIBRARY),
-                        channels,
-                    );
+                if channels.count() > 0 || MOYUE_VISIBLE.get() {
+                    // The unified shelf's segment is its scope: 全部 / 墨阅云 /
+                    // 已下载, then the enabled channels beside it.
+                    let seg_box = if MOYUE_VISIBLE.get() {
+                        segment_control_scope(
+                            &mut t,
+                            s,
+                            options.lens,
+                            channels.readest.then_some(action::CLOUD_LIBRARY),
+                            channels.weread.then_some(action::WEREAD_LIBRARY),
+                            channels.jianguoyun.then_some(action::JIANGUOYUN_LIBRARY),
+                            channels,
+                        )
+                    } else {
+                        segment_control_channels(
+                            &mut t,
+                            s,
+                            shelf.local_books_count,
+                            Segment::Local,
+                            None,
+                            channels.readest.then_some(action::CLOUD_LIBRARY),
+                            channels.weread.then_some(action::WEREAD_LIBRARY),
+                            channels.jianguoyun.then_some(action::JIANGUOYUN_LIBRARY),
+                            channels,
+                        )
+                    };
                     let seg_box = t.fixed(None, Some(76), Some(seg_box));
                     let bottom_margin = if layout == LibraryLayout::Grid {
                         spec.segment_gap
@@ -1036,6 +1255,17 @@ impl Library {
                         seg_box,
                     );
                     column.push(seg_control);
+                    chrome.above += SEGMENT_H + bottom_margin;
+                }
+                if MOYUE_VISIBLE.get() {
+                    if let Some(message) = options.moyue_message {
+                        let mut line =
+                            Paragraph::plain(message, s.font_xs().gray(INK_2), Align::Right);
+                        line.style.max_lines = Some(1);
+                        let line = t.text(line);
+                        column.push(t.pad(Insets::vh(0, home_margin()), line));
+                        chrome.above += line_ref(s, &s.font_xs());
+                    }
                 }
             }
             Place::Folder { name } | Place::Series { name } | Place::Shelf { name, .. } => {
@@ -1074,6 +1304,11 @@ impl Library {
                 let g = t.gap(1, Space::S);
                 let rule = t.rule(2, RULE);
                 column.extend([header, g, rule]);
+                // A shelf keeps its title to two lines; the rule and the gap
+                // under it are fixed. Reserving the two lines keeps a grid
+                // page whole even for a long shelf name.
+                chrome.above +=
+                    2 * line_ref(s, &s.headline()) + line_ref(s, &s.small()) + Space::S + 2;
 
                 if let Place::Shelf { name, .. } = shelf.place {
                     let manage = shelf_action_pill(
@@ -1100,6 +1335,7 @@ impl Library {
                     let bar = t.add(Node::row(12).cross(Cross::Center), [manage, rename, delete]);
                     let bar = t.pad(Insets::new(16, home_margin(), 0, home_margin()), bar);
                     column.push(bar);
+                    chrome.above += SHELF_ACTION_BAR_H;
                     delete_shelf_overlay = Some(build_delete_shelf_overlay(&mut t, s, name));
                 }
             }
@@ -1129,7 +1365,8 @@ impl Library {
             let sort_w = measure_px(text, shelf.sort, &s.font_link()) + 56;
             let tools_w = scan_w + sort_w + 24;
 
-            let compact_tabs = base_tabs_w + 3 * 28 + tools_w + 32 > available;
+            let gap_count = View::ALL.len().saturating_sub(1) as i32;
+            let compact_tabs = base_tabs_w + gap_count * 28 + tools_w + 32 > available;
             let sm_tabs_w: i32 = View::ALL
                 .iter()
                 .map(|v| {
@@ -1141,7 +1378,8 @@ impl Library {
                     measure_px(text, v.label(), &st)
                 })
                 .sum();
-            let ultra_compact = compact_tabs && (sm_tabs_w + 3 * 18 + tools_w + 48 > available);
+            let ultra_compact =
+                compact_tabs && (sm_tabs_w + gap_count * 18 + tools_w + 48 > available);
             let tab_gap = if ultra_compact {
                 12
             } else if compact_tabs {
@@ -1237,12 +1475,13 @@ impl Library {
             let tabs_row = t.fixed(None, Some(tabs_h), Some(tabs_row));
             let tabs_row = t.pad(Insets::new(0, home_margin(), 0, home_margin()), tabs_row);
             column.push(tabs_row);
+            chrome.above += tabs_h;
         }
 
         // Shelf filter chips in the books view, or New shelf button in the shelves view.
         let filter = match shelf.place {
             Place::Home {
-                view: View::Books,
+                view: View::Books | View::Cloud,
                 filter,
             } => {
                 let available = (width - 2 * home_margin()).max(1);
@@ -1284,6 +1523,9 @@ impl Library {
                 let is_grid = layout == LibraryLayout::Grid;
                 let chips_row = t.add(Node::column(0).hidden(is_grid), [chips_pad]);
                 column.push(chips_row);
+                if !is_grid {
+                    chrome.above += 28 + chip_h(s);
+                }
                 Some(filter)
             }
             Place::Home {
@@ -1307,6 +1549,7 @@ impl Library {
                 let bar = t.add(Node::row(0).cross(Cross::Center), [create_btn]);
                 let bar = t.pad(Insets::new(20, home_margin(), 0, home_margin()), bar);
                 column.push(bar);
+                chrome.above += 20 + 68;
                 None
             }
             _ => None,
@@ -1332,6 +1575,9 @@ impl Library {
                         if super::search::alpha_bucket(item_title(item)) != letter {
                             continue;
                         }
+                    }
+                    if !lens_accepts(options.lens, item) {
+                        continue;
                     }
                     if let Item::Book(b) = item {
                         if filter.is_some_and(|f| !f.accepts(b)) {
@@ -1423,8 +1669,25 @@ impl Library {
             }
             LibraryLayout::Grid => {
                 let available = (width - 2 * home_margin()).max(1);
+                // Two whole rows of three covers, every time: the covers are
+                // solved from the page the chrome leaves, so a taller header
+                // or the new scope row shrinks them a little instead of
+                // leaving the second row blank (FIX-KO2-CLOUD-QR-001).
+                let grid_page_h = chrome.page_height(
+                    (size.h as f32 * 300.0 / s.density.dpi() as f32).round() as i32,
+                    spec,
+                );
+                let grid_info_h = grid_card_info_h(s, spec, card_template);
                 let metrics = card_template.map_or_else(
-                    || spec.grid(available, landscape),
+                    || {
+                        spec.grid_page(
+                            available,
+                            landscape,
+                            grid_page_h,
+                            grid_info_h,
+                            crate::layout_spec::LibraryGrid::ROWS,
+                        )
+                    },
                     |card| {
                         let min = MIN_TARGET + 1;
                         let columns = (card.columns().max(2) as i32).min((available / min).max(1));
@@ -1436,8 +1699,20 @@ impl Library {
                             } else {
                                 spec.max_cover_w
                             });
-                        let cover_h =
-                            (cover_w as f32 / card.cover_ratio.unwrap_or(0.75)).round() as i32;
+                        let ratio = card.cover_ratio.unwrap_or(0.75);
+                        let cover_h = (cover_w as f32 / ratio).round() as i32;
+                        // A themed card keeps its own columns and ratio; only
+                        // its height gives way when two rows would not fit.
+                        let fit_h = spec.grid_card_h(
+                            grid_page_h,
+                            grid_info_h,
+                            crate::layout_spec::LibraryGrid::ROWS,
+                        );
+                        let cover_h = if fit_h > 0 {
+                            cover_h.min((fit_h as f32 * ratio).round() as i32)
+                        } else {
+                            cover_h
+                        };
                         LibraryGrid {
                             columns: columns as usize,
                             cover_w,
@@ -1461,6 +1736,9 @@ impl Library {
                         if super::search::alpha_bucket(item_title(item)) != letter {
                             continue;
                         }
+                    }
+                    if !lens_accepts(options.lens, item) {
+                        continue;
                     }
                     if let Item::Book(b) = item {
                         if filter.is_some_and(|f| !f.accepts(b)) {
@@ -1725,6 +2003,10 @@ impl Library {
         } else {
             format!("{author} · {} · {}", b.format, src_lbl)
         };
+        let meta_str = match b.cloud_state_label() {
+            Some(state) => format!("{meta_str} · {state}"),
+            None => meta_str,
+        };
         let meta_str = if themed.is_some_and(|card| card.show_author == Some(false)) {
             meta_str.trim_start_matches(" · ")
         } else {
@@ -1791,9 +2073,28 @@ impl Library {
         card_children.push(more_btn);
 
         let card_row = t.add(Node::row(28).cross(Cross::Center), card_children);
-        let card_pad = t.pad(Insets::new(35, 24, 36, 24), card_row);
+        // A cloud-only book has nothing to upload: its card is the download,
+        // and the sync button would ask the cloud for a file it already holds.
+        let uploadable = MOYUE_VISIBLE.get() && !b.cloud_only;
+        let main = if uploadable {
+            let upload = moyue_button(
+                t,
+                s,
+                super::moyue::sync_book(),
+                action::MOYUE_SYNC_BOOK + slot,
+            );
+            let upload = right_aligned(t, upload);
+            t.add(Node::column(0).cross(Cross::Stretch), [card_row, upload])
+        } else {
+            card_row
+        };
+        let card_pad = t.pad(Insets::new(35, 24, 36, 24), main);
         let card_bg = t.add(Node::column(0).bg(CARD).border(0, 0, 24), [card_pad]);
-        let card_fixed = t.fixed(None, Some(215), Some(card_bg));
+        let card_fixed = t.fixed(
+            None,
+            Some(if uploadable { 275 } else { 215 }),
+            Some(card_bg),
+        );
         let row = t.add(
             Node::new(Kind::MinSize(crate::geom::Size::new(0, MIN_TARGET)))
                 .action(id)
@@ -1861,12 +2162,16 @@ impl Library {
         id: ActionId,
         themed: Option<&LibraryCard>,
     ) -> (NodeId, NodeId) {
+        let sync = MOYUE_VISIBLE.get().then_some(b.sync);
         let cover = Cover::new(&b.title, &b.author, s.family)
             .with_mark(b.mark())
             .with_source_tag(b.source.label())
+            .with_sync(sync)
             .with_image(b.cover.clone().filter(|_| covers == CoverMode::Photos));
         let cover_node = t.custom(cover);
         let frame = themed.map_or(cover_node, |card| framed_cover(t, cover_node, card));
+        // The 3-column shelf marks cloud state in the cover's top-left corner
+        // instead of a text button under the title.
         let cover_box = t.fixed(Some(card_w), Some(cover_h), Some(frame));
 
         let mut tp = Paragraph::plain(&b.title, s.font_sm().bold().line_height(1.3), Align::Left);
@@ -1912,7 +2217,7 @@ impl Library {
         if !themed.is_some_and(|card| card.show_progress == Some(false)) {
             children.extend([g2, status]);
         }
-        let col = t.add(Node::column(0).cross(Cross::Start), children);
+        let col = t.add(Node::column(0).cross(Cross::Stretch), children);
         let col = t.fixed(Some(card_w), None, Some(col));
         let cell = t.add(
             Node::new(Kind::MinSize(crate::geom::Size::new(
@@ -2132,6 +2437,11 @@ impl Library {
         self.resolve_slot(action::ITEM_MORE, id)
     }
 
+    /// Resolve a visible single-book Moyue Cloud action.
+    pub fn moyue_index(&self, id: ActionId) -> Option<usize> {
+        self.resolve_slot(action::MOYUE_SYNC_BOOK, id)
+    }
+
     fn resolve_slot(&self, base: ActionId, id: ActionId) -> Option<usize> {
         let slot = id.checked_sub(base)?;
         if slot >= action::PAGE_ACTION_SLOTS {
@@ -2313,6 +2623,107 @@ fn build_jump_overlay(t: &mut Tree, s: &Styles) -> (NodeId, NodeId) {
     (root, jump_label)
 }
 
+fn right_aligned(t: &mut Tree, child: NodeId) -> NodeId {
+    let spacer = t.spacer(1);
+    t.add(Node::row(0).cross(Cross::Center), [spacer, child])
+}
+
+const MOYUE_BUTTON_H: i32 = 50;
+
+/// The height of the segmented control, in reference pixels.
+const SEGMENT_H: i32 = 76;
+/// The height of the custom shelf's manage/rename/delete bar, with its top pad.
+const SHELF_ACTION_BAR_H: i32 = 88;
+
+/// The reference-pixel heights of the library's chrome: what it stacks above
+/// and below a grid page.
+///
+/// A 3-column shelf must show two whole rows on one page. The covers are
+/// therefore solved from the page height that is left, not from the spec's
+/// widest cover: brand-new rows of the header or of the filter row shrink
+/// the covers a little instead of pushing the second row onto the next page
+/// and leaving it blank (FIX-KO2-CLOUD-QR-001).
+#[derive(Clone, Copy, Debug, Default)]
+struct GridChrome {
+    /// The status line, the header, the channel segment, the scope row, the
+    /// message line, the view tabs and the filter chips.
+    above: i32,
+    /// The pager and the bottom navigation bar.
+    below: i32,
+}
+
+impl GridChrome {
+    /// The height of a grid page on a `screen_h` reference-pixel screen.
+    fn page_height(&self, screen_h: i32, spec: &LibrarySpec) -> i32 {
+        (screen_h - self.above - self.below - spec.top_pad - spec.bottom_pad).max(1)
+    }
+}
+
+/// The height of one line of `style`, in reference pixels.
+///
+/// The text engine works in native pixels while the specs are written in
+/// reference pixels: a font twice the density is twice as tall on the panel
+/// but the same number of reference pixels.
+fn line_ref(s: &Styles, style: &crate::text::TextStyle) -> i32 {
+    (style.size * style.line_height * 300.0 / s.density.dpi() as f32).ceil() as i32
+}
+
+/// The height of a filter chip: its label and the 10 px pads above and below.
+fn chip_h(s: &Styles) -> i32 {
+    line_ref(s, &s.ui()) + 20
+}
+
+/// The height of the status row a grid card keeps under its title.
+const GRID_STATUS_H: i32 = 40;
+
+/// The reference-pixel height of the block a grid card keeps under its cover:
+/// the gap, the title line, the optional author line, the gap above the
+/// status and the status row itself.
+fn grid_card_info_h(
+    s: &Styles,
+    spec: &LibrarySpec,
+    card: Option<&crate::theme_v2::LibraryCard>,
+) -> i32 {
+    let mut h = 0;
+    if !card.is_some_and(|card| card.show_title == Some(false)) {
+        h += spec.cover_info_gap + line_ref(s, &s.font_sm().bold().line_height(1.3));
+    }
+    if card.is_some_and(|card| card.show_author == Some(true)) {
+        h += line_ref(s, &s.font_xs());
+    }
+    if !card.is_some_and(|card| card.show_progress == Some(false)) {
+        h += spec.info_status_gap + GRID_STATUS_H;
+    }
+    h
+}
+
+/// Whether `item` belongs to the scope chosen in the filter row.
+fn lens_accepts(lens: LibraryLens, item: &Item) -> bool {
+    match item {
+        Item::Book(book) => lens.accepts(book),
+        // Folders, series and custom shelves group the whole library: the
+        // cloud lenses narrow the books, not the tree.
+        _ => lens == LibraryLens::All,
+    }
+}
+
+fn moyue_button(t: &mut Tree, s: &Styles, label: &str, action: ActionId) -> NodeId {
+    let label = t.label(label, s.font_xs().bold());
+    let label = t.pad(Insets::vh(0, 12), label);
+    let center = t.add(Node::row(0).cross(Cross::Center), [label]);
+    t.add(
+        Node::new(Kind::Fixed {
+            w: None,
+            h: Some(MOYUE_BUTTON_H),
+        })
+        .bg(PAPER)
+        .border(1, INK, 12)
+        .action(action)
+        .feedback(Feedback::Invert),
+        [center],
+    )
+}
+
 fn item_title(item: &Item) -> &str {
     match item {
         Item::Book(b) => &b.title,
@@ -2323,6 +2734,15 @@ fn item_title(item: &Item) -> &str {
 fn empty_shelf_message(shelf: &Shelf, alpha_filter: Option<char>) -> String {
     if let Some(letter) = alpha_filter {
         return tf!(Msg::LibraryAlphaEmpty, letter = letter);
+    }
+    if matches!(
+        shelf.place,
+        Place::Home {
+            view: View::Cloud,
+            ..
+        }
+    ) {
+        return super::moyue::text("墨阅云暂无书籍", "No books in Moyue Cloud").to_string();
     }
     tr(match shelf.place {
         Place::Home {
@@ -2852,6 +3272,12 @@ pub fn sample_items(books: &[Book], view: View) -> Vec<Item> {
                 })
                 .collect()
         }
+        View::Cloud => books
+            .iter()
+            .filter(|b| b.cloud_only || b.sync == CoverSyncState::Synced)
+            .cloned()
+            .map(Item::Book)
+            .collect(),
     }
 }
 
@@ -3113,6 +3539,326 @@ mod tests {
         assert!(ui.tree.page(lib.list).1 >= 2);
     }
 
+    /// The library as the app builds it on a Kindle Oasis 2: the Moyue Cloud
+    /// channel on, the scope segment above the shelf.
+    fn ko2_shelf(layout: LibraryLayout, items: &[Item], lens: LibraryLens) -> (Ui, Library) {
+        let screen = crate::geom::Screen::new(1264, 1680, 300).unwrap();
+        let styles = Styles::new(FamilyId(0)).with_density(screen.density);
+        let mut text = TextEngine::new(Fonts::embedded());
+        let shelf = Shelf {
+            place: Place::Home {
+                view: View::Books,
+                filter: Filter::All,
+            },
+            hero: None,
+            items,
+            sort: "Recent",
+            status: StatusLine {
+                clock: "12:00",
+                battery: Some(0.5),
+                charging: false,
+            },
+            covers: CoverMode::Cards,
+            layout,
+            local_books_count: items.len(),
+        };
+        let size = Size::new(screen.width as i32, screen.height as i32);
+        let (tree, lib) = with_moyue_channel(|| {
+            Library::build_shelf_with_options(
+                &mut text,
+                &styles,
+                &shelf,
+                size,
+                ChannelVisibility::default(),
+                LibraryOptions {
+                    moyue_message: None,
+                    alpha_filter: None,
+                    lens,
+                },
+            )
+        });
+        let mut ui = Ui::with_screen(tree, text, screen);
+        ui.layout();
+        lib.sync(&mut ui.tree);
+        (ui, lib)
+    }
+
+    /// The cloud book list and the local books are merged into one unified
+    /// `墨阅书库` scope, with `已下载` as the second scope cell (no separate
+    /// `全部` and `墨阅云` tabs).
+    #[test]
+    fn the_cloud_lens_narrows_the_one_shelf() {
+        let items = vec![
+            Item::Book(Book::new("本地一", "作者", 0.2)),
+            Item::Book(
+                Book::new("已同步", "作者", 0.5)
+                    .with_source(BookSource::Moyue)
+                    .with_sync(CoverSyncState::Synced),
+            ),
+            Item::Book(Book::new("仅云端", "作者", 0.0).with_cloud_only()),
+            Item::Book(Book::new("本地二", "作者", 0.0)),
+        ];
+        let screen = crate::geom::Screen::new(1264, 1680, 300).unwrap();
+        let build = |lens: LibraryLens| {
+            let styles = Styles::new(FamilyId(0)).with_density(screen.density);
+            let mut text = TextEngine::new(Fonts::embedded());
+            let shelf = Shelf {
+                place: Place::Home {
+                    view: View::Books,
+                    filter: Filter::All,
+                },
+                hero: None,
+                items: &items,
+                sort: "Recent",
+                status: StatusLine {
+                    clock: "12:00",
+                    battery: Some(0.5),
+                    charging: false,
+                },
+                covers: CoverMode::Cards,
+                layout: LibraryLayout::Grid,
+                local_books_count: 3,
+            };
+            with_moyue_channel(|| {
+                Library::build_shelf_with_options(
+                    &mut text,
+                    &styles,
+                    &shelf,
+                    Size::new(1264, 1680),
+                    ChannelVisibility::default(),
+                    LibraryOptions {
+                        moyue_message: None,
+                        alpha_filter: None,
+                        lens,
+                    },
+                )
+            })
+        };
+        assert_eq!(build(LibraryLens::All).1.rows.len(), 4, "one merged shelf");
+        assert_eq!(
+            build(LibraryLens::Downloaded).1.rows.len(),
+            3,
+            "the downloaded lens drops the cloud-only book"
+        );
+        // Only two scope cells: 墨阅书库 (LENS+0) and 已下载 (LENS+1).
+        let (tree, lib) = build(LibraryLens::Downloaded);
+        let mut ui = Ui::with_screen(tree, TextEngine::new(Fonts::embedded()), screen);
+        ui.layout();
+        let actions: Vec<ActionId> = (0..ui.tree.len())
+            .map(|i| NodeId(i as u32))
+            .filter_map(|id| ui.tree.node(id).action)
+            .collect();
+        assert!(
+            actions.contains(&action::LENS),
+            "the unified moyue library cell"
+        );
+        assert!(
+            !actions.contains(&(action::LENS + 1)),
+            "downloaded is active"
+        );
+        assert!(
+            !actions.contains(&action::MOYUE_LIBRARY),
+            "no separate cloud tab"
+        );
+        assert!(actions.contains(&action::MOYUE_SYNC_ALL), "the upload");
+        let (all_tree, _) = build(LibraryLens::All);
+        let mut all_ui = Ui::with_screen(all_tree, TextEngine::new(Fonts::embedded()), screen);
+        all_ui.layout();
+        let all_actions: Vec<ActionId> = (0..all_ui.tree.len())
+            .map(|i| NodeId(i as u32))
+            .filter_map(|id| all_ui.tree.node(id).action)
+            .collect();
+        assert!(
+            !all_actions.contains(&action::LENS),
+            "unified moyue library is active"
+        );
+        assert!(
+            all_actions.contains(&(action::LENS + 1)),
+            "downloaded cell is live"
+        );
+        assert!(
+            !all_actions.contains(&action::MOYUE_LIBRARY),
+            "no separate cloud tab"
+        );
+        assert!(!ui.tree.rect(lib.rows[0]).is_empty());
+        aristotle_i18n::with_language("zh", || {
+            assert_eq!(LibraryLens::All.label(), "墨阅书库");
+            assert_eq!(LibraryLens::Downloaded.label(), "已下载");
+        });
+    }
+
+    /// The cover's top-left badge tells the three cloud states apart.
+    #[test]
+    fn the_cover_badge_tells_synced_pending_and_cloud_only_apart() {
+        let states = [
+            CoverSyncState::Synced,
+            CoverSyncState::Pending,
+            CoverSyncState::CloudOnly,
+            CoverSyncState::Unsaved,
+        ];
+        assert_eq!(CoverSyncState::Synced.icon(), Icon::SquareCheck);
+        assert_eq!(CoverSyncState::Pending.icon(), Icon::Sync);
+        assert_eq!(CoverSyncState::CloudOnly.icon(), Icon::Download);
+        // Every state has its own words, and the cloud-only one says what the
+        // card will do when tapped.
+        let labels: Vec<&str> = states.iter().map(|state| state.label()).collect();
+        let unique: std::collections::HashSet<&&str> = labels.iter().collect();
+        assert_eq!(unique.len(), states.len(), "{labels:?}");
+        // The badge is painted: the same card with a different state has a
+        // different top-left corner.
+        let corner = |state: CoverSyncState| {
+            let items = vec![Item::Book(Book::new("Cover", "作者", 0.0).with_sync(state))];
+            let screen = crate::geom::Screen::new(600, 800, 167).unwrap();
+            let styles = Styles::new(FamilyId(0)).with_density(screen.density);
+            let mut text = TextEngine::new(Fonts::embedded());
+            let shelf = Shelf {
+                place: Place::Home {
+                    view: View::Books,
+                    filter: Filter::All,
+                },
+                hero: None,
+                items: &items,
+                sort: "Recent",
+                status: StatusLine {
+                    clock: "12:00",
+                    battery: Some(0.5),
+                    charging: false,
+                },
+                covers: CoverMode::Cards,
+                layout: LibraryLayout::Grid,
+                local_books_count: 1,
+            };
+            let (tree, lib) =
+                with_moyue_channel(|| Library::build_shelf(&mut text, &styles, &shelf));
+            let mut ui = Ui::with_screen(tree, text, screen);
+            ui.layout();
+            ui.render();
+            let card = ui.tree.rect(lib.rows[0]);
+            assert!(!card.is_empty(), "the card is on the page");
+            let mut out = Vec::new();
+            for y in card.y + 6..card.y + 44 {
+                for x in card.x + 6..card.x + 44 {
+                    out.push(ui.screen().get(x, y));
+                }
+            }
+            out
+        };
+        let synced = corner(CoverSyncState::Synced);
+        let pending = corner(CoverSyncState::Pending);
+        let cloud = corner(CoverSyncState::CloudOnly);
+        assert_ne!(synced, pending, "a tick is not two arrows");
+        assert_ne!(pending, cloud, "two arrows are not a download");
+        assert_ne!(synced, cloud);
+    }
+
+    /// FIX-KO2-CLOUD-QR-001 (#3): the 3-column shelf of a Kindle Oasis 2 fits
+    /// two whole rows of three books, so the second row is never blank.
+    #[test]
+    fn ko2_grid_keeps_two_full_rows_of_three_on_the_first_page() {
+        let books = sample_books();
+        let items: Vec<Item> = books.iter().cloned().map(Item::Book).collect();
+        assert!(items.len() >= 6);
+        let (ui, lib) = ko2_shelf(LibraryLayout::Grid, &items, LibraryLens::All);
+        let (page, pages) = ui.tree.page(lib.list);
+        assert_eq!(page, 0);
+        assert_eq!(
+            pages,
+            items.len().div_ceil(6),
+            "six books a page on 1264x1680"
+        );
+
+        let page_rect = ui.tree.rect(lib.list);
+        let rects: Vec<Rect> = lib.rows[..6].iter().map(|&row| ui.tree.rect(row)).collect();
+        for (i, r) in rects.iter().enumerate() {
+            assert!(
+                r.w >= MIN_TARGET && r.h >= MIN_TARGET,
+                "book {i} has no face: {r:?}"
+            );
+            assert!(
+                r.y >= page_rect.y && r.bottom() <= page_rect.bottom(),
+                "book {i} {r:?} leaves the page {page_rect:?}"
+            );
+        }
+        // Three columns: three distinct left edges, one row of three.
+        let mut xs: Vec<i32> = rects[..3].iter().map(|r| r.x).collect();
+        xs.sort_unstable();
+        xs.dedup();
+        assert_eq!(xs.len(), 3, "three columns: {rects:?}");
+        assert!(
+            rects[..3].windows(2).all(|w| w[0].x < w[1].x),
+            "the first row reads left to right: {rects:?}"
+        );
+        // Two rows: the first three share a top, so do the next three, and
+        // the second row stands below the first.
+        let top = rects[0].y;
+        let second = rects[3].y;
+        assert!(rects[..3].iter().all(|r| r.y == top), "{rects:?}");
+        assert!(rects[3..].iter().all(|r| r.y == second), "{rects:?}");
+        assert!(second > top + rects[0].h, "the rows meet: {rects:?}");
+        // The seventh book opens the second page.
+        assert!(
+            lib.rows
+                .get(6)
+                .is_some_and(|&row| ui.tree.rect(row).is_empty()),
+            "page one holds exactly six books"
+        );
+    }
+
+    /// The same page with the cloud upload message under the header: the
+    /// covers give way, the two rows stay.
+    #[test]
+    fn ko2_grid_keeps_two_rows_while_the_cloud_message_shows() {
+        let books = sample_books();
+        let items: Vec<Item> = books.iter().cloned().map(Item::Book).collect();
+        let screen = crate::geom::Screen::new(1264, 1680, 300).unwrap();
+        let styles = Styles::new(FamilyId(0)).with_density(screen.density);
+        let mut text = TextEngine::new(Fonts::embedded());
+        let shelf = Shelf {
+            place: Place::Home {
+                view: View::Books,
+                filter: Filter::All,
+            },
+            hero: None,
+            items: &items,
+            sort: "Recent",
+            status: StatusLine {
+                clock: "12:00",
+                battery: Some(0.5),
+                charging: false,
+            },
+            covers: CoverMode::Cards,
+            layout: LibraryLayout::Grid,
+            local_books_count: items.len(),
+        };
+        let (tree, lib) = with_moyue_channel(|| {
+            Library::build_shelf_with_options(
+                &mut text,
+                &styles,
+                &shelf,
+                Size::new(1264, 1680),
+                ChannelVisibility::default(),
+                LibraryOptions {
+                    moyue_message: Some("已同步至墨阅云 12"),
+                    alpha_filter: None,
+                    lens: LibraryLens::All,
+                },
+            )
+        });
+        let mut ui = Ui::with_screen(tree, text, screen);
+        ui.layout();
+        lib.sync(&mut ui.tree);
+        assert_eq!(
+            ui.tree.page(lib.list).1,
+            items.len().div_ceil(6),
+            "the message line does not push the second row away"
+        );
+        let page_rect = ui.tree.rect(lib.list);
+        for &row in &lib.rows[..6] {
+            let r = ui.tree.rect(row);
+            assert!(!r.is_empty() && r.bottom() <= page_rect.bottom(), "{r:?}");
+        }
+    }
+
     #[test]
     fn grid_layout_paginates_six_items_per_page() {
         let books = sample_books();
@@ -3245,7 +3991,9 @@ mod tests {
             Size::new(SCREEN_WIDTH, SCREEN_HEIGHT),
             ChannelVisibility::default(),
             LibraryOptions {
+                moyue_message: None,
                 alpha_filter: Some('H'),
+                lens: LibraryLens::All,
             },
         );
         let mut ui = Ui::new(tree, text, SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32);

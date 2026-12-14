@@ -68,6 +68,7 @@ mod fonts;
 mod jianguoyun;
 mod launcher;
 mod marks;
+mod moyue;
 mod net;
 mod open;
 mod ota;
@@ -149,6 +150,7 @@ use aristotle_ui::screens::marks as ui_marks;
 use aristotle_ui::screens::mine as ui_mine;
 use aristotle_ui::screens::ota as ui_ota;
 use aristotle_ui::screens::pin_lock as pin_ui;
+use aristotle_ui::screens::proxy_settings as proxy_ui;
 use aristotle_ui::screens::quick_panel::{self as quick, PowerCommand, QuickPanelState};
 use aristotle_ui::screens::quote_add as ui_quote_add;
 use aristotle_ui::screens::quotes as ui_quotes;
@@ -442,6 +444,7 @@ fn run() -> Result<u8, Error> {
     }
 
     let mut prefs = Prefs::load(&args.library);
+    apply_network_prefs(&prefs);
     system::set_clock_offset(prefs.clock_offset_secs);
     system::set_clock_24h(prefs.clock_24h);
     if let Some(tz_id) = prefs.timezone.as_deref() {
@@ -757,6 +760,7 @@ fn build_app(
         data: args.library.clone(),
         ota: ota::State::new(ota::current_version()),
         ota_generation: 0,
+        proxy_test_generation: 0,
         ota_busy: false,
         ota_cancel: None,
         lib,
@@ -801,8 +805,10 @@ fn build_app(
         sync: sync::SyncState::default(),
         readest: readest::ReadestState::new(),
         cloud: cloud::CloudState::default(),
+        moyue: moyue::State::default(),
         booksource,
         zlibrary: zlibrary::State::default(),
+        typeset_preview: None,
         jianguoyun: jianguoyun::JianguoyunState::default(),
         weread: weread::WereadState::new(),
         catalogs: catalogs::CatalogState::default(),
@@ -1128,6 +1134,16 @@ enum Screen {
         message: Option<String>,
         editor: Option<tts_set_ui::FieldEditor>,
     },
+    /// Dedicated Network Proxy & Custom Z-Library Entry settings screen.
+    ProxySettings {
+        ids: proxy_ui::ProxySettingsUi,
+        settings_page: usize,
+        testing: bool,
+        test_generation: u64,
+        test_status: Option<String>,
+        message: Option<String>,
+        editor: Option<proxy_ui::FieldEditor>,
+    },
     /// Dedicated TTS audiobook playback screen with live paragraph text and
     /// main control popup for temporary voice/speed adjustments.
     TtsPlayer {
@@ -1258,6 +1274,8 @@ enum Screen {
     ReadestStatus,
     /// The cloud shelf: the books of the Readest account.
     Cloud(Box<ui_cloud::CloudUi>),
+    /// The primary Moyue Cloud bookshelf.
+    MoyueCloud(Box<ui_cloud::CloudUi>),
     /// Editing one Readest endpoint.
     ReadestEdit(Box<readest::ReadestEditScreen>),
     /// The WeRead sign-in: a QR code and its state.
@@ -1666,6 +1684,7 @@ struct App {
     /// The number of the run that is under way. A report that carries
     /// another number is thrown away.
     ota_generation: u64,
+    proxy_test_generation: u64,
     /// Whether a run is under way.
     ota_busy: bool,
     /// The handle that asks the run under way to stop.
@@ -1763,9 +1782,13 @@ struct App {
     readest: readest::ReadestState,
     /// The cloud shelf's book list and download (cloud.rs).
     cloud: cloud::CloudState,
+    moyue: moyue::State,
     jianguoyun: jianguoyun::JianguoyunState,
     booksource: booksource::State,
     zlibrary: zlibrary::State,
+    /// Cached engine-rendered typesetting preview: the settings it was drawn
+    /// for, then the picture.
+    typeset_preview: Option<(String, aristotle_ui::widgets::GrayImage)>,
     /// The WeRead account, sign-in and shelf (weread.rs).
     weread: weread::WereadState,
     /// The catalog screens' requests (catalogs.rs).
@@ -2339,6 +2362,7 @@ fn in_range(id: u32, first: u32, n: usize) -> Option<usize> {
 /// How often the loop reads the progress of a layout. The progress policy
 /// limits the refreshes of the panel; this only has to notice them in time.
 const LAYOUT_POLL: Duration = Duration::from_millis(200);
+const IDLE_PAGINATION_DELAY: Duration = Duration::from_millis(400);
 
 /// How many covers the background fill applies before the index is written
 /// (covers.rs). The thumbnails are on disk already; this only bounds how
@@ -2348,7 +2372,8 @@ const COVERS_SAVE_EVERY: usize = 25;
 /// How often the loop reads how far a file on its way has come. The
 /// screen of the device is drawn from this, so it cannot be too slow.
 const WIFI_POLL: Duration = Duration::from_millis(500);
-const WIFI_STATUS_POLL: Duration = Duration::from_secs(30);
+/// Background Wi-Fi status polling interval on non-reader screens.
+const WIFI_STATUS_POLL: Duration = Duration::from_secs(120);
 const WIFI_SETTINGS_STATUS_POLL: Duration = Duration::from_secs(3);
 static WIFI_STATUS_READY: AtomicBool = AtomicBool::new(false);
 
@@ -2359,17 +2384,16 @@ fn refresh_wifi_status() {
     });
 }
 
-/// Whether the engine that lays a book of this format out says how far it
-/// has come. Only crengine-ng does; Plato's own engine and MuPDF lay the
-/// book out in silence.
+/// Whether the selected renderer reports formatting progress for this format.
 fn reports_progress(format: aristotle_library::Format) -> bool {
-    // TXT books are converted to an EPUB first and then laid out by
-    // crengine, so both formats have a percentage to show while the worker
-    // converts or lays them out.
-    matches!(
-        format,
-        aristotle_library::Format::Epub | aristotle_library::Format::Txt
-    ) && aristotle_render::book::epub_engine_is_crengine()
+    use aristotle_library::Format;
+    use aristotle_render::book::{epub_engine_is_crengine, horizontal_epub_engine, Engine};
+
+    match format {
+        Format::Epub => matches!(horizontal_epub_engine(), Engine::Crengine | Engine::Moyue),
+        Format::Txt => epub_engine_is_crengine(),
+        _ => false,
+    }
 }
 
 /// The line of the status bar for a book being laid out.
@@ -2389,6 +2413,20 @@ pub(crate) fn restyle_label() -> String {
     tr(Msg::StatusRestyle).to_string()
 }
 
+fn non_empty_trimmed(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn apply_network_prefs(prefs: &Prefs) {
+    aristotle_net::set_global_proxy(prefs.network_proxy.clone());
+    aristotle_net::zlibrary::set_custom_entry(non_empty_trimmed(&prefs.zlibrary_custom_entry));
+}
+
 impl App {
     fn page_style(&self) -> Style {
         self.prefs
@@ -2405,6 +2443,21 @@ impl App {
             .prefs
             .fixed_layout_for(&rec.id, rec.format, rec.meta.manga_rtl);
         style
+    }
+
+    /// Load `book_id`'s own typography before its style is built, and
+    /// remember the current one for a book that has never been opened.
+    ///
+    /// Every typeset control saves a full snapshot under the book hash, so
+    /// switching books never carries one book's fonts, size, direction or
+    /// black-and-white mode over to another.
+    fn apply_book_typeset_settings(&mut self, book_id: &str) {
+        if self.prefs.apply_book_typeset(book_id) {
+            self.register_user_fonts_for_crengine();
+        } else {
+            self.prefs.remember_book_typeset(book_id);
+        }
+        self.save_prefs();
     }
 
     /// Build a [`Style`] for the currently open book (if any), preserving its
@@ -2487,6 +2540,7 @@ impl App {
             Screen::Settings { ids, .. } => ids.as_ref().map(|s| s.loading),
             Screen::ReaderBars { ids, .. } => Some(ids.loading),
             Screen::WifiSettings { ids, .. } => Some(ids.loading),
+            Screen::ProxySettings { ids, .. } => Some(ids.loading),
             Screen::BluetoothSettings { ids, .. } => Some(ids.loading),
             Screen::TimeSettings { ids, .. } => Some(ids.loading),
             Screen::KeySettings { ids, .. } => Some(ids.loading),
@@ -2509,8 +2563,8 @@ impl App {
     /// render is a full flash that shows the switch everywhere at once.
     fn apply_night(&mut self) {
         let method = self.prefs.night.then_some(self.prefs.night_method);
+        let method = self.panel.set_night(method);
         NIGHT.with(|n| n.set(method.is_some()));
-        self.panel.set_night(method);
         self.ui.set_night(method == Some(NightMethod::Software));
         if let Screen::Reader(r) = &mut self.screen {
             r.session.book().set_night(self.prefs.night);
@@ -2644,27 +2698,48 @@ impl App {
     /// Apply both optional channels throughout a shelf build or event.
     fn with_library_channels<T>(&mut self, render: impl FnOnce(&mut Self) -> T) -> T {
         ui_lib::with_booksource_channel(self.prefs.enable_booksource, || {
-            ui_lib::with_zlibrary_channel(self.prefs.enable_zlibrary, || render(self))
+            ui_lib::with_zlibrary_channel(self.prefs.enable_zlibrary, || {
+                ui_lib::with_moyue_channel(|| render(self))
+            })
         })
     }
 
     /// Origin channels resolved from downloaded/synced channel stores so
     /// books keep their true WeRead/Jianguoyun/Readest/Local badges regardless of folder.
+    /// The channel badges of the shelves, plus the books known to be on the
+    /// reader's cloud (for the sync icon on cover cards).
+    fn shelf_sources(&mut self) -> crate::shelf::ChannelSources {
+        let mut sources = self.channel_sources();
+        sources.moyue_synced = self.moyue_synced_hashes();
+        sources.moyue_pending = self.moyue_pending_hashes();
+        sources
+    }
+
     pub(crate) fn channel_sources(&self) -> crate::shelf::ChannelSources {
         crate::shelf::ChannelSources {
             weread_hashes: self.weread.downloads.known_hashes(),
             jianguoyun_hashes: self.jianguoyun.channel_hashes.clone(),
-            readest_hashes: self.cloud.channel_hashes.clone(),
+            readest_hashes: self
+                .cloud
+                .channel_hashes
+                .union(&self.cloud.download_hashes)
+                .cloned()
+                .collect(),
+            moyue_synced: std::collections::HashSet::new(),
+            moyue_pending: std::collections::HashSet::new(),
         }
     }
 
-    /// Origin channel tag (`WeRead`, `Jianguoyun`, `Readest`, or `Local`) for `book_id`,
+    /// Origin channel tag for `book_id`,
     /// matching the badge resolution used on Home and Library shelves.
     pub(crate) fn book_source(&self, book_id: &str) -> ui_lib::BookSource {
-        if self.is_weread_book(book_id) {
-            return ui_lib::BookSource::WeRead;
-        }
         if let Some(rec) = self.lib.book(book_id) {
+            if crate::shelf::source_from_path(&rec.file.path) == ui_lib::BookSource::Moyue {
+                return ui_lib::BookSource::Moyue;
+            }
+            if self.is_weread_book(book_id) {
+                return ui_lib::BookSource::WeRead;
+            }
             return self.channel_sources().resolve(rec);
         }
         let lower = book_id.to_ascii_lowercase();
@@ -2680,40 +2755,36 @@ impl App {
     /// Which cloud sync controls (`(show_readest, show_weread)`) belong in the
     /// reader menu for `book_id`, determined by the book's channel source tag
     /// and Settings toggles.
+    #[cfg(test)]
     pub(crate) fn reader_sync_channels(&self, book_id: &str) -> (bool, bool) {
         let ch = self.reader_sync_channels_all(book_id);
         (ch.readest, ch.weread)
     }
 
-    /// All three cloud sync channels (`readest`, `weread`, `jianguoyun`) for
-    /// `book_id` in the reader menu:
-    /// - WeRead books show only WeRead pull/push (when WeRead is enabled).
-    /// - Jianguoyun books show only Jianguoyun pull/push (when Jianguoyun is enabled).
-    /// - Readest books show only Readest pull/push (when Readest is enabled).
-    /// - Local books show Readest (when enabled) and Jianguoyun (when enabled and configured).
+    /// The primary cloud and, where supported, the original download channel.
     pub(crate) fn reader_sync_channels_all(&self, book_id: &str) -> ui_reader::ReaderSyncChannels {
+        let mut channels = ui_reader::ReaderSyncChannels {
+            moyue: true,
+            ..ui_reader::ReaderSyncChannels::default()
+        };
         match self.book_source(book_id) {
-            ui_lib::BookSource::WeRead => ui_reader::ReaderSyncChannels {
-                readest: false,
-                weread: self.prefs.enable_weread,
-                jianguoyun: false,
-            },
-            ui_lib::BookSource::Jianguoyun => ui_reader::ReaderSyncChannels {
-                readest: false,
-                weread: false,
-                jianguoyun: self.prefs.enable_jianguoyun && self.jianguoyun_configured(),
-            },
-            ui_lib::BookSource::Readest => ui_reader::ReaderSyncChannels {
-                readest: self.prefs.enable_readest,
-                weread: false,
-                jianguoyun: false,
-            },
-            ui_lib::BookSource::Local => ui_reader::ReaderSyncChannels {
-                readest: self.prefs.enable_readest,
-                weread: false,
-                jianguoyun: self.prefs.enable_jianguoyun && self.jianguoyun_configured(),
-            },
+            ui_lib::BookSource::WeRead => channels.weread = self.prefs.enable_weread,
+            ui_lib::BookSource::Jianguoyun => {
+                channels.jianguoyun = self.prefs.enable_jianguoyun && self.jianguoyun_configured();
+            }
+            ui_lib::BookSource::Readest => {
+                // A cached sync result may refer to a local import of the
+                // same edition. Readest downloads live in this directory.
+                channels.readest = self.prefs.enable_readest
+                    && (self.cloud.download_hashes.contains(book_id)
+                        || self.lib.book(book_id).is_some_and(|book| {
+                            crate::shelf::source_from_path(&book.file.path)
+                                == ui_lib::BookSource::Readest
+                        }));
+            }
+            ui_lib::BookSource::Local | ui_lib::BookSource::Moyue => {}
         }
+        channels
     }
 
     /// The home screen: the book being read and the books opened lately.
@@ -2725,7 +2796,7 @@ impl App {
     fn show_home_at(&mut self, refresh: Refresh, page: usize) -> Result<(), Error> {
         self.restore_global_orientation();
         let t0 = Instant::now();
-        let sources = self.channel_sources();
+        let sources = self.shelf_sources();
         let mut model = HomeModel::build_with_sources(&self.lib, &mut self.covers, &sources);
         let facts = Facts::status(&self.battery);
         // The statistics of today are read once, here, from the file of
@@ -2784,6 +2855,7 @@ impl App {
             stats,
             quote,
             pet: self.prefs.home_pet,
+            pet_kind: ui_home::pet::PetKind::from_index(self.prefs.home_pet_index),
         };
         let screen_size = self.ui.bounds().size();
         let (tree, view) = ui_home::HomeUi::build_with_theme(
@@ -2823,18 +2895,17 @@ impl App {
         let (stats, streak) = self.reading_figures();
         let mine = ui_mine::Mine {
             status: facts.status_line(),
-            account: match self.net.accounts.readest.as_ref() {
+            account: match self.net.accounts.moyue_cloud.as_ref() {
                 Some(r) => ui_mine::Account::SignedIn {
-                    name: r.email.clone(),
+                    name: format!("{} · {}", aristotle_ui::screens::moyue::name(), r.email),
                     last_sync: r
                         .last_sync_time
                         .map(|ms| crate::marks::local_time(ms / 1000))
-                        .or_else(|| self.readest.last_sync_display())
                         .unwrap_or_else(|| {
                             aristotle_i18n::tr(aristotle_i18n::Msg::ReadestNeverSynced).to_string()
                         }),
                 },
-                None => ui_mine::Account::Guest,
+                None => ui_mine::Account::MoyueGuest,
             },
             stats,
             streak,
@@ -3882,8 +3953,16 @@ impl App {
         let t0 = Instant::now();
         let mode = self.prefs.covers.mode();
         let layout = self.prefs.library_layout.mode();
-        let sources = self.channel_sources();
-        let model = ShelfModel::build_with_sources(&self.lib, &self.nav, layout, &sources);
+        // The one shelf: the local index and the cloud book list, merged.
+        self.refresh_moyue_cloud_if_stale();
+        let sources = self.shelf_sources();
+        let cloud: Vec<inkread_core::cloud::CloudBook> = if self.net.accounts.moyue_cloud.is_some()
+        {
+            self.moyue.shelf.books.clone()
+        } else {
+            Vec::new()
+        };
+        let model = ShelfModel::build_with_cloud(&self.lib, &self.nav, layout, &sources, &cloud);
         let facts = Facts::status(&self.battery);
         let bounds = self.ui.bounds();
         let channels = self.channel_visibility();
@@ -3904,7 +3983,9 @@ impl App {
             aristotle_ui::geom::Size::new(bounds.w, bounds.h),
             channels,
             ui_lib::LibraryOptions {
+                moyue_message: self.moyue.library_message.as_deref(),
                 alpha_filter: self.nav.alpha,
+                lens: self.nav.lens,
             },
             theme
                 .as_ref()
@@ -3935,7 +4016,7 @@ impl App {
             Screen::Library { view, .. } => self.ui.tree.page(view.list).0,
             Screen::Settings { ids: Some(ids), .. } => self.ui.tree.page(ids.list).0,
             Screen::Network(ns) => ns.frame.as_ref().map_or(0, |f| self.ui.tree.page(f.list).0),
-            Screen::Cloud(view) => self.ui.tree.page(view.list).0,
+            Screen::Cloud(view) | Screen::MoyueCloud(view) => self.ui.tree.page(view.list).0,
             Screen::WereadShelf(view) => view.page,
             Screen::JianguoyunShelf(view) => {
                 if view.list == NodeId(0) {
@@ -4167,13 +4248,15 @@ impl App {
         };
         let screen_size = self.ui.bounds().size();
         let channels = self.channel_visibility();
-        let (tree, view) = ui_scan::ScanUi::build_with_channels_for_size(
-            &mut self.ui.text,
-            &self.styles,
-            &screen_model,
-            channels,
-            screen_size,
-        );
+        let (tree, view) = ui_lib::with_moyue_channel(|| {
+            ui_scan::ScanUi::build_with_channels_for_size(
+                &mut self.ui.text,
+                &self.styles,
+                &screen_model,
+                channels,
+                screen_size,
+            )
+        });
         self.ui.set_tree_with(tree, refresh);
         self.ui.layout();
         self.section = ui_nav::Tab::Library;
@@ -4705,6 +4788,7 @@ impl App {
                         self.finish_zlibrary_admission()?;
                         self.seed_cloud_progress_into_library();
                         self.saver.save(&self.lib);
+                        self.moyue_open_pending()?;
                         self.weread_open_pending()?;
                         perf!(
                             "scan: folded in ({} updated, {} restored, {} removed, {} waiting)",
@@ -4719,6 +4803,8 @@ impl App {
                         if matches!(self.screen, Screen::Cloud(_)) {
                             let page = self.list_page();
                             self.show_cloud(Refresh::Auto, page)?;
+                        } else if matches!(self.screen, Screen::MoyueCloud(_)) {
+                            self.render_moyue_cloud(Refresh::Auto, self.list_page())?;
                         } else if matches!(self.screen, Screen::JianguoyunShelf(_)) {
                             let page = self.list_page();
                             self.show_jianguoyun_shelf(Refresh::Auto, page)?;
@@ -4948,7 +5034,7 @@ impl App {
             .book(book_id)
             .cloned()
             .ok_or_else(|| format_err!("no book {book_id} in the library"))?;
-        let sources = self.channel_sources();
+        let sources = self.shelf_sources();
         let book =
             crate::shelf::screen_book_with_sources(&self.lib, &rec, &mut self.covers, &sources);
         // The statistics are read once, here: how long the book has been
@@ -5208,8 +5294,7 @@ impl App {
     /// reader's menu.
     fn typeset_view(&mut self) -> ui_typeset::TypesetView {
         use ui_typeset::FontOption;
-        let data = self.lib.data_dir().to_path_buf();
-        let user_families = crate::fonts::families(&data, &self.fonts_dir);
+        let families = self.reading_families();
         let mut cjk_fonts = vec![FontOption {
             name: crate::fonts::DEFAULT_CJK.into(),
             sample_font: FamilyId(0),
@@ -5218,7 +5303,7 @@ impl App {
             name: crate::fonts::DEFAULT_LATIN.into(),
             sample_font: FamilyId(0),
         }];
-        for f in &user_families {
+        for f in &families {
             if f.name == crate::fonts::DEFAULT_CJK || f.name == crate::fonts::DEFAULT_LATIN {
                 continue;
             }
@@ -5255,6 +5340,7 @@ impl App {
             .iter()
             .position(|f| f.name == self.prefs.font_latin_in_use())
             .unwrap_or(0);
+        ui_typeset::set_active_letter_spacing_hundredths(self.prefs.letter_spacing_hundredths());
         ui_typeset::TypesetView {
             title,
             author,
@@ -5274,9 +5360,7 @@ impl App {
             margin_ref_px: self.prefs.margin_ref_px(),
             indent_index: self.prefs.cjk_indent.min(1),
             indent_tenths: self.prefs.cjk_indent_tenths(),
-            // Script conversion, punctuation trim and page animation are
-            // not offered; old reader.json fields are still read.
-            script_index: 0,
+            script_index: self.prefs.cjk_script.min(1),
             gap_index: self.prefs.cjk_gap.min(2),
             gap_tenths: self.prefs.cjk_gap_tenths(),
             underline_index: self.prefs.underline.min(2),
@@ -5285,6 +5369,7 @@ impl App {
             embedded_fonts: self.prefs.embedded_fonts,
             fine_locks_fonts: false,
             fine_locks_spacing: false,
+            bw_enhance: self.prefs.bw_enhance,
             font_weight: self.prefs.font_weight,
             writing_mode: self.prefs.writing_mode.min(1),
             orientation: self.prefs.orientation.min(3),
@@ -5295,6 +5380,102 @@ impl App {
         }
     }
 
+    /// Render the typeset sheet's sample page with the book engine when the
+    /// settings that shape the text change. The picture is cached by those
+    /// settings, so a tap that only moves the pager does not re-layout a
+    /// sample page.
+    #[cfg(feature = "moyue-engine")]
+    fn attach_typeset_preview(
+        &mut self,
+        mut view: ui_typeset::TypesetView,
+        size: Size,
+    ) -> ui_typeset::TypesetView {
+        use aristotle_ui::screens::typeset as ts;
+        let cjk_name = view
+            .cjk_fonts
+            .get(view.selected_cjk_font)
+            .map(|font| font.name.as_str())
+            .unwrap_or_default();
+        let latin_name = view
+            .latin_fonts
+            .get(view.selected_latin_font)
+            .map(|font| font.name.as_str())
+            .unwrap_or_default();
+        let letter_spacing_hundredths = ts::active_letter_spacing_hundredths();
+        let key = format!(
+            "{}x{}|{cjk_name}|{latin_name}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            size.w,
+            size.h,
+            view.selected_cjk_font,
+            view.selected_latin_font,
+            view.font_size_half_pt,
+            view.spacing_pct,
+            view.margin_ref_px,
+            view.indent_tenths,
+            view.gap_tenths,
+            view.writing_mode,
+            view.fine_typesetting,
+            view.embedded_fonts,
+            view.font_weight,
+            view.bw_enhance,
+            view.script_index,
+            letter_spacing_hundredths,
+        );
+        if let Some((cached, image)) = &self.typeset_preview {
+            if *cached == key {
+                view.preview_image = Some(image.clone());
+                return view;
+            }
+        }
+        let mut style = self.prefs.style();
+        if let Some(font) = view.cjk_fonts.get(view.selected_cjk_font) {
+            if font.name != self.prefs.font_cjk_in_use() {
+                style.cjk_font_dir = None;
+                style.cjk_font_family = font.name.clone();
+            }
+        }
+        if let Some(font) = view.latin_fonts.get(view.selected_latin_font) {
+            if font.name != self.prefs.font_latin_in_use() {
+                style.font_dir = "serif".to_string();
+                style.font_family = font.name.clone();
+            }
+        }
+        style.font_size = ts::font_size_pt_from_half_pt(view.font_size_half_pt);
+        style.line_height = ts::spacing_ratio_from_pct(view.spacing_pct);
+        style.margin_mm = (f32::from(view.margin_ref_px) * 25.4 / 300.0).round() as i32;
+        style.margin_px_override = Some(i32::from(view.margin_ref_px));
+        style.cjk_indent_em = Some(ts::indent_em_from_tenths(view.indent_tenths));
+        style.cjk_gap = ts::gap_em_from_tenths(view.gap_tenths);
+        style.fine_typesetting = view.fine_typesetting;
+        style.embedded_fonts = view.embedded_fonts;
+        style.font_weight = view.font_weight;
+        style.writing_mode = aristotle_render::style::WritingMode::from_index(view.writing_mode);
+        style.bw_enhance = view.bw_enhance;
+        style.cjk_script = aristotle_render::style::CjkScript::from_index(view.script_index);
+        style.letter_spacing = ts::letter_spacing_em_from_hundredths(letter_spacing_hundredths);
+        let width = size.w.max(1) as u32;
+        let height = (size.h / 3).clamp(160, 620) as u32;
+        if let Ok(preview) = aristotle_render::preview::render(&style, width, height) {
+            let image = aristotle_ui::widgets::GrayImage::new(
+                preview.width,
+                preview.height,
+                preview.pixels,
+            );
+            self.typeset_preview = Some((key, image.clone()));
+            view.preview_image = Some(image);
+        }
+        view
+    }
+
+    #[cfg(not(feature = "moyue-engine"))]
+    fn attach_typeset_preview(
+        &mut self,
+        view: ui_typeset::TypesetView,
+        _size: Size,
+    ) -> ui_typeset::TypesetView {
+        view
+    }
+
     fn show_typeset(
         &mut self,
         refresh: Refresh,
@@ -5303,6 +5484,7 @@ impl App {
     ) -> Result<(), Error> {
         let mut tree = Tree::new();
         let size = self.ui.bounds().size();
+        let view = self.attach_typeset_preview(view, size);
         let (root, _ids) = ui_typeset::build_typeset_screen_for_size(
             &mut tree,
             &mut self.ui.text,
@@ -5419,6 +5601,26 @@ impl App {
                     prefs_changed = true;
                 }
             }
+            a::LETTER_SPACING_DOWN | a::LETTER_SPACING_UP => {
+                let current = self.prefs.letter_spacing_hundredths();
+                let next = ui_typeset::letter_spacing_hundredths_stepped(
+                    current,
+                    id == a::LETTER_SPACING_UP,
+                );
+                if next != current {
+                    self.prefs.letter_spacing_hundredths = Some(next);
+                    ui_typeset::set_active_letter_spacing_hundredths(next);
+                    prefs_changed = true;
+                }
+            }
+            i if (a::SCRIPT_BASE..a::GAP_BASE).contains(&i) => {
+                let idx = (i - a::SCRIPT_BASE) as usize;
+                if idx <= 1 && idx != view.script_index {
+                    view.script_index = idx;
+                    self.prefs.cjk_script = idx;
+                    prefs_changed = true;
+                }
+            }
             i if (a::WRITING_MODE_BASE..a::WRITING_MODE_BASE + 2).contains(&i) => {
                 let mode = (i - a::WRITING_MODE_BASE) as usize;
                 if mode != view.writing_mode {
@@ -5451,6 +5653,11 @@ impl App {
             i if (a::EMBEDDED_FONTS_BASE..a::EMBEDDED_FONTS_BASE + 2).contains(&i) => {
                 view.embedded_fonts = i == a::EMBEDDED_FONTS_BASE;
                 self.prefs.embedded_fonts = view.embedded_fonts;
+                prefs_changed = true;
+            }
+            i if (a::BW_BASE..a::BW_BASE + 2).contains(&i) => {
+                view.bw_enhance = i == a::BW_BASE;
+                self.prefs.bw_enhance = view.bw_enhance;
                 prefs_changed = true;
             }
             i if (a::WEIGHT_BASE..a::WEIGHT_DOWN).contains(&i) => {
@@ -5575,6 +5782,13 @@ impl App {
             ""
         };
         let tts_summary = self.prefs.tts.settings_summary();
+        let proxy_summary = if !self.prefs.network_proxy.enabled {
+            tr(Msg::ProxySettingsEntryOff)
+        } else if self.prefs.network_proxy.scope == aristotle_net::ProxyScope::All {
+            tr(Msg::ProxySettingsEntryAll)
+        } else {
+            tr(Msg::ProxySettingsEntryExternal)
+        };
         let view = SystemView {
             status: facts.status_line(),
             light,
@@ -5621,6 +5835,10 @@ impl App {
                 (books as u32, highlights as u32, thoughts as u32)
             }),
             extra: set_ui::SettingsExtra {
+                moyue_auto: Some((
+                    self.prefs.auto_sync_to_moyue_cloud,
+                    self.prefs.auto_sync_any_source_progress_to_moyue_cloud,
+                )),
                 enable_booksource: Some(self.prefs.enable_booksource),
                 enable_zlibrary: Some(self.prefs.enable_zlibrary),
                 reader_bars: Some(bars_ui::preset_label(
@@ -5629,6 +5847,7 @@ impl App {
                 wifi_settings: Some(&wifi_summary),
                 bluetooth_settings: Some(&bt_summary),
                 tts_settings: Some(&tts_summary),
+                proxy_settings: Some(proxy_summary),
                 time_settings: Some(&time_summary),
                 key_settings: Some(key_summary),
                 warmth: self
@@ -6865,8 +7084,25 @@ impl App {
         Ok(Flow::Continue)
     }
 
+    /// Whether periodic background Wi-Fi status polling is needed on the
+    /// current screen. Passive reading (reader screen with no menu, overlay,
+    /// or quick panel) skips periodic Wi-Fi polling to avoid unnecessary CPU
+    /// wakeups and LIPC/sysfs queries.
+    fn wifi_status_poll_needed(&self) -> bool {
+        if self.asleep.is_some() || self.usb_mode == UsbMode::DriveMode {
+            return false;
+        }
+        if self.ui.quick_panel_state().is_some() {
+            return true;
+        }
+        !matches!(
+            &self.screen,
+            Screen::Reader(r) if !r.menu_open && r.overlay.is_none()
+        )
+    }
+
     fn poll_wifi_status(&mut self) -> Result<(), Error> {
-        let refresh_due = Instant::now() >= self.wifi_refresh_at;
+        let refresh_due = self.wifi_status_poll_needed() && Instant::now() >= self.wifi_refresh_at;
         if refresh_due {
             let interval = if matches!(self.screen, Screen::WifiSettings { .. }) {
                 WIFI_SETTINGS_STATUS_POLL
@@ -7540,6 +7776,362 @@ impl App {
         Ok(Flow::Continue)
     }
 
+    fn show_proxy_settings(
+        &mut self,
+        refresh: Refresh,
+        settings_page: usize,
+        testing: bool,
+        test_status: Option<String>,
+        message: Option<String>,
+        editor: Option<proxy_ui::FieldEditor>,
+    ) -> Result<(), Error> {
+        let facts = Facts::read(&self.battery, &self.root);
+        let view = proxy_ui::ProxySettingsView {
+            screen: self.ui.bounds().size(),
+            status: facts.status_line(),
+            enabled: self.prefs.network_proxy.enabled,
+            proxy_url: &self.prefs.network_proxy.url,
+            scope_all: self.prefs.network_proxy.scope == aristotle_net::ProxyScope::All,
+            zlib_entry: &self.prefs.zlibrary_custom_entry,
+            testing,
+            test_status: test_status.as_deref(),
+            message: message.as_deref(),
+            editor: editor.as_ref(),
+        };
+        let (tree, ids) = proxy_ui::ProxySettingsUi::build(&mut self.ui.text, &self.styles, &view);
+        self.ui.set_tree(tree);
+        self.screen = Screen::ProxySettings {
+            ids,
+            settings_page,
+            testing,
+            test_generation: self.proxy_test_generation,
+            test_status,
+            message,
+            editor,
+        };
+        self.render_ui()
+    }
+
+    fn on_proxy_test_done(
+        &mut self,
+        generation: u64,
+        result: Result<u64, String>,
+    ) -> Result<(), Error> {
+        let Screen::ProxySettings {
+            settings_page,
+            test_generation,
+            message,
+            editor,
+            ..
+        } = &self.screen
+        else {
+            return Ok(());
+        };
+        if *test_generation != generation || generation != self.proxy_test_generation {
+            return Ok(());
+        }
+        let settings_page = *settings_page;
+        let message = message.clone();
+        let editor = editor.clone();
+        let status = match result {
+            Ok(ms) => aristotle_i18n::tf!(Msg::ProxySettingsTestOk, ms = ms),
+            Err(err) => aristotle_i18n::tf!(Msg::ProxySettingsTestFail, err = err),
+        };
+        self.show_proxy_settings(
+            Refresh::Auto,
+            settings_page,
+            false,
+            Some(status),
+            message,
+            editor,
+        )
+    }
+
+    fn on_proxy_settings_event(&mut self, ev: UiEvent) -> Result<Flow, Error> {
+        let UiEvent::Action { id, .. } = ev else {
+            return Ok(Flow::Continue);
+        };
+        let Screen::ProxySettings {
+            settings_page,
+            testing,
+            test_status,
+            message,
+            mut editor,
+            ..
+        } = std::mem::replace(&mut self.screen, Screen::Mine)
+        else {
+            return Ok(Flow::Continue);
+        };
+        use aristotle_ui::keyboard::action as kb_action;
+        use proxy_ui::{action as a, EditField};
+
+        if let Some(mut ed) = editor.take() {
+            match id {
+                a::BACK | a::FIELD_CANCEL => {
+                    self.show_proxy_settings(
+                        Refresh::Auto,
+                        settings_page,
+                        testing,
+                        test_status,
+                        message,
+                        None,
+                    )?;
+                }
+                a::FIELD_SAVE | kb_action::CONFIRM => {
+                    let val = ed.value();
+                    match ed.field {
+                        EditField::ProxyUrl => {
+                            if val.is_empty() && !self.prefs.network_proxy.enabled {
+                                self.prefs.network_proxy.url.clear();
+                                apply_network_prefs(&self.prefs);
+                                self.save_prefs();
+                                self.show_proxy_settings(
+                                    Refresh::Auto,
+                                    settings_page,
+                                    testing,
+                                    test_status,
+                                    Some(tr(Msg::ProxySettingsSaved).to_string()),
+                                    None,
+                                )?;
+                            } else {
+                                let candidate = aristotle_net::ProxyConfig {
+                                    enabled: true,
+                                    url: val.clone(),
+                                    scope: self.prefs.network_proxy.scope,
+                                };
+                                match candidate.validate() {
+                                    Ok(()) => {
+                                        self.prefs.network_proxy.url = val;
+                                        apply_network_prefs(&self.prefs);
+                                        self.save_prefs();
+                                        self.show_proxy_settings(
+                                            Refresh::Auto,
+                                            settings_page,
+                                            testing,
+                                            test_status,
+                                            Some(tr(Msg::ProxySettingsSaved).to_string()),
+                                            None,
+                                        )?;
+                                    }
+                                    Err(err) => {
+                                        ed.error = Some(aristotle_i18n::tf!(
+                                            Msg::ProxySettingsInvalidUrl,
+                                            err = err
+                                        ));
+                                        self.show_proxy_settings(
+                                            Refresh::Auto,
+                                            settings_page,
+                                            testing,
+                                            test_status,
+                                            message,
+                                            Some(ed),
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                        EditField::ZlibEntry => {
+                            let valid = val.is_empty()
+                                || ((val.starts_with("http://") || val.starts_with("https://"))
+                                    && aristotle_net::Url::parse(&val)
+                                        .ok()
+                                        .is_some_and(|u| !u.host().is_empty()));
+                            if !valid {
+                                ed.error = Some(tr(Msg::ProxySettingsInvalidZlibUrl).to_string());
+                                self.show_proxy_settings(
+                                    Refresh::Auto,
+                                    settings_page,
+                                    testing,
+                                    test_status,
+                                    message,
+                                    Some(ed),
+                                )?;
+                            } else {
+                                self.prefs.zlibrary_custom_entry = val;
+                                apply_network_prefs(&self.prefs);
+                                self.save_prefs();
+                                self.show_proxy_settings(
+                                    Refresh::Auto,
+                                    settings_page,
+                                    testing,
+                                    test_status,
+                                    Some(tr(Msg::ProxySettingsSaved).to_string()),
+                                    None,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if ed.handle_keyboard(id) {
+                        self.show_proxy_settings(
+                            Refresh::Auto,
+                            settings_page,
+                            testing,
+                            test_status,
+                            message,
+                            Some(ed),
+                        )?;
+                    } else {
+                        self.screen = Screen::ProxySettings {
+                            ids: proxy_ui::ProxySettingsUi {
+                                loading: aristotle_ui::status::LoadingNodes { area: aristotle_ui::tree::NodeId(0), text: aristotle_ui::tree::NodeId(0), bar: aristotle_ui::tree::NodeId(0) },
+                                test_button: aristotle_ui::tree::NodeId(0),
+                            },
+                            settings_page,
+                            testing,
+                            test_generation: self.proxy_test_generation,
+                            test_status,
+                            message,
+                            editor: Some(ed),
+                        };
+                    }
+                }
+            }
+            return Ok(Flow::Continue);
+        }
+
+        match id {
+            a::BACK => {
+                self.proxy_test_generation += 1;
+                self.show_settings(Refresh::Full, settings_page)?;
+            }
+            a::TOGGLE_ENABLED => {
+                if !self.prefs.network_proxy.enabled {
+                    let candidate = aristotle_net::ProxyConfig {
+                        enabled: true,
+                        url: self.prefs.network_proxy.url.clone(),
+                        scope: self.prefs.network_proxy.scope,
+                    };
+                    if candidate.validate().is_err() {
+                        self.show_proxy_settings(
+                            Refresh::Auto,
+                            settings_page,
+                            testing,
+                            test_status,
+                            Some(tr(Msg::ProxySettingsNeedUrlToEnable).to_string()),
+                            None,
+                        )?;
+                        return Ok(Flow::Continue);
+                    }
+                    self.prefs.network_proxy.enabled = true;
+                } else {
+                    self.prefs.network_proxy.enabled = false;
+                }
+                apply_network_prefs(&self.prefs);
+                self.save_prefs();
+                self.show_proxy_settings(
+                    Refresh::Auto,
+                    settings_page,
+                    testing,
+                    test_status,
+                    None,
+                    None,
+                )?;
+            }
+            a::EDIT_PROXY_URL => {
+                let ed =
+                    proxy_ui::FieldEditor::new(EditField::ProxyUrl, &self.prefs.network_proxy.url);
+                self.show_proxy_settings(
+                    Refresh::Auto,
+                    settings_page,
+                    testing,
+                    test_status,
+                    None,
+                    Some(ed),
+                )?;
+            }
+            a::TOGGLE_SCOPE => {
+                self.prefs.network_proxy.scope =
+                    if self.prefs.network_proxy.scope == aristotle_net::ProxyScope::All {
+                        aristotle_net::ProxyScope::ExternalOnly
+                    } else {
+                        aristotle_net::ProxyScope::All
+                    };
+                apply_network_prefs(&self.prefs);
+                self.save_prefs();
+                self.show_proxy_settings(
+                    Refresh::Auto,
+                    settings_page,
+                    testing,
+                    test_status,
+                    None,
+                    None,
+                )?;
+            }
+            a::EDIT_ZLIB_ENTRY => {
+                let ed = proxy_ui::FieldEditor::new(
+                    EditField::ZlibEntry,
+                    &self.prefs.zlibrary_custom_entry,
+                );
+                self.show_proxy_settings(
+                    Refresh::Auto,
+                    settings_page,
+                    testing,
+                    test_status,
+                    None,
+                    Some(ed),
+                )?;
+            }
+            a::TEST_PROXY => {
+                if testing {
+                    self.show_proxy_settings(
+                        Refresh::Auto,
+                        settings_page,
+                        true,
+                        test_status,
+                        message,
+                        None,
+                    )?;
+                    return Ok(Flow::Continue);
+                }
+                let cfg = aristotle_net::ProxyConfig {
+                    enabled: true,
+                    url: self.prefs.network_proxy.url.clone(),
+                    scope: self.prefs.network_proxy.scope,
+                };
+                if let Err(err) = cfg.validate() {
+                    let status = aristotle_i18n::tf!(Msg::ProxySettingsTestFail, err = err);
+                    self.show_proxy_settings(
+                        Refresh::Auto,
+                        settings_page,
+                        false,
+                        Some(status),
+                        message,
+                        None,
+                    )?;
+                } else {
+                    self.proxy_test_generation += 1;
+                    let gen = self.proxy_test_generation;
+                    self.net
+                        .spawn("proxy-test", move |_| crate::net::Done::ProxyTest {
+                            generation: gen,
+                            result: aristotle_net::test_proxy_connectivity(&cfg, None),
+                        });
+                    self.show_proxy_settings(
+                        Refresh::Auto,
+                        settings_page,
+                        true,
+                        Some(tr(Msg::ProxySettingsTesting).to_string()),
+                        message,
+                        None,
+                    )?;
+                }
+            }
+            _ => {
+                self.show_proxy_settings(
+                    Refresh::Auto,
+                    settings_page,
+                    testing,
+                    test_status,
+                    message,
+                    None,
+                )?;
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
     fn show_time_settings(
         &mut self,
         refresh: Refresh,
@@ -8059,6 +8651,11 @@ impl App {
                     .show_tts_settings(Refresh::Full, TtsSettingsReturn::Settings(page), None, None)
                     .map(|_| Flow::Continue);
             }
+            a::PROXY_SETTINGS => {
+                return self
+                    .show_proxy_settings(Refresh::Full, page, false, None, None, None)
+                    .map(|_| Flow::Continue);
+            }
             a::TIME_SETTINGS => {
                 return self
                     .show_time_settings(Refresh::Full, 0, page, None)
@@ -8280,6 +8877,22 @@ impl App {
             a::WIFI_TRANSFER => {
                 return self
                     .show_wifi_transfer(Refresh::Full, SoonBack::Settings { page })
+                    .map(|_| Flow::Continue);
+            }
+            a::MOYUE_ACCOUNT => return self.open_moyue_cloud().map(|_| Flow::Continue),
+            a::MOYUE_AUTO | a::MOYUE_PROGRESS => {
+                if id == a::MOYUE_AUTO {
+                    self.prefs
+                        .set_moyue_auto(!self.prefs.auto_sync_to_moyue_cloud);
+                } else {
+                    self.prefs.set_moyue_progress_auto(
+                        !self.prefs.auto_sync_any_source_progress_to_moyue_cloud,
+                    );
+                }
+                self.save_prefs();
+                self.moyue_auto_settings_changed();
+                return self
+                    .show_settings(Refresh::Auto, page)
                     .map(|_| Flow::Continue);
             }
             a::ENABLE_READEST => {
@@ -8544,7 +9157,7 @@ impl App {
             return self.present_sleep_screen();
         }
         let book_rec = shelf::current_book(&self.lib).cloned();
-        let sources = self.channel_sources();
+        let sources = self.shelf_sources();
         let book = book_rec.as_ref().map(|rec| {
             let mut book =
                 shelf::screen_book_with_sources(&self.lib, rec, &mut self.covers, &sources);
@@ -9121,6 +9734,21 @@ impl App {
                 qr_url.clone(),
                 qr_error.clone(),
             ),
+            Screen::ProxySettings {
+                settings_page,
+                testing,
+                test_status,
+                message,
+                editor,
+                ..
+            } => self.show_proxy_settings(
+                refresh,
+                *settings_page,
+                *testing,
+                test_status.clone(),
+                message.clone(),
+                editor.clone(),
+            ),
             Screen::QuoteLibrary { tab, page } => {
                 let (tab, page) = (*tab, *page);
                 self.show_quote_library_page(refresh, tab, page)
@@ -9163,13 +9791,14 @@ impl App {
                 let records = self.reading_records();
                 self.show_book_stats(refresh, &book_hash, month, day, records)
             }
-            Screen::ReadestLogin(_) => self.show_readest_login(refresh),
+            Screen::ReadestLogin(_) => self.redraw_account_login(refresh),
             Screen::ReadestStatus => self.show_readest_status(refresh),
             Screen::ReadestEdit(_) => self.show_readest_status(refresh),
             Screen::Cloud(_) => {
                 let page = self.list_page();
                 self.show_cloud(refresh, page)
             }
+            Screen::MoyueCloud(_) => self.render_moyue_cloud(refresh, self.list_page()),
             Screen::WereadLogin => self.show_weread_login(refresh),
             Screen::WereadShelf(_) => {
                 let page = self.list_page();
@@ -9252,12 +9881,23 @@ impl App {
             return Duration::from_secs(1);
         }
         let mut timeout = Duration::MAX;
-        if self.startup_watch.is_some() || self.sleep_watch.is_some_and(|w| now < w.until) {
+        if self.startup_watch.is_some_and(|w| now < w.until)
+            || self.sleep_watch.is_some_and(|w| now < w.until)
+        {
             // The stock GUI or a blank window can draw over our frame shortly
             // after takeover or entering sleep; check between its updates.
             timeout = timeout.min(Duration::from_millis(200));
         }
+        if self.asleep.is_some() && self.tts_active() {
+            if let Some(last) = self.tts_defer_at {
+                let next_defer = last + Duration::from_secs(240);
+                timeout = timeout.min(next_defer.saturating_duration_since(now));
+            }
+        }
         if self.asleep.is_none() {
+            if let Some(deadline) = self.moyue_auto_deadline(now) {
+                timeout = timeout.min(deadline.saturating_duration_since(now));
+            }
             if let Some(t) = self.ui.next_deadline(now_us) {
                 timeout = timeout.min(Duration::from_micros(t.max(1000)));
             }
@@ -9280,6 +9920,18 @@ impl App {
             if let Screen::Reader(r) = &self.screen {
                 if let Some(t) = r.gestures.next_deadline(now_us) {
                     timeout = timeout.min(Duration::from_micros(t.max(1000)));
+                }
+                if r.session.idle_pagination_pending()
+                    && !self.layout_running()
+                    && !r.menu_open
+                    && r.overlay.is_none()
+                {
+                    let idle_at = self.last_touch + IDLE_PAGINATION_DELAY;
+                    timeout = timeout.min(if now < idle_at {
+                        idle_at - now
+                    } else {
+                        LAYOUT_POLL
+                    });
                 }
             }
         }
@@ -9476,7 +10128,7 @@ impl App {
             }
             let now = Instant::now();
             let mut timeout = self.poll_timeout(monotonic_us(), now);
-            if self.asleep.is_none() && self.usb_mode != UsbMode::DriveMode {
+            if self.wifi_status_poll_needed() {
                 timeout = timeout.min(self.wifi_refresh_at.saturating_duration_since(now));
             }
             let events = match input.poll_with_worker(timeout, self.sleep_ctl.fd(), Some(worker)) {
@@ -9749,6 +10401,7 @@ impl App {
             | Screen::WifiSettings { .. }
             | Screen::BluetoothSettings { .. }
             | Screen::TtsSettings { .. }
+            | Screen::ProxySettings { .. }
             | Screen::TtsPlayer { .. }
             | Screen::TimeSettings { .. }
             | Screen::KeySettings { .. }
@@ -9769,6 +10422,7 @@ impl App {
             | Screen::ReadestStatus
             | Screen::ReadestEdit(_)
             | Screen::Cloud(_)
+            | Screen::MoyueCloud(_)
             | Screen::WereadLogin
             | Screen::Ota { .. }
             | Screen::WereadShelf(_)
@@ -9839,6 +10493,7 @@ impl App {
             self.restore_reader_margins(reader_updates)?;
         }
         self.poll_scan()?;
+        self.poll_moyue_auto();
         self.poll_covers()?;
         self.poll_wifi()?;
         self.poll_formatting_progress()?;
@@ -9857,8 +10512,21 @@ impl App {
                 self.prefs.underline(),
             );
         }
+        let idle_layout =
+            !self.layout_running() && self.last_touch.elapsed() >= IDLE_PAGINATION_DELAY;
         if let Screen::Reader(r) = &mut self.screen {
-            if r.session.poll_pagination() {
+            if idle_layout
+                && r.session.poll_idle_pagination()
+                && !r.menu_open
+                && r.overlay.is_none()
+            {
+                let page = r.session.page(r.session.current)?;
+                if let Some(view) = self.ui.tree.widget_mut::<PageView>(r.page_node) {
+                    view.page = page;
+                }
+                self.ui.tree.invalidate(r.page_node, Refresh::Auto);
+                self.render_ui_with(Content::Page)?;
+            } else if r.session.poll_pagination() {
                 let (pn, pp) = r.session.prerender();
                 perf!(
                     "paginate: page numbers adopted; prerender again {:.0} + {:.0} ms",
@@ -10049,6 +10717,10 @@ impl App {
                         ..
                     }
                     | Screen::TtsSettings {
+                        editor: Some(_),
+                        ..
+                    }
+                    | Screen::ProxySettings {
                         editor: Some(_),
                         ..
                     }
@@ -10660,6 +11332,19 @@ impl App {
         if self.opening.as_ref().is_some_and(|o| o.menu_open) {
             return self.on_opening_ui_event(ev);
         }
+        if matches!(
+            ev,
+            UiEvent::Action {
+                id: ui_lib::action::MOYUE_LIBRARY,
+                ..
+            }
+        ) && !matches!(self.screen, Screen::Library { .. })
+        {
+            // Return to the unified Moyue Library (local books first, cloud after).
+            self.nav.lens = ui_lib::LibraryLens::All;
+            self.refresh_moyue_cloud_if_stale();
+            return self.show_library(Refresh::Full).map(|_| Flow::Continue);
+        }
         if self.booksource_modal_active() {
             return self.on_booksource_event(ev);
         }
@@ -10673,6 +11358,7 @@ impl App {
             self.screen,
             Screen::Library { .. }
                 | Screen::Cloud(_)
+                | Screen::MoyueCloud(_)
                 | Screen::WereadShelf(_)
                 | Screen::JianguoyunShelf(_)
                 | Screen::Scan { .. }
@@ -10690,6 +11376,7 @@ impl App {
                 self.screen,
                 Screen::Library { .. }
                     | Screen::Cloud(_)
+                    | Screen::MoyueCloud(_)
                     | Screen::WereadShelf(_)
                     | Screen::JianguoyunShelf(_)
                     | Screen::BookSource
@@ -10730,6 +11417,7 @@ impl App {
             Screen::WifiSettings { .. } => self.on_wifi_settings_event(ev),
             Screen::BluetoothSettings { .. } => self.on_bluetooth_settings_event(ev),
             Screen::TtsSettings { .. } => self.on_tts_settings_event(ev),
+            Screen::ProxySettings { .. } => self.on_proxy_settings_event(ev),
             Screen::TtsPlayer { .. } => self.on_tts_player_event(ev),
             Screen::TimeSettings { .. } => self.on_time_settings_event(ev),
             Screen::KeySettings { .. } => self.on_key_settings_event(ev),
@@ -10748,6 +11436,7 @@ impl App {
             Screen::ReadestStatus => self.on_readest_status_event(ev),
             Screen::ReadestEdit(_) => self.on_readest_edit_event(ev),
             Screen::Cloud(_) => self.on_cloud_event(ev),
+            Screen::MoyueCloud(_) => self.on_moyue_shelf_event(ev),
             Screen::WereadLogin => self.on_weread_login_event(ev),
             Screen::WereadShelf(_) => self.on_weread_shelf_event(ev),
             Screen::JianguoyunLogin => self.on_jianguoyun_login_event(ev),
@@ -10846,6 +11535,17 @@ impl App {
                     view.update_theme(&mut self.ui.tree, &self.themes.variables);
                     self.ui.layout();
                 }
+                a::PET => {
+                    let next_pet =
+                        ui_home::pet::PetKind::from_index(self.prefs.home_pet_index).next();
+                    self.prefs.home_pet_index = next_pet.to_index();
+                    self.save_prefs();
+                    let Screen::Home { view, .. } = &self.screen else {
+                        return Ok(Flow::Continue);
+                    };
+                    view.set_pet_kind(&mut self.ui.tree, next_pet);
+                    self.ui.layout();
+                }
                 id if id >= a::RECENT => {
                     let Screen::Home { model, .. } = &self.screen else {
                         return Ok(Flow::Continue);
@@ -10920,11 +11620,10 @@ impl App {
                 self.show_quote_library(Refresh::Full)?;
             }
             a::ACCOUNT => {
-                if self.net.accounts.readest.is_some() {
-                    self.show_readest_status(Refresh::Full)?;
-                } else {
-                    self.show_readest_login(Refresh::Full)?;
-                }
+                self.open_moyue_cloud()?;
+            }
+            a::SIGN_OUT => {
+                self.sign_out_moyue()?;
             }
             _ => {}
         }
@@ -11941,9 +12640,12 @@ impl App {
         let opens_book = match (&self.screen, &ev) {
             (Screen::Library { model, view }, UiEvent::Action { id, .. }) => {
                 *id == a::RESUME
-                    || view
-                        .item_index(*id)
-                        .is_some_and(|i| matches!(model.target(i), Some(Target::Book(_))))
+                    || view.item_index(*id).is_some_and(|i| {
+                        matches!(
+                            model.target(i),
+                            Some(Target::Book(_) | Target::CloudBook(_))
+                        )
+                    })
             }
             _ => false,
         };
@@ -11994,6 +12696,27 @@ impl App {
                 a::WIFI_TRANSFER => {
                     let page = self.ui.tree.page(view.list).0;
                     self.show_wifi_transfer(Refresh::Full, SoonBack::Library { page })?;
+                }
+                a::MOYUE_SYNC_ALL => self.moyue_push_local(None)?,
+                a::MOYUE_LIBRARY => {
+                    self.nav.lens = ui_lib::LibraryLens::All;
+                    self.refresh_moyue_cloud_if_stale();
+                    self.show_library(Refresh::Auto)?;
+                }
+                id if (a::LENS..a::LENS + ui_lib::LibraryLens::ALL.len() as u32).contains(&id) => {
+                    let i = (id - a::LENS) as usize;
+                    self.nav.lens = ui_lib::LibraryLens::ALL[i];
+                    self.refresh_moyue_cloud_if_stale();
+                    self.show_library(Refresh::Auto)?;
+                }
+                id if (a::MOYUE_SYNC_BOOK..a::MOYUE_SYNC_BOOK + a::PAGE_ACTION_SLOTS)
+                    .contains(&id) =>
+                {
+                    if let Some(Target::Book(book)) =
+                        view.moyue_index(id).and_then(|i| model.target(i)).cloned()
+                    {
+                        self.moyue_push_local(Some(book))?;
+                    }
                 }
                 a::CLOUD_LIBRARY => {
                     self.open_cloud()?;
@@ -12094,6 +12817,9 @@ impl App {
                 id if (a::ITEM..a::ITEM + a::PAGE_ACTION_SLOTS).contains(&id) => {
                     match view.item_index(id).and_then(|i| model.target(i).cloned()) {
                         Some(Target::Book(book)) => self.open_from_library(&book, node)?,
+                        Some(Target::CloudBook(hash)) => {
+                            self.open_moyue_book_or_download(hash, Some(node), node)?
+                        }
                         Some(Target::Folder(name)) => {
                             self.nav.folder.push(name);
                             self.nav.alpha = None;
@@ -12136,7 +12862,7 @@ impl App {
     }
 
     fn show_search(&mut self, refresh: Refresh) -> Result<(), Error> {
-        let sources = self.channel_sources();
+        let sources = self.shelf_sources();
         let books_records = self.lib.books();
         // The index needs titles and authors only: the thumbnails are read
         // for the few results the screen draws, not for the whole library.
@@ -12555,6 +13281,12 @@ impl App {
                     editor.keyboard.set_mode(InputMode::English);
                     changed = true;
                 }
+                kb_action::SCHEME_FULL
+                | kb_action::SCHEME_XIAOHE
+                | kb_action::SCHEME_ZIRANMA
+                | kb_action::SCHEME_CYCLE => {
+                    changed = aristotle_ui::keyboard::handle_action(&mut editor.keyboard, id);
+                }
                 kb_action::TOGGLE_PAGE => {
                     editor.keyboard.toggle_page();
                     changed = true;
@@ -12822,6 +13554,7 @@ impl App {
         // on the device that takes a while, and the status bar says so.
         self.register_fonts_for_crengine()?;
         let t0 = Instant::now();
+        self.apply_book_typeset_settings(&rec.id);
         let book_orient =
             aristotle_screen::Orientation::from_index(self.prefs.orientation_for_book(&rec.id));
         self.apply_orientation(book_orient);
@@ -12848,6 +13581,7 @@ impl App {
         src.jump = jump.or_else(|| self.weread.take_open_jump(&rec.id));
         self.weread_web_book_open(&rec.id);
         self.jianguoyun_auto_pull_on_open(&rec.id);
+        self.moyue_auto_pull_on_open(&rec.id);
         let jumping = src.jump.is_some();
         if !jumping {
             if let Some(snap) = open::find_snapshot(&src, &style) {
@@ -14456,6 +15190,37 @@ impl App {
                     )?;
                 }
             }
+            Submission::Login(login) => {
+                self.lan_input = None;
+                let mut auto_submit = None;
+                if let Screen::ReadestLogin(state) = &mut self.screen {
+                    let moyue = state.moyue;
+                    state.apply_credentials(login.email, login.password);
+                    let email = state.email.trim().to_string();
+                    let password = state.password.clone();
+                    if !email.is_empty() && !password.is_empty() && !state.is_logging_in {
+                        state.is_logging_in = true;
+                        auto_submit = Some((moyue, email, password));
+                    }
+                }
+                if let Some((moyue, email, password)) = auto_submit {
+                    if moyue {
+                        self.login_moyue(email, password);
+                    } else {
+                        let policy = crate::net::Net::policy();
+                        let config = crate::readest::login_config(&self.net.accounts);
+                        self.net.spawn("readest-login", move |_| {
+                            let transport = aristotle_net::ReadestTransport::new(policy);
+                            let client = inkread_core::sync::SyncClient::new(transport, config);
+                            let res = client.login(&email, &password).map_err(|e| e.kind());
+                            crate::net::Done::ReadestLogin { result: res }
+                        });
+                    }
+                }
+                if matches!(self.screen, Screen::ReadestLogin(_)) {
+                    self.redraw_account_login(Refresh::Auto)?;
+                }
+            }
             Submission::Text(val) => {
                 self.lan_input = None;
                 if let Screen::TtsSettings { back, editor, .. } =
@@ -14587,6 +15352,8 @@ impl App {
                     // The two cloud-sync actions of the open book (SYNC-111).
                     // The menu stays open so its one-line result is visible; a
                     // pulled position is offered once the menu closes.
+                    menu_action::MOYUE_PUSH_SYNC => self.moyue_reader_sync(true),
+                    menu_action::MOYUE_PULL_SYNC => self.moyue_reader_sync(false),
                     menu_action::PULL_SYNC => self.readest_pull_book_now(),
                     menu_action::PUSH_SYNC => self.readest_push_book_now(),
                     menu_action::WEREAD_PULL_SYNC => self.weread_pull_progress_now(),
@@ -14750,8 +15517,10 @@ impl App {
         }
         update_menu_labels(&mut self.ui, r, self.readest.manual_message.as_deref());
         let now = aristotle_library::library::now();
+        let turned_book_id = r.session.id.clone();
         self.lib
-            .set_progress(&r.session.id, r.session.progress(now));
+            .set_progress(&turned_book_id, r.session.progress(now));
+        self.moyue_on_page_turn(&turned_book_id);
         self.debounce.changed(Instant::now());
         self.render_ui_with(Content::Page)?;
         if let Screen::Reader(r) = &mut self.screen {
@@ -14790,6 +15559,9 @@ impl App {
         self.stop_tts();
         self.stats.finish_page(Instant::now());
         let (push_progress, push_readest) = self.save_reader_progress_on_exit();
+        if push_progress {
+            self.schedule_moyue_auto();
+        }
         let closed_book_id = if let Screen::Reader(r) = &self.screen {
             // Leaving the book makes its manual sync results stale: they must
             // not appear over the next book (SYNC-111).
@@ -14801,6 +15573,9 @@ impl App {
         self.weread_web_book_close();
         if let Some(book_id) = closed_book_id {
             self.jianguoyun_auto_push_on_leave(&book_id);
+            if push_progress {
+                self.moyue_auto_push_on_leave(&book_id);
+            }
         }
         self.weread_readtime_book_close();
         self.readest.manual_message = None;
@@ -14957,6 +15732,7 @@ fn reader_tree_with(
         page,
         extents,
         ui_reader::ReaderSyncChannels {
+            moyue: false,
             readest: true,
             weread: true,
             jianguoyun: true,
@@ -15101,10 +15877,17 @@ mod ko2_eng_tests {
     fn txt_progress_is_reported_when_crengine_lays_it_out() {
         let enabled = aristotle_render::book::epub_engine_is_crengine();
         assert_eq!(reports_progress(aristotle_library::Format::Txt), enabled);
-        assert_eq!(reports_progress(aristotle_library::Format::Epub), enabled);
+        let epub = aristotle_render::book::horizontal_epub_engine();
+        assert_eq!(
+            reports_progress(aristotle_library::Format::Epub),
+            epub != aristotle_render::book::Engine::Plato
+        );
         assert!(!reports_progress(aristotle_library::Format::Pdf));
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::memory_app_profile;
 
 #[cfg(test)]
 mod tests {
@@ -15633,7 +16416,7 @@ mod tests {
         memory_app_profile(library, root, ScreenProfile::new(w, h, 300).unwrap())
     }
 
-    fn memory_app_profile(library: &Path, root: &Path, profile: ScreenProfile) -> App {
+    pub(crate) fn memory_app_profile(library: &Path, root: &Path, profile: ScreenProfile) -> App {
         memory_app_with_prefs(library, root, profile, Prefs::default())
     }
 
@@ -17369,6 +18152,300 @@ mod tests {
     }
 
     #[test]
+    fn moyue_account_and_library_actions_use_the_same_upload_chain_for_every_source() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let signed = format!("{origin}/upload-file");
+        let (tx, rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let request = line.trim().to_owned();
+                let mut size = 0;
+                let mut authorization = None;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let (key, value) = line.split_once(':').unwrap();
+                    if key.eq_ignore_ascii_case("content-length") {
+                        size = value.trim().parse().unwrap();
+                    }
+                    if key.eq_ignore_ascii_case("authorization") {
+                        authorization = Some(value.trim().to_owned());
+                    }
+                }
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                let reply = if request.starts_with("POST /auth/v1/token?grant_type=password ") {
+                    r#"{"access_token":"primary-token","refresh_token":"primary-refresh","expires_in":3600}"#.into()
+                } else if request.starts_with("POST /api/storage/upload ") {
+                    format!(r#"{{"uploadUrl":"{signed}"}}"#)
+                } else {
+                    "{}".into()
+                };
+                let _ = tx.send((request.clone(), authorization, body));
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+                if request.starts_with("GET /stop ") {
+                    break;
+                }
+            }
+        });
+
+        let dir = testdir("moyue-uploads");
+        let root = dir.join("books");
+        let library = dir.join("index");
+        let files = [
+            ("local", "Local file"),
+            ("jianguoyun", "Nutstore file"),
+            ("readest", "Readest file"),
+            ("WeRead", "WeRead file"),
+            ("Z-Library", "Z-Library file"),
+            ("moyue-cloud", "Moyue file"),
+        ];
+        for (source, body) in files {
+            let folder = root.join(source);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(format!("{source}.txt")), body).unwrap();
+        }
+        let mut lib = Library::open(&library).unwrap();
+        lib.scan(&root, &ScanOptions::default()).unwrap();
+        lib.save().unwrap();
+        let mut app = memory_app_profile(
+            &library,
+            &root,
+            ScreenProfile::new(1264, 1680, 300).unwrap(),
+        );
+        let books: Vec<_> = app.lib.books().iter().map(|rec| rec.id.clone()).collect();
+        assert_eq!(books.len(), files.len());
+        for hash in &books {
+            app.lib.set_progress(
+                hash,
+                progress::progress_for(
+                    aristotle_library::Locator::Text { offset: 4 },
+                    0.4,
+                    1_800_000_000,
+                ),
+            );
+        }
+        let readest =
+            inkread_core::sync::Session::new("readest-token", "readest-refresh", i64::MAX);
+        app.net.accounts.readest = Some(aristotle_net::store::ReadestSettings::after_login(
+            "readest@example.invalid",
+            &readest,
+            None,
+        ));
+        app.moyue.test_config = Some(inkread_core::sync::SyncConfig {
+            api_base: format!("{origin}/api"),
+            supabase_url: origin.clone(),
+            supabase_anon_key: String::new(),
+        });
+        if let Some(rec) = app
+            .lib
+            .books()
+            .iter()
+            .find(|rec| rec.file.path.contains("moyue-cloud"))
+        {
+            assert_eq!(app.reader_sync_channels_all(&rec.id).count(), 1);
+            assert!(app.reader_sync_channels_all(&rec.id).moyue);
+        }
+        let tap = |app: &mut App, id| {
+            let node = (0..app.ui.tree.len())
+                .map(|n| NodeId(n as u32))
+                .find(|&node| {
+                    app.ui.tree.node(node).action == Some(id) && !app.ui.tree.rect(node).is_empty()
+                })
+                .unwrap_or_else(|| panic!("visible action {id} missing"));
+            app.on_ui_event(UiEvent::Action {
+                id,
+                node,
+                at: app.ui.tree.rect(node).center(),
+            })
+            .unwrap();
+        };
+        app.show_library(Refresh::Full).unwrap();
+        // The unified Moyue Library merges All + Moyue Cloud into one scope,
+        // with Downloaded as the second scope cell.
+        tap(&mut app, ui_lib::action::LENS + 1);
+        assert!(matches!(app.screen, Screen::Library { .. }));
+        assert_eq!(app.nav.lens, ui_lib::LibraryLens::Downloaded);
+        tap(&mut app, ui_lib::action::LENS);
+        assert!(matches!(app.screen, Screen::Library { .. }));
+        assert_eq!(app.nav.lens, ui_lib::LibraryLens::All);
+        // The upload action is the way to the account.
+        tap(&mut app, ui_lib::action::MOYUE_SYNC_ALL);
+        let Screen::ReadestLogin(state) = &mut app.screen else {
+            panic!("account login");
+        };
+        assert!(state.moyue);
+        state.email = "primary@example.invalid".into();
+        state.password = "fixture-password".into();
+        state.keyboard.committed = state.email.clone();
+        tap(&mut app, ui_readest_login::action::SUBMIT);
+        wait(&mut app, |app| !app.net.busy());
+        // Signing in lands on the merged shelf; the cloud book list joins it.
+        assert!(matches!(app.screen, Screen::Library { .. }));
+        assert_eq!(
+            app.net.accounts.moyue_cloud.as_ref().unwrap().email,
+            "primary@example.invalid"
+        );
+        assert_eq!(
+            app.net.accounts.readest.as_ref().unwrap().email,
+            "readest@example.invalid"
+        );
+
+        app.nav.view = View::Books;
+        app.nav.alpha = Some('L');
+        app.nav.lens = ui_lib::LibraryLens::All;
+        app.show_library(Refresh::Full).unwrap();
+        tap(&mut app, ui_lib::action::MOYUE_SYNC_BOOK);
+        wait(&mut app, |app| !app.net.busy());
+        let single: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            single
+                .iter()
+                .filter(|(line, _, body)| line.starts_with("PUT ") && body == b"Local file")
+                .count(),
+            1
+        );
+        assert_eq!(
+            single
+                .iter()
+                .filter(|(line, _, _)| line.starts_with("PUT "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            single
+                .iter()
+                .filter(|(line, _, body)| line.starts_with("POST /api/sync ")
+                    && serde_json::from_slice::<serde_json::Value>(body).unwrap()["configs"]
+                        .as_array()
+                        .is_some_and(|configs| !configs.is_empty()))
+                .count(),
+            1
+        );
+
+        tap(&mut app, ui_lib::action::MOYUE_SYNC_ALL);
+        wait(&mut app, |app| !app.net.busy());
+        let batch: Vec<_> = rx.try_iter().collect();
+        let sent: std::collections::HashSet<_> = batch
+            .iter()
+            .filter_map(|(line, auth, body)| {
+                if line.starts_with("PUT ") {
+                    assert!(auth.is_none());
+                    Some(std::str::from_utf8(body).unwrap())
+                } else {
+                    assert_eq!(auth.as_deref(), Some("Bearer primary-token"));
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(sent, files.into_iter().map(|(_, body)| body).collect());
+        let progress: std::collections::HashSet<_> = batch
+            .iter()
+            .filter_map(|(line, _, body)| {
+                if !line.starts_with("POST /api/sync ") {
+                    return None;
+                }
+                let wire: serde_json::Value = serde_json::from_slice(body).unwrap();
+                let config = wire["configs"].as_array()?.first()?;
+                assert_eq!(config["progress"], serde_json::json!([4000, 10000]));
+                Some(config["bookHash"].as_str().unwrap().to_owned())
+            })
+            .collect();
+        assert_eq!(progress, books.into_iter().collect());
+
+        let fresh = root.join("fresh.txt");
+        std::fs::write(&fresh, "New file imported after the first synchronization").unwrap();
+        app.lib.scan(&root, &ScanOptions::default()).unwrap();
+        let new_hash = app
+            .lib
+            .books()
+            .iter()
+            .find(|b| b.file.path.ends_with("fresh.txt"))
+            .unwrap()
+            .id
+            .clone();
+        app.lib.set_progress(
+            &new_hash,
+            progress::progress_for(
+                aristotle_library::Locator::Text { offset: 7 },
+                0.25,
+                1_800_000_001,
+            ),
+        );
+        app.prefs.set_moyue_progress_auto(true);
+        app.schedule_moyue_auto();
+        app.poll_moyue_auto();
+        wait(&mut app, |app| !app.net.busy());
+        let auto_progress: Vec<_> = rx.try_iter().collect();
+        assert_eq!(auto_progress.len(), 1);
+        let config: serde_json::Value = serde_json::from_slice(&auto_progress[0].2).unwrap();
+        assert_eq!(config["configs"][0]["bookHash"], new_hash);
+        assert_eq!(
+            config["configs"][0]["progress"],
+            serde_json::json!([2500, 10000])
+        );
+
+        app.prefs.set_moyue_auto(true);
+        app.schedule_moyue_auto();
+        app.poll_moyue_auto();
+        wait(&mut app, |app| !app.net.busy());
+        let auto_file: Vec<_> = rx
+            .try_iter()
+            .filter(|(line, _, _)| line.starts_with("PUT "))
+            .collect();
+        assert_eq!(auto_file.len(), 1);
+        assert_eq!(auto_file[0].2, std::fs::read(&fresh).unwrap());
+
+        app.prefs.set_moyue_progress_auto(false);
+        app.prefs.enable_readest = false;
+        if render_data().is_some() {
+            app.open_book(&new_hash, None).unwrap();
+            wait(&mut app, |app| matches!(app.screen, Screen::Reader(_)));
+            app.open_menu().unwrap();
+            tap(&mut app, menu_action::MOYUE_PULL_SYNC);
+            wait(&mut app, |app| !app.net.busy());
+            let pulls: Vec<_> = rx.try_iter().collect();
+            assert_eq!(pulls.len(), 1);
+            assert!(pulls[0].0.starts_with("GET /api/sync?"));
+            assert!(pulls[0].0.contains(&new_hash));
+            assert_eq!(pulls[0].1.as_deref(), Some("Bearer primary-token"));
+            tap(&mut app, menu_action::MOYUE_PUSH_SYNC);
+            wait(&mut app, |app| !app.net.busy());
+            let reader_push: Vec<_> = rx.try_iter().collect();
+            assert_eq!(reader_push.len(), 1);
+            assert!(reader_push[0].0.starts_with("POST /api/sync "));
+            let body: serde_json::Value = serde_json::from_slice(&reader_push[0].2).unwrap();
+            assert_eq!(body["configs"][0]["bookHash"], new_hash);
+        }
+
+        let mut stop = std::net::TcpStream::connect(origin.trim_start_matches("http://")).unwrap();
+        stop.write_all(b"GET /stop HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        server.join().unwrap();
+        app.leave().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn library_grid_view_toggle_filter_and_open() {
         use aristotle_ui::geom::Point;
         use aristotle_ui::tree::ActionId;
@@ -17746,6 +18823,20 @@ mod tests {
         );
         assert!(!root.join("book.txt").exists());
         app.leave().unwrap();
+    }
+
+    fn non_empty_trimmed(s: &str) -> Option<String> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    fn apply_network_prefs(prefs: &Prefs) {
+        aristotle_net::set_global_proxy(prefs.network_proxy.clone());
+        aristotle_net::zlibrary::set_custom_entry(non_empty_trimmed(&prefs.zlibrary_custom_entry));
     }
 
     impl App {
@@ -18351,19 +19442,19 @@ mod tests {
         assert_eq!(app.reader_sync_channels(&weread_path_id), (false, true));
         assert_eq!(app.reader_sync_channels(&weread_mapped_id), (false, true));
         assert_eq!(app.reader_sync_channels(&readest_path_id), (true, false));
-        assert_eq!(app.reader_sync_channels(&readest_hash_id), (true, false));
-        assert_eq!(app.reader_sync_channels(&local_id), (true, false));
+        assert_eq!(app.reader_sync_channels(&readest_hash_id), (false, false));
+        assert_eq!(app.reader_sync_channels(&local_id), (false, false));
 
-        // WeRead disabled: WeRead books hide sync buttons, Readest/Local keep Readest.
+        // WeRead disabled: only books downloaded from Readest keep its row.
         app.prefs.enable_readest = true;
         app.prefs.enable_weread = false;
         assert_eq!(app.reader_sync_channels(&weread_path_id), (false, false));
         assert_eq!(app.reader_sync_channels(&weread_mapped_id), (false, false));
         assert_eq!(app.reader_sync_channels(&readest_path_id), (true, false));
-        assert_eq!(app.reader_sync_channels(&readest_hash_id), (true, false));
-        assert_eq!(app.reader_sync_channels(&local_id), (true, false));
+        assert_eq!(app.reader_sync_channels(&readest_hash_id), (false, false));
+        assert_eq!(app.reader_sync_channels(&local_id), (false, false));
 
-        // Readest disabled: Readest/Local books hide sync buttons, WeRead keeps WeRead.
+        // Readest disabled: the WeRead original-source row is unaffected.
         app.prefs.enable_readest = false;
         app.prefs.enable_weread = true;
         assert_eq!(app.reader_sync_channels(&weread_path_id), (false, true));
@@ -18372,7 +19463,7 @@ mod tests {
         assert_eq!(app.reader_sync_channels(&readest_hash_id), (false, false));
         assert_eq!(app.reader_sync_channels(&local_id), (false, false));
 
-        // Both disabled: no sync buttons for any book.
+        // Both disabled: all books still have the primary cloud row.
         app.prefs.enable_readest = false;
         app.prefs.enable_weread = false;
         assert_eq!(app.reader_sync_channels(&weread_path_id), (false, false));
@@ -18397,7 +19488,7 @@ mod tests {
         assert!(weread_menu.btn_weread_push.is_some());
         assert!(weread_menu.sync_status.is_some());
 
-        let (sr, sw) = app.reader_sync_channels(&readest_hash_id);
+        let (sr, sw) = app.reader_sync_channels(&readest_path_id);
         let (_, readest_menu, _, _, _) =
             reader_tree_for_channels(&app.styles, "Readest", &settings, blank.clone(), sr, sw);
         assert!(readest_menu.btn_pull.is_some());
@@ -18406,11 +19497,15 @@ mod tests {
         assert!(readest_menu.btn_weread_push.is_none());
         assert!(readest_menu.sync_status.is_some());
 
-        let (sr, sw) = app.reader_sync_channels(&local_id);
-        let (_, local_menu, _, _, _) =
-            reader_tree_for_channels(&app.styles, "Local", &settings, blank.clone(), sr, sw);
-        assert!(local_menu.btn_pull.is_some());
-        assert!(local_menu.btn_push.is_some());
+        let (_, local_menu, _, _, _) = reader_tree_for_sync_channels(
+            &app.styles,
+            "Local",
+            &settings,
+            blank.clone(),
+            app.reader_sync_channels_all(&local_id),
+        );
+        assert!(local_menu.btn_pull.is_none());
+        assert!(local_menu.btn_push.is_none());
         assert!(local_menu.btn_weread_pull.is_none());
         assert!(local_menu.btn_weread_push.is_none());
         assert!(local_menu.sync_status.is_some());
@@ -18519,11 +19614,12 @@ mod tests {
         assert!(!weread.readest);
         assert!(weread.weread);
         assert!(!weread.jianguoyun);
-        // A local book may go to Nutstore as well as to Readest.
+        // A local book has only the primary cloud row.
         let local = app.reader_sync_channels_all(&local_id);
-        assert!(local.readest);
+        assert!(local.moyue);
+        assert!(!local.readest);
         assert!(!local.weread);
-        assert!(local.jianguoyun);
+        assert!(!local.jianguoyun);
 
         // Without an account the local book has no Nutstore row, and a
         // Nutstore book keeps none either: the row would fail every time.
@@ -18566,8 +19662,8 @@ mod tests {
             blank.clone(),
             app.reader_sync_channels_all(&local_id),
         );
-        assert!(local_menu.btn_pull.is_some());
-        assert!(local_menu.btn_jianguoyun_pull.is_some());
+        assert!(local_menu.btn_pull.is_none());
+        assert!(local_menu.btn_jianguoyun_pull.is_none());
         assert!(local_menu.btn_weread_pull.is_none());
 
         let (_, weread_menu, _, _, _) = reader_tree_for_sync_channels(
@@ -18829,6 +19925,41 @@ mod tests {
         assert!(app.asleep.is_some());
         assert_eq!(updates(&app).len(), before);
         assert_eq!(pixels(&app), expected.as_slice());
+        app.wake(true).unwrap();
+        app.leave().unwrap();
+    }
+
+    #[test]
+    fn idle_reading_and_sleep_poll_timeout_benchmark() {
+        let Some((library, root, _id)) = reopen_fixture(false) else {
+            return;
+        };
+        let mut app = memory_app(&library, &root);
+        app.open_by_title("Reopened").unwrap();
+        wait(&mut app, |app| matches!(app.screen, Screen::Reader(_)));
+
+        // Passive reading: wifi_status_poll_needed() must be false so 30s/120s
+        // Wi-Fi polling does not wake the CPU while reading.
+        assert!(!app.wifi_status_poll_needed());
+
+        // Simulate 60 seconds of steady-state passive reading with no pending
+        // animations or startup watch: scheduled wakeups should be <= 2.
+        app.startup_watch = None;
+        let now = Instant::now();
+        let timeout = app.poll_timeout(monotonic_us(), now);
+        assert!(
+            timeout >= Duration::from_secs(1),
+            "idle reading timeout should not sub-second busy-wait, got {timeout:?}"
+        );
+
+        // Entering sleep: once the 5s sleep_watch expires, poll_timeout must be
+        // Duration::MAX (no periodic timer wakeups while asleep).
+        app.fall_asleep(true).unwrap();
+        app.sleep_watch = None;
+        assert_eq!(
+            app.poll_timeout(monotonic_us(), Instant::now()),
+            Duration::MAX
+        );
         app.wake(true).unwrap();
         app.leave().unwrap();
     }

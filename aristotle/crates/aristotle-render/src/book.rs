@@ -24,7 +24,7 @@ use crate::notes;
 use crate::page::{Chrome, Folio, Page};
 use crate::position::{PosMap, Spine};
 use crate::richtext::RichText;
-#[cfg(feature = "crengine")]
+#[cfg(any(feature = "crengine", feature = "moyue-engine"))]
 use crate::style::UNDERLINE_GRAY;
 use crate::style::{Style, Underline, UnderlineScope};
 
@@ -71,6 +71,8 @@ pub enum Engine {
     /// variant is always there, so callers can tell the engines apart
     /// whatever the crate was built with.
     Crengine,
+    /// The Rust EPUB engine, with chapter-local pagination.
+    Moyue,
     /// The pure-Rust vertical engine (see [`crate::vertical`]): classical
     /// Chinese books set top to bottom, right to left. Locations are
     /// character offsets into the flattened book, and pages are found by
@@ -103,13 +105,12 @@ pub struct Book {
     engine: Engine,
     style: Style,
     toc: Vec<TocEntry>,
-    /// The table of contents of a book laid out by crengine-ng, flattened
-    /// with the page every entry starts on.
-    #[cfg(feature = "crengine")]
-    crengine_toc: Vec<inkread_engine::TocEntry>,
-    /// The crengine-ng document, when the book is laid out by it.
-    #[cfg(feature = "crengine")]
-    crengine: Option<crate::crengine::CrengineDoc>,
+    /// Flattened table of contents of a document that supplies page indices.
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+    paged_toc: Vec<inkread_engine::TocEntry>,
+    /// A reflowable document that supplies grayscale pages.
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+    paged: Option<crate::crengine::PagedDoc>,
     title: Option<String>,
     /// The book's author, from the package metadata, when it has one.
     author: Option<String>,
@@ -314,9 +315,7 @@ pub struct Hyphenation {
 
 /// Which engine lays a book of this kind out.
 ///
-/// EPUBs go to crengine-ng, when the crate is built with it. The
-/// `ARISTOTLE_EPUB_ENGINE=plato` environment variable asks for Plato's
-/// engine instead, so both can be compared on the device without a rebuild.
+/// Pick a legacy engine for formats outside the native EPUB path.
 fn engine_for(kind: &str, reflowable: bool) -> Engine {
     if matches!(kind, "epub" | "html" | "htm") {
         #[cfg(feature = "crengine")]
@@ -331,27 +330,39 @@ fn engine_for(kind: &str, reflowable: bool) -> Engine {
     }
 }
 
-/// Whether EPUBs are laid out by crengine-ng.
+/// Whether compatibility conversions (TXT and MOBI) use crengine-ng.
 ///
-/// `ARISTOTLE_EPUB_ENGINE=plato` switches back to Plato's engine.
+/// Native EPUBs use [`horizontal_epub_engine`] instead.
 #[cfg(feature = "crengine")]
 pub fn epub_engine_is_crengine() -> bool {
     !std::env::var("ARISTOTLE_EPUB_ENGINE").is_ok_and(|engine| engine.eq_ignore_ascii_case("plato"))
 }
 
-/// Whether EPUBs are laid out by crengine-ng (false when compiled without crengine).
+/// Whether compatibility conversions use crengine-ng (unavailable in this build).
 #[cfg(not(feature = "crengine"))]
 pub fn epub_engine_is_crengine() -> bool {
     false
+}
+
+/// Engine used by the standard horizontal EPUB reader.
+pub fn horizontal_epub_engine() -> Engine {
+    if cfg!(feature = "moyue-engine") {
+        Engine::Moyue
+    } else if cfg!(feature = "crengine")
+        && !std::env::var("ARISTOTLE_EPUB_ENGINE")
+            .is_ok_and(|name| name.eq_ignore_ascii_case("plato"))
+    {
+        Engine::Crengine
+    } else {
+        Engine::Plato
+    }
 }
 
 impl Book {
     /// Open `path` and set it up for `style`. Nothing is laid out yet; the
     /// first call to [`Book::locate`] does that.
     ///
-    /// MOBI books are converted to EPUB in `cache_dir` (once per file) and
-    /// read with Plato's engine; without a cache directory, or when the
-    /// conversion fails, they go through MuPDF.
+    /// Legacy builds use `cache_dir` for converted MOBI books.
     ///
     /// Plato resolves its fonts, stylesheets and hyphenation patterns
     /// relative to the current directory, so call [`crate::use_data_dir`]
@@ -367,13 +378,69 @@ impl Book {
         cache_dir: Option<&Path>,
         progress: Option<&Arc<AtomicU8>>,
     ) -> Result<Book, Error> {
-        #[cfg(not(feature = "crengine"))]
+        Self::open_at_fraction_with_progress(path, style, cache_dir, progress, 0.0)
+    }
+
+    /// Open a book, starting v2 layout at the estimated chapter for `fraction`.
+    pub fn open_at_fraction_with_progress(
+        path: &Path,
+        style: &Style,
+        cache_dir: Option<&Path>,
+        progress: Option<&Arc<AtomicU8>>,
+        fraction: f32,
+    ) -> Result<Book, Error> {
+        Self::open_with_epub_engine(
+            path,
+            style,
+            cache_dir,
+            progress,
+            horizontal_epub_engine(),
+            fraction,
+        )
+    }
+
+    pub(crate) fn open_with_epub_engine(
+        path: &Path,
+        style: &Style,
+        cache_dir: Option<&Path>,
+        progress: Option<&Arc<AtomicU8>>,
+        epub_engine: Engine,
+        fraction: f32,
+    ) -> Result<Book, Error> {
+        #[cfg(not(any(feature = "crengine", feature = "moyue-engine")))]
         let _ = progress;
         let detected = aristotle_library::format::sniff(path)
             .map_err(|e| format_err!("{}: {e}", path.display()))?;
         let mut kind = detected
             .map(|f| f.name().to_string())
             .unwrap_or_else(|| file_kind(path).unwrap_or_default());
+        #[cfg(feature = "moyue-engine")]
+        if matches!(
+            kind.as_str(),
+            "epub" | "kepub" | "txt" | "mobi" | "azw" | "azw3" | "prc" | "pdoc" | "cbz" | "pdf"
+        ) {
+            let fixed = matches!(kind.as_str(), "cbz" | "pdf");
+            let paged =
+                crate::crengine::PagedDoc::open_moyue(path, style, progress, fraction, fixed)?;
+            // Footnotes name their targets as `#_doc_fragment_N_anchor`; the
+            // spine turns N back into the archive path of the source chapter.
+            let spine = if matches!(kind.as_str(), "epub" | "kepub") {
+                Spine::read(path).ok()
+            } else {
+                None
+            };
+            let mut book = Book {
+                title: paged.title(),
+                author: paged.author(),
+                paged_toc: paged.toc(),
+                paged: Some(paged),
+                engine: Engine::Moyue,
+                spine,
+                ..Self::without_plato(path, style)
+            };
+            book.rebuild_fixed_slices();
+            return Ok(book);
+        }
         let mut source = path.to_path_buf();
         let mut mobi = None;
         if matches!(kind.as_str(), "mobi" | "azw" | "azw3") {
@@ -424,6 +491,8 @@ impl Book {
             }
         }
         let path = source.as_path();
+        let native_epub = kind == "epub" && mobi.is_none() && !is_txt;
+        let _ = fraction;
 
         let mut language = None;
         let mut doc: Box<dyn Document> = if kind == "epub" {
@@ -460,7 +529,11 @@ impl Book {
         let language = language.or_else(|| declared.clone());
         let (_, body_height) = style.body();
 
-        let engine = engine_for(&kind, doc.is_reflowable());
+        let engine = if native_epub && epub_engine != Engine::Moyue {
+            epub_engine
+        } else {
+            engine_for(&kind, doc.is_reflowable())
+        };
 
         match engine {
             Engine::Plato => {
@@ -482,7 +555,7 @@ impl Book {
                 );
             }
             Engine::Fixed => {}
-            Engine::Crengine => {}
+            Engine::Crengine | Engine::Moyue => {}
             // The vertical engine reads the book itself and is never reached
             // here: `open_with_progress` returns its book before this point.
             Engine::Vertical => {}
@@ -509,7 +582,7 @@ impl Book {
             _ => Vec::new(),
         };
         #[cfg(feature = "crengine")]
-        let (crengine, crengine_toc) = if engine == Engine::Crengine {
+        let (paged, paged_toc) = if engine == Engine::Crengine {
             let doc = crate::crengine::CrengineDoc::open_with_progress_and_chapters(
                 path,
                 style,
@@ -544,9 +617,13 @@ impl Book {
             style: style.clone(),
             toc,
             #[cfg(feature = "crengine")]
-            crengine,
+            paged,
+            #[cfg(all(feature = "moyue-engine", not(feature = "crengine")))]
+            paged: None,
             #[cfg(feature = "crengine")]
-            crengine_toc,
+            paged_toc,
+            #[cfg(all(feature = "moyue-engine", not(feature = "crengine")))]
+            paged_toc: Vec::new(),
             title,
             author,
             language,
@@ -574,20 +651,31 @@ impl Book {
     ) -> Result<Book, Error> {
         let document = crate::vertical::Document::open(path)?;
         Ok(Book {
+            title: document.title.clone().filter(|t| !t.trim().is_empty()),
+            author: document.author.clone().filter(|a| !a.trim().is_empty()),
+            language: document.language.clone(),
+            mobi,
+            vertical: Some(document),
+            ..Self::without_plato(path, style)
+        })
+    }
+
+    fn without_plato(path: &Path, style: &Style) -> Self {
+        Book {
             doc: Box::new(crate::vertical::EmptyDocument),
             engine: Engine::Vertical,
             style: style.clone(),
             toc: Vec::new(),
-            #[cfg(feature = "crengine")]
-            crengine_toc: Vec::new(),
-            #[cfg(feature = "crengine")]
-            crengine: None,
-            title: document.title.clone().filter(|t| !t.trim().is_empty()),
-            author: document.author.clone().filter(|a| !a.trim().is_empty()),
-            language: document.language.clone(),
+            #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+            paged_toc: Vec::new(),
+            #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+            paged: None,
+            title: None,
+            author: None,
+            language: None,
             pages: Vec::new(),
             complete: false,
-            mobi,
+            mobi: None,
             spine: None,
             source: path.to_path_buf(),
             notes: None,
@@ -595,15 +683,27 @@ impl Book {
             night: false,
             underline: Underline::Off,
             underline_scope: UnderlineScope::TextOnly,
-            vertical: Some(document),
+            vertical: None,
             fixed_slices: Vec::new(),
-        })
+        }
     }
 
-    /// Rebuild the virtual half-page slice table for `Engine::Fixed`.
+    /// Rebuild the virtual half-page slice table for fixed-layout documents.
     fn rebuild_fixed_slices(&mut self) {
-        if self.engine != Engine::Fixed || !self.style.fixed_layout.split_spread {
+        if !self.is_fixed_layout() || !self.style.fixed_layout.split_spread {
             self.fixed_slices.clear();
+            return;
+        }
+        #[cfg(feature = "moyue-engine")]
+        if self.engine == Engine::Moyue {
+            if let Some(doc) = self.paged.as_ref() {
+                let count = doc.moyue_fixed_page_count();
+                let dims = (0..count).map(|i| (i, doc.moyue_fixed_page_dims(i)));
+                self.fixed_slices =
+                    crate::fixed::build_slices(dims, self.style.fixed_layout.direction);
+            } else {
+                self.fixed_slices.clear();
+            }
             return;
         }
         let count = self.doc.pages_count();
@@ -774,6 +874,23 @@ impl Book {
         self.engine
     }
 
+    /// Fixed-size page content such as PDF or CBZ.
+    pub fn is_fixed_layout(&self) -> bool {
+        #[cfg(feature = "moyue-engine")]
+        if self.paged.as_ref().is_some_and(|doc| doc.moyue_fixed()) {
+            return true;
+        }
+        self.engine == Engine::Fixed
+    }
+
+    /// Whether this book uses the reader's vertical writing mode.
+    pub fn is_vertical_layout(&self) -> bool {
+        self.engine == Engine::Vertical
+            || (self.engine == Engine::Moyue
+                && !self.is_fixed_layout()
+                && self.style.writing_mode.is_vertical())
+    }
+
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }
@@ -796,13 +913,21 @@ impl Book {
     /// engine reports it: flattened, with the page of every entry.
     #[cfg(feature = "crengine")]
     pub fn crengine_toc(&self) -> &[inkread_engine::TocEntry] {
-        &self.crengine_toc
+        if self.engine == Engine::Crengine {
+            &self.paged_toc
+        } else {
+            &[]
+        }
     }
 
     /// The layout crengine-ng laid the book out with, for the diagnostics.
     #[cfg(feature = "crengine")]
     pub fn crengine_layout(&self) -> Option<&inkread_engine::LayoutSettings> {
-        self.crengine.as_ref().map(|doc| doc.layout())
+        if self.engine == Engine::Crengine {
+            self.paged.as_ref().map(|doc| doc.layout())
+        } else {
+            None
+        }
     }
 
     /// Whether this book supports partial rerendering (crengine, multi-fragment, cache on).
@@ -810,7 +935,7 @@ impl Book {
         #[cfg(feature = "crengine")]
         if self.engine == Engine::Crengine {
             return self
-                .crengine
+                .paged
                 .as_ref()
                 .is_some_and(|doc| doc.can_partial_rerender());
         }
@@ -821,7 +946,7 @@ impl Book {
     pub fn enable_partial_rerender(&mut self, enable: bool) -> Result<(), Error> {
         #[cfg(feature = "crengine")]
         if self.engine == Engine::Crengine {
-            if let Some(doc) = self.crengine.as_mut() {
+            if let Some(doc) = self.paged.as_mut() {
                 return doc.enable_partial_rerender(enable);
             }
         }
@@ -834,7 +959,7 @@ impl Book {
         #[cfg(feature = "crengine")]
         if self.engine == Engine::Crengine {
             return self
-                .crengine
+                .paged
                 .as_ref()
                 .is_some_and(|doc| doc.is_rerender_delayed());
         }
@@ -852,12 +977,23 @@ impl Book {
         style: &Style,
         progress: Option<&Arc<AtomicU8>>,
     ) -> Result<(), Error> {
+        #[cfg(feature = "moyue-engine")]
+        if self.engine == Engine::Moyue {
+            let fixed = self.is_fixed_layout();
+            let paged =
+                crate::crengine::PagedDoc::open_moyue(&self.source, style, progress, 0.0, fixed)?;
+            self.paged_toc = paged.toc();
+            self.paged = Some(paged);
+            self.style = style.clone();
+            self.rebuild_fixed_slices();
+            return Ok(());
+        }
         #[cfg(feature = "crengine")]
         if self.engine == Engine::Crengine {
-            if let Some(doc) = self.crengine.as_mut() {
+            if let Some(doc) = self.paged.as_mut() {
                 doc.set_layout_with_progress(style, progress)?;
                 self.style = style.clone();
-                self.crengine_toc = doc.toc();
+                self.paged_toc = doc.toc();
                 return Ok(());
             }
         }
@@ -888,11 +1024,11 @@ impl Book {
         &mut self,
         progress: Option<&Arc<AtomicU8>>,
     ) -> Result<(), Error> {
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
-            if let Some(doc) = self.crengine.as_mut() {
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if matches!(self.engine, Engine::Crengine | Engine::Moyue) {
+            if let Some(doc) = self.paged.as_mut() {
                 doc.catchup_render_with_progress(progress)?;
-                self.crengine_toc = doc.toc();
+                self.paged_toc = doc.toc();
                 return Ok(());
             }
         }
@@ -917,7 +1053,7 @@ impl Book {
         #[cfg(feature = "crengine")]
         if self.engine == Engine::Crengine && self.is_rerender_delayed() {
             for _ in 0..4 {
-                self.crengine.as_mut()?.render_page(page).ok()?;
+                self.paged.as_mut()?.render_page(page).ok()?;
                 let again = self.page_of_xpointer(xpointer)?;
                 if again == page {
                     break;
@@ -944,7 +1080,7 @@ impl Book {
     pub fn page_of_xpointer(&self, xpointer: &str) -> Option<usize> {
         #[cfg(feature = "crengine")]
         if self.engine == Engine::Crengine {
-            return self.crengine.as_ref()?.page_of_xpointer(xpointer);
+            return self.paged.as_ref()?.page_of_xpointer(xpointer);
         }
         let _ = xpointer;
         None
@@ -969,6 +1105,17 @@ impl Book {
     /// Location of page `index` (0-based), laying out as much of the book
     /// as needed to find it. `None` past the end.
     pub fn locate(&mut self, index: usize) -> Option<usize> {
+        #[cfg(feature = "moyue-engine")]
+        if self.engine == Engine::Moyue && self.is_fixed_layout() {
+            return (index < self.len()).then_some(index);
+        }
+        #[cfg(feature = "moyue-engine")]
+        if let Some(doc) = self.paged.as_ref().and_then(|doc| doc.moyue()) {
+            return doc
+                .location_at_index(u32::try_from(index).ok()?)
+                .ok()
+                .map(|location| location as usize);
+        }
         if self.engine == Engine::Vertical {
             if self.pages.is_empty() {
                 self.pages.push(0);
@@ -1007,6 +1154,13 @@ impl Book {
     /// Lay out the whole book and return its page count. Cheap for MuPDF
     /// documents; for EPUB it lays out every spine item.
     pub fn paginate(&mut self) -> usize {
+        #[cfg(feature = "moyue-engine")]
+        if self.engine == Engine::Moyue {
+            if let Err(e) = self.catchup_render() {
+                eprintln!("aristotle-render: can't finish v2 pagination: {e:#}");
+            }
+            return self.len();
+        }
         if self.engine == Engine::Vertical {
             while !self.complete {
                 let len = self.pages.len();
@@ -1032,13 +1186,59 @@ impl Book {
     pub fn known_page_count(&self) -> Option<usize> {
         match self.engine {
             Engine::Plato | Engine::Vertical => self.complete.then_some(self.pages.len()),
+            #[cfg(feature = "moyue-engine")]
+            Engine::Moyue if self.is_fixed_layout() => Some(self.len()),
+            #[cfg(feature = "moyue-engine")]
+            Engine::Moyue => self
+                .paged
+                .as_ref()
+                .and_then(|doc| doc.moyue())
+                .filter(|doc| doc.pagination_complete())
+                .map(|doc| inkread_engine::Document::page_count(doc) as usize),
             _ => Some(self.len()),
         }
     }
 
+    /// Whether the v2 engine still has chapters to paginate while idle.
+    pub fn idle_pagination_pending(&self) -> bool {
+        #[cfg(feature = "moyue-engine")]
+        if let Some(doc) = &self.paged {
+            return doc.moyue_idle_pending();
+        }
+        false
+    }
+
+    /// Return the page location already laid out when the v2 book opened.
+    pub fn initial_v2_location(&self) -> Option<usize> {
+        #[cfg(feature = "moyue-engine")]
+        if let Some(doc) = self.paged.as_ref().and_then(|doc| doc.moyue()) {
+            if self.is_fixed_layout() {
+                return self.location_of(&Position::Page(doc.current_page() as usize));
+            }
+            return doc
+                .current_location()
+                .ok()
+                .map(|location| location as usize);
+        }
+        None
+    }
+
+    /// Advance v2 pagination on the worker and refresh navigation once complete.
+    pub fn step_idle_pagination(&mut self, budget_ms: u64) -> Result<bool, Error> {
+        #[cfg(feature = "moyue-engine")]
+        if let Some(doc) = self.paged.as_mut().filter(|doc| doc.moyue_idle_pending()) {
+            if doc.step_moyue_idle(budget_ms)? {
+                self.paged_toc = doc.toc();
+                return Ok(true);
+            }
+        }
+        let _ = budget_ms;
+        Ok(false)
+    }
+
     /// Position of page `index` in the book, 0.0 to 1.0.
     pub fn progress(&self, index: usize, location: usize) -> f32 {
-        if self.engine == Engine::Vertical {
+        if matches!(self.engine, Engine::Vertical | Engine::Moyue) {
             return self.fraction(location);
         }
         match self.known_page_count() {
@@ -1058,10 +1258,10 @@ impl Book {
                 .as_ref()
                 .and_then(|doc| doc.chapter_title(location));
         }
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
-            let index = self.crengine_chapter_index(location)?;
-            let title = self.crengine_toc.get(index)?.title.trim().to_string();
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if self.paged.is_some() {
+            let index = self.paged_chapter_index(location)?;
+            let title = self.paged_toc.get(index)?.title.trim().to_string();
             return (!title.is_empty()).then_some(title);
         }
         self.doc
@@ -1079,11 +1279,28 @@ impl Book {
         if self.engine == Engine::Fixed {
             return self.render_fixed_body(location);
         }
+        #[cfg(feature = "moyue-engine")]
+        if self.engine == Engine::Moyue {
+            let buffer = if self.is_fixed_layout() {
+                let slice = self.fixed_slice(location);
+                let fl = self.style.fixed_layout;
+                self.paged
+                    .as_mut()?
+                    .render_moyue_fixed_page(slice.doc_page, slice.half, fl.fit, fl.auto_crop)
+                    .ok()?
+                    .0
+            } else {
+                self.paged.as_mut()?.render_page(location).ok()?
+            };
+            let mut pixmap = Pixmap::new(buffer.width(), buffer.height(), 1);
+            pixmap.data.copy_from_slice(buffer.pixels());
+            return Some(pixmap);
+        }
         let scale = match self.engine {
             Engine::Plato | Engine::MupdfReflow => 1.0,
             Engine::Fixed => unreachable!("handled above"),
             // crengine-ng renders into a gray buffer, not a pixmap.
-            Engine::Crengine => return None,
+            Engine::Crengine | Engine::Moyue => return None,
             // The vertical engine renders its own page (see
             // `render_location_with_degraded`).
             Engine::Vertical => return None,
@@ -1114,7 +1331,7 @@ impl Book {
                 )
             }
             // crengine-ng renders into a gray buffer, not a pixmap.
-            Engine::Crengine => (0, top),
+            Engine::Crengine | Engine::Moyue => (0, top),
             // The vertical engine renders its own page; nothing to compose.
             Engine::Vertical => (0, top),
         };
@@ -1184,12 +1401,12 @@ impl Book {
             // open it and show nothing rather than failing.
             return self.vertical.as_ref().map_or(0, |doc| doc.len().max(1));
         }
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
-            return self.crengine.as_ref().map_or(0, |doc| doc.page_count());
-        }
-        if self.engine == Engine::Fixed && !self.fixed_slices.is_empty() {
+        if self.is_fixed_layout() && !self.fixed_slices.is_empty() {
             return self.fixed_slices.len();
+        }
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if let Some(doc) = self.paged.as_ref() {
+            return doc.page_count();
         }
         self.doc.pages_count()
     }
@@ -1201,6 +1418,14 @@ impl Book {
     /// Start of the page that contains `location` (clamped to the book),
     /// laying out its chapter if needed.
     pub fn page_start(&mut self, location: usize) -> Option<usize> {
+        #[cfg(feature = "moyue-engine")]
+        if self.engine == Engine::Moyue && self.is_fixed_layout() {
+            return (location < self.len()).then_some(location);
+        }
+        #[cfg(feature = "moyue-engine")]
+        if let Some(doc) = self.paged.as_ref().and_then(|doc| doc.moyue()) {
+            return (location < doc.end_location() as usize).then_some(location);
+        }
         if self.engine == Engine::Vertical {
             let doc = self.vertical.as_ref()?;
             return Some(doc.page_start(location, &self.vertical_style()));
@@ -1218,6 +1443,14 @@ impl Book {
 
     /// Start of the page after the one starting at `location`.
     pub fn next_page(&mut self, location: usize) -> Option<usize> {
+        #[cfg(feature = "moyue-engine")]
+        if self.engine == Engine::Moyue {
+            if self.is_fixed_layout() {
+                let next = location + 1;
+                return (next < self.len()).then_some(next);
+            }
+            return self.paged.as_ref()?.moyue_neighbor(location, true);
+        }
         if self.engine == Engine::Vertical {
             // `location` need not be a page start: find the page it is on
             // first, then the one after it.
@@ -1226,8 +1459,8 @@ impl Book {
             let start = doc.page_start(location, &style);
             return doc.next_page(start, &style);
         }
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if self.paged.is_some() {
             let next = location + 1;
             return (next < self.len()).then_some(next);
         }
@@ -1242,6 +1475,13 @@ impl Book {
 
     /// Start of the page before the one starting at `location`.
     pub fn previous_page(&mut self, location: usize) -> Option<usize> {
+        #[cfg(feature = "moyue-engine")]
+        if self.engine == Engine::Moyue {
+            if self.is_fixed_layout() {
+                return location.checked_sub(1);
+            }
+            return self.paged.as_ref()?.moyue_neighbor(location, false);
+        }
         if self.engine == Engine::Vertical {
             // The page before the one that starts at `location`: the page
             // holding the character just before it.
@@ -1250,8 +1490,8 @@ impl Book {
             let start = doc.page_start(previous, &self.vertical_style());
             return (start < location).then_some(start);
         }
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if self.paged.is_some() {
             return location.checked_sub(1);
         }
         if self.engine == Engine::Fixed && !self.fixed_slices.is_empty() {
@@ -1282,9 +1522,9 @@ impl Book {
             };
             return self.page_start(start);
         }
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
-            return self.crengine_chapter_page(location, forward);
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if self.paged.is_some() {
+            return self.paged_chapter_page(location, forward);
         }
         let dir = if forward {
             CycleDir::Next
@@ -1322,6 +1562,14 @@ impl Book {
     /// Index of the page starting at or before `location`, if known
     /// without laying anything out.
     pub fn index_of(&self, location: usize) -> Option<usize> {
+        #[cfg(feature = "moyue-engine")]
+        if self.engine == Engine::Moyue && self.is_fixed_layout() {
+            return Some(location.min(self.len().saturating_sub(1)));
+        }
+        #[cfg(feature = "moyue-engine")]
+        if let Some(doc) = self.paged.as_ref().and_then(|doc| doc.moyue()) {
+            return Some(doc.index_of_location(location as u32) as usize);
+        }
         if !matches!(self.engine, Engine::Plato | Engine::Vertical) {
             return Some(location);
         }
@@ -1353,6 +1601,9 @@ impl Book {
                 .as_ref()
                 .map_or(0.0, |doc| doc.fraction(location));
         }
+        if self.engine == Engine::Moyue {
+            return self.index_of(location).unwrap_or(0) as f32 / self.len().max(1) as f32;
+        }
         match (self.known_page_count(), self.index_of(location)) {
             (Some(total), Some(index)) => (index + 1) as f32 / total.max(1) as f32,
             _ => location as f32 / self.len().max(1) as f32,
@@ -1367,6 +1618,36 @@ impl Book {
         let by_fraction =
             |f: f32| ((f.clamp(0.0, 1.0) * len as f32) as usize).min(len.saturating_sub(1));
         match (self.engine, position) {
+            #[cfg(feature = "moyue-engine")]
+            (Engine::Moyue, Position::Page(i)) if self.is_fixed_layout() => {
+                if !self.fixed_slices.is_empty() {
+                    let idx = self
+                        .fixed_slices
+                        .iter()
+                        .position(|s| s.doc_page >= *i)
+                        .unwrap_or_else(|| self.fixed_slices.len().saturating_sub(1));
+                    Some(idx)
+                } else {
+                    Some((*i).min(len.saturating_sub(1)))
+                }
+            }
+            #[cfg(feature = "moyue-engine")]
+            (Engine::Moyue, Position::Fraction(f)) if self.is_fixed_layout() => {
+                Some(by_fraction(*f))
+            }
+            #[cfg(feature = "moyue-engine")]
+            (Engine::Moyue, Position::Fraction(f)) => {
+                let page = (f.clamp(0.0, 1.0) * len as f32).round() as usize;
+                let doc = self.paged.as_ref()?.moyue()?;
+                doc.location_at_index(page.min(len.saturating_sub(1)) as u32)
+                    .ok()
+                    .map(|location| location as usize)
+            }
+            #[cfg(feature = "moyue-engine")]
+            (Engine::Moyue, Position::XPointer { xpointer }) => self
+                .paged
+                .as_ref()?
+                .page_of_xpointer(xpointer.strip_prefix("moyue:")?),
             (_, Position::Fraction(f)) => Some(by_fraction(*f)),
             (Engine::Plato, Position::Spine { item, offset })
                 if !self
@@ -1401,7 +1682,7 @@ impl Book {
             // it is on depends on the layout, so it is asked of the engine.
             #[cfg(feature = "crengine")]
             (Engine::Crengine, Position::XPointer { xpointer }) => {
-                let page = self.crengine.as_ref()?.page_of_xpointer(xpointer)?;
+                let page = self.paged.as_ref()?.page_of_xpointer(xpointer)?;
                 Some(page.min(len.saturating_sub(1)))
             }
             // A position Plato's engine wrote (a spine offset) means nothing
@@ -1423,6 +1704,9 @@ impl Book {
 
     /// The most exact position of `location` this book can name.
     pub fn position_at(&self, location: usize) -> Position {
+        if self.is_fixed_layout() {
+            return Position::Page(self.fixed_slice(location).doc_page);
+        }
         if self.engine == Engine::Vertical {
             // A share of the book: it survives the switch back to the
             // horizontal engine and any change of the typography.
@@ -1440,7 +1724,7 @@ impl Book {
                 return Position::Fraction(location as f32 / self.len().max(1) as f32);
             }
             return match self
-                .crengine
+                .paged
                 .as_ref()
                 .and_then(|doc| doc.page_xpointer(location))
             {
@@ -1461,8 +1745,26 @@ impl Book {
                 }
             }
             Engine::Fixed => Position::Page(self.fixed_slice(location).doc_page),
+            Engine::Moyue => Position::Fraction(self.fraction(location)),
             _ => Position::Page(location),
         }
+    }
+
+    /// Capture the text anchor for an in-app typography change.
+    pub fn reflow_position_at(&self, location: usize) -> Position {
+        #[cfg(feature = "moyue-engine")]
+        if self.engine == Engine::Moyue {
+            if let Some(xpointer) = self
+                .paged
+                .as_ref()
+                .and_then(|doc| doc.page_xpointer(location))
+            {
+                return Position::XPointer {
+                    xpointer: format!("moyue:{xpointer}"),
+                };
+            }
+        }
+        self.position_at(location)
     }
 
     /// Render the page starting at `location`, with header and footer.
@@ -1491,9 +1793,9 @@ impl Book {
         if self.engine == Engine::Vertical {
             return self.render_vertical(location, chrome, remaining, degraded);
         }
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
-            return self.render_crengine(location, chrome, remaining, degraded);
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if self.paged.is_some() {
+            return self.render_paged(location, chrome, remaining, degraded);
         }
         let body = self
             .render_body(location)
@@ -1528,9 +1830,9 @@ impl Book {
         if self.engine == Engine::Vertical {
             return self.render_vertical(location, chrome, None, false);
         }
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
-            return self.render_crengine(location, chrome, None, false);
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if self.paged.is_some() {
+            return self.render_paged(location, chrome, None, false);
         }
         let body = self
             .render_body(location)
@@ -1621,38 +1923,81 @@ impl Book {
         Ok(page)
     }
 
-    /// Render the page at `location` as crengine-ng laid it out.
-    ///
-    /// crengine-ng hands out the page as a gray buffer the size of the text
-    /// block; it is copied onto a white page where the block belongs, and
-    /// the chrome is drawn on top of it.
-    #[cfg(feature = "crengine")]
-    fn render_crengine(
+    /// Compose a grayscale page with the reader chrome.
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+    fn render_paged(
         &mut self,
         location: usize,
         chrome: &mut Chrome,
         remaining: Option<String>,
         degraded: bool,
     ) -> Result<Page, Error> {
-        let (buffer, top) = {
-            let doc = self
-                .crengine
-                .as_mut()
-                .ok_or_else(|| format_err!("the book is not laid out by crengine"))?;
-            let options = inkread_engine::RenderOptions {
-                invert_images: self.night,
-                underline: match self.underline {
-                    Underline::Off => inkread_engine::Underline::Off,
-                    Underline::Solid => inkread_engine::Underline::Solid,
-                    Underline::Dotted => inkread_engine::Underline::Dotted,
-                },
-                underline_gray: UNDERLINE_GRAY,
-                underline_scope: match self.underline_scope {
-                    UnderlineScope::TextOnly => inkread_engine::UnderlineScope::TextOnly,
-                    UnderlineScope::FullLine => inkread_engine::UnderlineScope::FullLine,
-                },
-            };
-            (doc.render_page_with_options(location, &options)?, doc.top())
+        let fixed = self.is_fixed_layout();
+        let keep_images = fixed && self.style.fixed_layout.keep_images_in_night;
+        let (buffer, top, art_bounds) = {
+            #[cfg(feature = "moyue-engine")]
+            let moyue_fixed = self.engine == Engine::Moyue && fixed;
+            #[cfg(not(feature = "moyue-engine"))]
+            let moyue_fixed = false;
+
+            if moyue_fixed {
+                #[cfg(feature = "moyue-engine")]
+                {
+                    let slice = self.fixed_slice(location);
+                    let fl = self.style.fixed_layout;
+                    let doc = self
+                        .paged
+                        .as_mut()
+                        .ok_or_else(|| format_err!("the book has no grayscale document"))?;
+                    let top = doc.top();
+                    let (buffer, art) = doc.render_moyue_fixed_page(
+                        slice.doc_page,
+                        slice.half,
+                        fl.fit,
+                        fl.auto_crop,
+                    )?;
+                    let bounds = (!art.is_empty()).then_some(Bounds {
+                        x0: art.x,
+                        y0: top + art.y,
+                        x1: art.right(),
+                        y1: top + art.bottom(),
+                    });
+                    (buffer, top, bounds)
+                }
+                #[cfg(not(feature = "moyue-engine"))]
+                unreachable!()
+            } else {
+                let doc = self
+                    .paged
+                    .as_mut()
+                    .ok_or_else(|| format_err!("the book has no grayscale document"))?;
+                let options = inkread_engine::RenderOptions {
+                    // For reflowable books, pre-invert inline illustrations so full-screen
+                    // night inversion restores their original appearance. Fixed-layout
+                    // artwork preservation is handled via `page.images` (never pre-inverted
+                    // here, avoiding double-inversion when `keep_images_in_night` is false).
+                    invert_images: self.night && !fixed,
+                    underline: match self.underline {
+                        Underline::Off => inkread_engine::Underline::Off,
+                        Underline::Solid => inkread_engine::Underline::Solid,
+                        Underline::Dotted => inkread_engine::Underline::Dotted,
+                    },
+                    underline_gray: UNDERLINE_GRAY,
+                    underline_scope: match self.underline_scope {
+                        UnderlineScope::TextOnly => inkread_engine::UnderlineScope::TextOnly,
+                        UnderlineScope::FullLine => inkread_engine::UnderlineScope::FullLine,
+                    },
+                };
+                let buffer = doc.render_page_with_options(location, &options)?;
+                let top = doc.top();
+                let bounds = Some(Bounds {
+                    x0: 0,
+                    y0: top,
+                    x1: buffer.width() as i32,
+                    y1: top + buffer.height() as i32,
+                });
+                (buffer, top, bounds)
+            }
         };
         let chapter = self
             .chapter_title(location)
@@ -1671,7 +2016,28 @@ impl Book {
         };
         let mut page = Page::white(&self.style);
         page.blit_gray_buffer(&buffer, 0, top);
-        chrome.draw(&mut page, &folio);
+        if keep_images {
+            if let Some(art) = art_bounds {
+                let screen = Bounds {
+                    x0: 0,
+                    y0: 0,
+                    x1: self.style.width as i32,
+                    y1: self.style.height as i32,
+                };
+                if let Some(clipped) = art.intersect(&screen) {
+                    page.images.push(clipped);
+                }
+            }
+        }
+        if !(fixed && self.style.fixed_layout.fullscreen) {
+            chrome.draw(&mut page, &folio);
+        }
+        // High-contrast black-and-white text enhancement: the book's faint or
+        // coloured glyphs and grey backgrounds snap to pure black and white.
+        // Fixed-layout pages keep their artwork untouched.
+        if self.style.bw_enhance && !fixed {
+            page.apply_bw_enhance();
+        }
         Ok(page)
     }
 }
@@ -1700,7 +2066,7 @@ impl Book {
                 ))
             }
             // crengine-ng renders into a gray buffer, not a pixmap.
-            Engine::Crengine => Some((1.0, 0, top)),
+            Engine::Crengine | Engine::Moyue => Some((1.0, 0, top)),
             Engine::Vertical => Some((1.0, 0, top)),
         }
     }
@@ -1716,8 +2082,8 @@ impl Book {
 
     /// The words of the page starting at `location`, in reading order.
     pub fn words(&mut self, location: usize) -> Vec<Word> {
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if matches!(self.engine, Engine::Crengine | Engine::Moyue) {
             return self.crengine_words(location);
         }
         if self.engine != Engine::Plato {
@@ -1742,10 +2108,10 @@ impl Book {
             .collect()
     }
 
-    /// The words on a crengine-laid-out page, converted to screen coordinates.
-    #[cfg(feature = "crengine")]
+    /// The words on a paged-engine (crengine / moyue) page, converted to screen coordinates.
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
     pub fn crengine_words(&self, location: usize) -> Vec<Word> {
-        let Some(doc) = self.crengine.as_ref() else {
+        let Some(doc) = self.paged.as_ref() else {
             return Vec::new();
         };
         let top = doc.top();
@@ -1807,7 +2173,7 @@ impl Book {
         if self.engine == Engine::Crengine {
             match position {
                 Position::XPointer { xpointer } => {
-                    let page = self.crengine.as_ref()?.page_of_xpointer(xpointer)?;
+                    let page = self.paged.as_ref()?.page_of_xpointer(xpointer)?;
                     let words = self.crengine_words(page);
                     let idx = mark_start_word_index(&words, Some(xpointer));
                     return words.get(idx).map(|w| w.offset).or(Some(page << 16));
@@ -1825,7 +2191,7 @@ impl Book {
         if self.engine == Engine::Crengine {
             match position {
                 Position::XPointer { xpointer } => {
-                    let page = self.crengine.as_ref()?.page_of_xpointer(xpointer)?;
+                    let page = self.paged.as_ref()?.page_of_xpointer(xpointer)?;
                     let words = self.crengine_words(page);
                     let idx = mark_end_word_index(&words, Some(xpointer));
                     return words.get(idx).map(|w| w.offset).or(Some(page << 16));
@@ -1864,7 +2230,7 @@ impl Book {
             Engine::Crengine => {
                 let (start_page, start_xpointer) = match start {
                     Position::XPointer { xpointer } => {
-                        let page = self.crengine.as_ref()?.page_of_xpointer(xpointer)?;
+                        let page = self.paged.as_ref()?.page_of_xpointer(xpointer)?;
                         (page, Some(xpointer.clone()))
                     }
                     Position::Page(p) => (*p, None),
@@ -1872,7 +2238,7 @@ impl Book {
                 };
                 let (end_page, end_xpointer) = match end {
                     Position::XPointer { xpointer } => {
-                        let page = self.crengine.as_ref()?.page_of_xpointer(xpointer)?;
+                        let page = self.paged.as_ref()?.page_of_xpointer(xpointer)?;
                         (page, Some(xpointer.clone()))
                     }
                     Position::Page(p) => (*p, None),
@@ -1899,7 +2265,7 @@ impl Book {
     /// Number of times crengine's `page_words` has been called on this book.
     #[cfg(feature = "crengine")]
     pub fn page_words_calls(&self) -> usize {
-        self.crengine.as_ref().map_or(0, |c| c.page_words_calls())
+        self.paged.as_ref().map_or(0, |c| c.page_words_calls())
     }
 
     /// The images of the page starting at `location`, clipped to the text
@@ -1930,9 +2296,9 @@ impl Book {
 
     /// The links of the page starting at `location`.
     pub fn links(&mut self, location: usize) -> Vec<Link> {
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
-            return self.crengine_links(location);
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if self.paged.is_some() {
+            return self.paged_links(location);
         }
         if self.engine != Engine::Plato {
             return Vec::new();
@@ -1953,10 +2319,10 @@ impl Book {
             .collect()
     }
 
-    /// The links on a crengine-laid-out page, converted to screen coordinates.
-    #[cfg(feature = "crengine")]
-    fn crengine_links(&self, location: usize) -> Vec<Link> {
-        let Some(doc) = self.crengine.as_ref() else {
+    /// The links on a grayscale page, converted to screen coordinates.
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+    fn paged_links(&self, location: usize) -> Vec<Link> {
+        let Some(doc) = self.paged.as_ref() else {
             return Vec::new();
         };
         let top = doc.top();
@@ -1986,7 +2352,7 @@ impl Book {
         spine.paths.get(item).cloned()
     }
 
-    #[cfg(feature = "crengine")]
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
     fn parse_doc_fragment_index(xpointer: &str) -> Option<usize> {
         let start = xpointer.find("/DocFragment[")? + "/DocFragment[".len();
         let end = xpointer[start..].find(']')? + start;
@@ -1994,48 +2360,51 @@ impl Book {
         n.checked_sub(1)
     }
 
-    #[cfg(feature = "crengine")]
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
     fn crengine_spine_path_of_page(&self, page: usize) -> Option<String> {
-        let xp = self.crengine.as_ref()?.page_xpointer(page)?;
+        #[cfg(feature = "moyue-engine")]
+        if self.engine == Engine::Moyue {
+            if let Some(key) = self
+                .paged
+                .as_ref()
+                .and_then(|doc| doc.moyue_spine_key(page))
+            {
+                return Some(key.to_owned());
+            }
+        }
+        let xp = self.paged.as_ref()?.page_xpointer(page)?;
         let frag_idx = Self::parse_doc_fragment_index(&xp)?;
         self.spine.as_ref()?.paths.get(frag_idx).cloned()
     }
 
-    #[cfg(feature = "crengine")]
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
     fn crengine_footnote_with_marker(
         &mut self,
         link: &Link,
         link_text: &str,
     ) -> Option<(String, RichText)> {
-        let spine = self.spine.as_ref()?;
-        let (source_path, target_path, anchor) = {
-            let uri = &link.uri;
-            if let Some(rest) = uri.strip_prefix("#_doc_fragment_") {
-                let (idx_str, frag) = rest.split_once('_')?;
-                let idx: usize = idx_str.parse().ok()?;
-                let target_path = spine.paths.get(idx)?.clone();
-                let anchor = frag.trim().to_string();
-                let source_path = self.crengine_spine_path_of_page(link.offset);
-                (source_path, target_path, anchor)
-            } else {
-                let frag = uri.strip_prefix('#')?;
-                let source_path = self.crengine_spine_path_of_page(link.offset)?;
-                (
-                    Some(source_path.clone()),
-                    source_path,
-                    frag.trim().to_string(),
-                )
-            }
-        };
+        let uri = link.uri.trim();
         if self.notes.is_none() {
             self.notes = notes::Source::open(&self.source);
         }
-        self.notes.as_mut()?.footnote_target_with_marker(
-            source_path.as_deref(),
-            &target_path,
-            &anchor,
-            link_text,
-        )
+        if let Some(rest) = uri.strip_prefix("#_doc_fragment_") {
+            let spine = self.spine.as_ref()?;
+            let (idx_str, frag) = rest.split_once('_')?;
+            let idx: usize = idx_str.parse().ok()?;
+            let target_path = spine.paths.get(idx)?.clone();
+            let anchor = frag.trim().to_string();
+            let source_path = self.crengine_spine_path_of_page(link.offset);
+            return self.notes.as_mut()?.footnote_target_with_marker(
+                source_path.as_deref(),
+                &target_path,
+                &anchor,
+                link_text,
+            );
+        }
+        let source_path = self.crengine_spine_path_of_page(link.offset)?;
+        self.notes
+            .as_mut()?
+            .footnote_with_marker(&source_path, uri, link_text)
     }
 
     /// The note behind `link` if it is a footnote (see [`crate::notes`]);
@@ -2052,8 +2421,8 @@ impl Book {
         link: &Link,
         link_text: &str,
     ) -> Option<(String, RichText)> {
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if matches!(self.engine, Engine::Crengine | Engine::Moyue) {
             return self.crengine_footnote_with_marker(link, link_text);
         }
         if self.engine != Engine::Plato {
@@ -2116,13 +2485,15 @@ impl Book {
 
     /// Start of the page a link in the page at `location` leads to.
     pub fn link_page(&mut self, location: usize, uri: &str) -> Option<usize> {
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
-            let links = self.crengine.as_ref()?.page_links(location);
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if let Some(doc) = self.paged.as_ref() {
+            let links = doc.page_links(location);
             let link = links.into_iter().find(|l| l.href == uri)?;
             return match link.target {
                 inkread_engine::LinkTarget::Internal { xpointer, page } => {
-                    if self.is_rerender_delayed() && !xpointer.is_empty() {
+                    if self.engine == Engine::Moyue && !xpointer.is_empty() {
+                        doc.page_of_xpointer(&xpointer)
+                    } else if self.is_rerender_delayed() && !xpointer.is_empty() {
                         self.settled_page_of_xpointer(&xpointer)
                     } else if let Some(p) = page {
                         Some(p as usize)
@@ -2162,11 +2533,11 @@ impl Book {
                 })
                 .collect();
         }
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if self.paged.is_some() {
             let omit_page = self.is_rerender_delayed();
             return self
-                .crengine_toc
+                .paged_toc
                 .iter()
                 .enumerate()
                 .map(|(index, entry)| TocItem {
@@ -2201,9 +2572,12 @@ impl Book {
             let page_start = self.page_start(start)?;
             return self.vertical_page_index(page_start);
         }
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
-            let entry = self.crengine_toc.get(index)?;
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if self.paged.is_some() {
+            let entry = self.paged_toc.get(index)?;
+            if self.engine == Engine::Moyue && !entry.xpointer.is_empty() {
+                return self.paged.as_ref()?.page_of_xpointer(&entry.xpointer);
+            }
             if self.is_rerender_delayed() && !entry.xpointer.is_empty() {
                 let xpointer = entry.xpointer.clone();
                 return self.settled_page_of_xpointer(&xpointer);
@@ -2224,9 +2598,9 @@ impl Book {
             let chapter = doc.chapter_of(location)?;
             return doc.toc_index_of(chapter);
         }
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
-            return self.crengine_chapter_index(location);
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if self.paged.is_some() {
+            return self.paged_chapter_index(location);
         }
         self.doc
             .chapter(location, &self.toc)
@@ -2273,9 +2647,9 @@ impl Book {
     /// entry (a book whose contents is one title with chapters under it
     /// counts the chapters).
     pub fn chapter_info(&mut self, location: usize) -> Option<ChapterInfo> {
-        #[cfg(feature = "crengine")]
-        if self.engine == Engine::Crengine {
-            return self.crengine_chapter_info(location);
+        #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+        if self.paged.is_some() {
+            return self.paged_chapter_info(location);
         }
         if self.engine == Engine::Vertical {
             let doc = self.vertical.as_ref()?;
@@ -2317,35 +2691,28 @@ impl Book {
         })
     }
 
-    /// The chapter a page belongs to, from crengine-ng's own table of
-    /// contents.
-    #[cfg(feature = "crengine")]
-    fn crengine_chapter_index(&self, location: usize) -> Option<usize> {
-        crate::crengine::chapter_of_page(&self.crengine_toc, location as u32)
+    /// The chapter a page belongs to in the engine's table of contents.
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+    fn paged_chapter_index(&self, location: usize) -> Option<usize> {
+        crate::crengine::chapter_of_page(&self.paged_toc, location as u32)
     }
 
     /// The level the chapters of the book are at: the first level of the
     /// table of contents with more than one entry.
-    #[cfg(feature = "crengine")]
-    fn crengine_chapter_level(&self) -> u32 {
-        let max_level = self.crengine_toc.iter().map(|e| e.level).max().unwrap_or(0);
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+    fn paged_chapter_level(&self) -> u32 {
+        let max_level = self.paged_toc.iter().map(|e| e.level).max().unwrap_or(0);
         (0..=max_level)
-            .find(|&level| {
-                self.crengine_toc
-                    .iter()
-                    .filter(|e| e.level == level)
-                    .count()
-                    > 1
-            })
+            .find(|&level| self.paged_toc.iter().filter(|e| e.level == level).count() > 1)
             .unwrap_or(0)
     }
 
     /// The pages the chapters of the book start on.
-    #[cfg(feature = "crengine")]
-    fn crengine_chapter_starts(&self) -> Vec<usize> {
-        let level = self.crengine_chapter_level();
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+    fn paged_chapter_starts(&self) -> Vec<usize> {
+        let level = self.paged_chapter_level();
         let mut starts: Vec<usize> = self
-            .crengine_toc
+            .paged_toc
             .iter()
             .filter(|e| e.level == level)
             .map(|e| e.page as usize)
@@ -2356,9 +2723,9 @@ impl Book {
     }
 
     /// Which chapter `location` is in and where it ends.
-    #[cfg(feature = "crengine")]
-    fn crengine_chapter_info(&self, location: usize) -> Option<ChapterInfo> {
-        let starts = self.crengine_chapter_starts();
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+    fn paged_chapter_info(&self, location: usize) -> Option<ChapterInfo> {
+        let starts = self.paged_chapter_starts();
         if starts.is_empty() {
             return None;
         }
@@ -2366,18 +2733,26 @@ impl Book {
         if number == 0 {
             return None;
         }
+        #[cfg(feature = "moyue-engine")]
+        let end = self
+            .paged
+            .as_ref()
+            .and_then(|doc| doc.moyue())
+            .map_or_else(|| self.len(), |doc| doc.end_location() as usize);
+        #[cfg(not(feature = "moyue-engine"))]
+        let end = self.len();
         Some(ChapterInfo {
             number,
             count: starts.len(),
             start: starts[number - 1],
-            end: starts.get(number).copied().unwrap_or(self.len()),
+            end: starts.get(number).copied().unwrap_or(end),
         })
     }
 
     /// The page of the next (or previous) chapter.
-    #[cfg(feature = "crengine")]
-    fn crengine_chapter_page(&self, location: usize, forward: bool) -> Option<usize> {
-        let starts = self.crengine_chapter_starts();
+    #[cfg(any(feature = "crengine", feature = "moyue-engine"))]
+    fn paged_chapter_page(&self, location: usize, forward: bool) -> Option<usize> {
+        let starts = self.paged_chapter_starts();
         if forward {
             starts.iter().copied().find(|&page| page > location)
         } else {
@@ -2473,5 +2848,64 @@ mod xpointer_order_tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(all(test, feature = "moyue-engine"))]
+mod moyue_words_tests {
+    use super::{Book, Engine, Style};
+
+    #[test]
+    fn moyue_words_returns_screen_coords_for_cjk_and_latin() {
+        let dir = std::env::temp_dir().join(format!(
+            "aristotle_moyue_words_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let txt_path = dir.join("sample.txt");
+        std::fs::write(
+            &txt_path,
+            "墨阅排版测试\n\nHello world dictionary lookup test.\n",
+        )
+        .expect("write sample.txt");
+
+        let style = Style::pw4();
+        let mut book =
+            Book::open_with_epub_engine(&txt_path, &style, Some(&dir), None, Engine::Moyue, 0.0)
+                .expect("open TXT with Engine::Moyue");
+        assert_eq!(book.engine, Engine::Moyue);
+
+        let words = book.words(0);
+        assert!(
+            !words.is_empty(),
+            "Engine::Moyue Book::words(0) must return non-empty words"
+        );
+        let (top, _) = style.body();
+        let has_cjk = words.iter().any(|w| w.text.contains('墨') || w.text.contains('阅'));
+        let has_latin = words.iter().any(|w| w.text.eq_ignore_ascii_case("Hello"));
+        assert!(has_cjk, "expected CJK words in moyue page_words: {:?}", words.iter().map(|w| &w.text).collect::<Vec<_>>());
+        assert!(has_latin, "expected Latin words in moyue page_words: {:?}", words.iter().map(|w| &w.text).collect::<Vec<_>>());
+
+        for w in &words {
+            assert!(
+                w.rect.x1 > w.rect.x0 && w.rect.y1 > w.rect.y0,
+                "invalid word rect {:?} for {:?}",
+                w.rect,
+                w.text
+            );
+            assert!(
+                w.rect.y0 >= top,
+                "word rect y0={} should include body top offset {}",
+                w.rect.y0,
+                top
+            );
+        }
+
+        let target = &words[0];
+        let cx = (target.rect.x0 + target.rect.x1) / 2;
+        let cy = (target.rect.y0 + target.rect.y1) / 2;
+        assert_eq!(target.rect.dist2(cx, cy), 0, "center of word rect must have 0 distance");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

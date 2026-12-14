@@ -15,11 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[cfg(feature = "crengine")]
 use inkread_engine::crengine::CrengineEngine;
+#[cfg(feature = "crengine")]
+use inkread_engine::Engine as _;
 use inkread_engine::{
-    Document as CrengineDocument, Engine as _, LayoutSettings, Margins, TocEntry, MAX_DPI,
-    MAX_FONT_SIZE_PX, MAX_LINE_SPACING_PERCENT, MAX_MARGIN_PX, MAX_PAGE_DIMENSION_PX, MIN_DPI,
-    MIN_FONT_SIZE_PX, MIN_LINE_SPACING_PERCENT,
+    Document, LayoutSettings, Margins, TocEntry, MAX_DPI, MAX_FONT_SIZE_PX,
+    MAX_LINE_SPACING_PERCENT, MAX_MARGIN_PX, MAX_PAGE_DIMENSION_PX, MIN_DPI, MIN_FONT_SIZE_PX,
+    MIN_LINE_SPACING_PERCENT,
 };
 use inkread_platform::GrayBuffer;
 use plato_core::anyhow::{format_err, Error};
@@ -30,7 +33,7 @@ use crate::style::Style;
 ///
 /// The serif is the Literata the rest of Aristotle uses; the Chinese face is
 /// the merged DejaVu Sans + Noto Sans SC file the UI package ships.
-const FONT_FILES: &[&str] = &[
+pub(crate) const FONT_FILES: &[&str] = &[
     "serif/Literata-Regular.ttf",
     "serif/Literata-Italic.ttf",
     "serif/Literata-Bold.ttf",
@@ -39,10 +42,10 @@ const FONT_FILES: &[&str] = &[
 ];
 
 /// The face the body text is set in.
-const LATIN_FACE: &str = "Literata";
+pub(crate) const LATIN_FACE: &str = "Literata";
 
 /// The face Chinese, Japanese and Korean glyphs are set in.
-const CJK_FACE: &str = "Noto Sans SC";
+pub(crate) const CJK_FACE: &str = "Noto Sans SC";
 
 /// The directory the document cache lives in, under the library's data
 /// directory.
@@ -67,6 +70,7 @@ pub const CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// The cache is process-wide, so this is called once, when the app starts.
 /// Not being able to set it up is not fatal: the reader lays books out the
 /// slow way, as it did before.
+#[cfg(feature = "crengine")]
 pub fn configure_cache(data_dir: &Path) -> Result<(), Error> {
     let dir = data_dir.join(CACHE_DIR);
     inkread_engine::crengine::configure_cache(&dir, CACHE_MAX_BYTES)
@@ -87,14 +91,19 @@ pub struct ChapterAnchor {
     pub id: String,
 }
 
-/// A book laid out by crengine-ng.
-pub struct CrengineDoc {
-    doc: Box<dyn CrengineDocument>,
+/// A document that supplies page indices and grayscale rasters.
+pub struct PagedDoc {
+    doc: Backend,
+    #[cfg(feature = "moyue-engine")]
+    moyue_idle_failed: bool,
+    #[cfg(feature = "moyue-engine")]
+    moyue_fixed: bool,
     /// The layout the book was laid out with.
     layout: LayoutSettings,
     /// Chapter starts from the book's table of contents: they survive a
     /// restyle because every new layout is built from the same anchors.
-    chapter_anchors: Vec<ChapterAnchor>,
+    #[cfg(feature = "crengine")]
+    chapter_anchors: Option<Vec<ChapterAnchor>>,
     /// The text block's size in pixels: what crengine lays out into.
     width: u32,
     height: u32,
@@ -103,17 +112,53 @@ pub struct CrengineDoc {
     page_words_calls: AtomicUsize,
 }
 
-impl CrengineDoc {
+enum Backend {
+    #[cfg(feature = "crengine")]
+    Crengine(Box<dyn Document>),
+    #[cfg(feature = "moyue-engine")]
+    Moyue(Box<moyue_engine::MoyueDocument>),
+}
+
+impl std::ops::Deref for Backend {
+    type Target = dyn Document;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            #[cfg(feature = "crengine")]
+            Self::Crengine(doc) => doc.as_ref(),
+            #[cfg(feature = "moyue-engine")]
+            Self::Moyue(doc) => doc.as_ref(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for Backend {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            #[cfg(feature = "crengine")]
+            Self::Crengine(doc) => doc.as_mut(),
+            #[cfg(feature = "moyue-engine")]
+            Self::Moyue(doc) => doc.as_mut(),
+        }
+    }
+}
+
+#[cfg(feature = "crengine")]
+pub use PagedDoc as CrengineDoc;
+
+impl PagedDoc {
     /// Open `path` and lay it out for `style`.
     ///
     /// The layout is the text block's size in pixels: the same area Plato's
     /// engine is given, so both engines put the text in the same place.
+    #[cfg(feature = "crengine")]
     pub fn open(path: &Path, style: &Style) -> Result<CrengineDoc, Error> {
         Self::open_with_progress_and_chapters(path, style, None, &[])
     }
 
     /// Open `path` and lay it out for `style`, reporting formatting progress (0..=100)
     /// to `progress` if provided.
+    #[cfg(feature = "crengine")]
     pub fn open_with_progress(
         path: &Path,
         style: &Style,
@@ -129,6 +174,7 @@ impl CrengineDoc {
     /// heading the table of contents does not name never forces a page. The
     /// rules are part of the user stylesheet at open time, which keeps the
     /// engine's warm cache usable: there is no second layout after opening.
+    #[cfg(feature = "crengine")]
     pub fn open_with_progress_and_chapters(
         path: &Path,
         style: &Style,
@@ -142,7 +188,7 @@ impl CrengineDoc {
         let mut cb = progress.map(|p| {
             let p = p.clone();
             move |val: u32| {
-                p.store(val.min(100) as u8, Ordering::Relaxed);
+                p.fetch_max(val.min(100) as u8, Ordering::Relaxed);
             }
         });
         let doc = engine
@@ -154,9 +200,13 @@ impl CrengineDoc {
             )
             .map_err(|e| format_err!("{}: {e}", path.display()))?;
         Ok(CrengineDoc {
-            doc,
+            doc: Backend::Crengine(doc),
+            #[cfg(feature = "moyue-engine")]
+            moyue_idle_failed: false,
+            #[cfg(feature = "moyue-engine")]
+            moyue_fixed: false,
             layout,
-            chapter_anchors: chapter_anchors.to_vec(),
+            chapter_anchors: Some(chapter_anchors.to_vec()),
             width: size.0,
             height: size.1,
             top,
@@ -164,7 +214,162 @@ impl CrengineDoc {
         })
     }
 
+    #[cfg(feature = "moyue-engine")]
+    pub(crate) fn open_moyue(
+        path: &Path,
+        style: &Style,
+        progress: Option<&Arc<AtomicU8>>,
+        fraction: f32,
+        fixed: bool,
+    ) -> Result<Self, Error> {
+        if let Some(progress) = progress {
+            progress.fetch_max(5, Ordering::Relaxed);
+        }
+        let (size, top) = if fixed {
+            let (_, vp_y, vp_w, vp_h) = crate::fixed::viewport_rect(style);
+            ((vp_w, vp_h), vp_y)
+        } else {
+            body_size(style)?
+        };
+        let (engine, face, fallback_faces) = crate::moyue::engine(style)?;
+        let mut layout = layout_for(style, &face, &fallback_faces, &[]);
+        if fixed {
+            layout.margins = Margins {
+                left: 0,
+                right: 0,
+                top: 0,
+                bottom: 0,
+            };
+        } else if style.writing_mode.is_vertical() {
+            layout
+                .user_css
+                .get_or_insert_with(String::new)
+                .push_str("\nbody, body * { writing-mode: vertical-rl !important; }");
+        }
+        let mut report = progress.map(|p| {
+            |value: u32| {
+                p.fetch_max((10 + value.min(100) * 80 / 100) as u8, Ordering::Relaxed);
+            }
+        });
+        let doc = engine
+            .open_chapter_local(
+                path,
+                size,
+                &layout,
+                fraction,
+                report.as_mut().map(|f| f as _),
+            )
+            .map_err(|e| format_err!("{}: {e}", path.display()))?;
+        doc.current_location().map_err(|e| format_err!("{e}"))?;
+        Ok(Self {
+            doc: Backend::Moyue(Box::new(doc)),
+            moyue_idle_failed: false,
+            moyue_fixed: fixed,
+            layout,
+            #[cfg(feature = "crengine")]
+            chapter_anchors: None,
+            width: size.0,
+            height: size.1,
+            top,
+            page_words_calls: AtomicUsize::new(0),
+        })
+    }
+
+    #[cfg(feature = "moyue-engine")]
+    pub(crate) fn moyue_fixed(&self) -> bool {
+        self.moyue_fixed
+    }
+
+    #[cfg(feature = "moyue-engine")]
+    pub(crate) fn moyue(&self) -> Option<&moyue_engine::MoyueDocument> {
+        match &self.doc {
+            Backend::Moyue(doc) => Some(doc),
+            #[cfg(feature = "crengine")]
+            Backend::Crengine(_) => None,
+        }
+    }
+
+    #[cfg(feature = "moyue-engine")]
+    pub(crate) fn moyue_spine_key(&self, location: usize) -> Option<&str> {
+        self.moyue()?.spine_key(location as u32)
+    }
+
+    #[cfg(feature = "moyue-engine")]
+    pub(crate) fn moyue_fixed_page_count(&self) -> usize {
+        self.moyue()
+            .map_or(0, |doc| doc.fixed_page_count() as usize)
+    }
+
+    #[cfg(feature = "moyue-engine")]
+    pub(crate) fn moyue_fixed_page_dims(&self, page: usize) -> Option<(f32, f32)> {
+        self.moyue()?.fixed_page_dims(page as u32)
+    }
+
+    #[cfg(feature = "moyue-engine")]
+    pub(crate) fn render_moyue_fixed_page(
+        &mut self,
+        doc_page: usize,
+        half: crate::fixed::SpreadHalf,
+        fit: crate::style::FitMode,
+        auto_crop: bool,
+    ) -> Result<(GrayBuffer, inkread_engine::Rect), Error> {
+        let half = match half {
+            crate::fixed::SpreadHalf::Full => moyue_engine::FixedSpreadHalf::Full,
+            crate::fixed::SpreadHalf::Left => moyue_engine::FixedSpreadHalf::Left,
+            crate::fixed::SpreadHalf::Right => moyue_engine::FixedSpreadHalf::Right,
+        };
+        let fit = match fit {
+            crate::style::FitMode::FitPage => moyue_engine::FixedFitMode::FitPage,
+            crate::style::FitMode::FitWidth => moyue_engine::FixedFitMode::FitWidth,
+            crate::style::FitMode::FitHeight => moyue_engine::FixedFitMode::FitHeight,
+        };
+        let mut buffer = GrayBuffer::new(self.width, self.height);
+        let art = match &mut self.doc {
+            Backend::Moyue(doc) => doc
+                .render_fixed_page(doc_page as u32, half, fit, auto_crop, &mut buffer)
+                .map_err(|e| format_err!("can't render fixed page {}: {e}", doc_page + 1))?,
+            #[cfg(feature = "crengine")]
+            Backend::Crengine(_) => {
+                return Err(format_err!("fixed render requested on non-moyue backend"));
+            }
+        };
+        Ok((buffer, art))
+    }
+
+    #[cfg(feature = "moyue-engine")]
+    pub(crate) fn moyue_idle_pending(&self) -> bool {
+        !self.moyue_idle_failed && self.moyue().is_some_and(|doc| !doc.pagination_complete())
+    }
+
+    #[cfg(feature = "moyue-engine")]
+    pub(crate) fn step_moyue_idle(&mut self, budget_ms: u64) -> Result<bool, Error> {
+        match &mut self.doc {
+            Backend::Moyue(doc) => match doc.step_idle_layout(budget_ms) {
+                Ok(complete) => Ok(complete),
+                Err(e) => {
+                    self.moyue_idle_failed = true;
+                    Err(format_err!("{e}"))
+                }
+            },
+            #[cfg(feature = "crengine")]
+            Backend::Crengine(_) => Ok(false),
+        }
+    }
+
+    #[cfg(feature = "moyue-engine")]
+    pub(crate) fn moyue_neighbor(&self, location: usize, forward: bool) -> Option<usize> {
+        let doc = self.moyue()?;
+        match doc.neighbor_location(location as u32, forward) {
+            Ok(next) => next.map(|loc| loc as usize),
+            Err(e) => {
+                eprintln!("aristotle-render: can't find adjacent v2 page: {e}");
+                None
+            }
+        }
+    }
+
     /// Lay the document out again with `style`.
+    #[cfg(feature = "crengine")]
     pub fn set_layout(&mut self, style: &Style) -> Result<(), Error> {
         self.set_layout_with_progress(style, None)
     }
@@ -176,15 +381,19 @@ impl CrengineDoc {
     /// changes both the typography and the viewport: the engine resizes its
     /// view and re-paginates in the same pass, and we only publish the new
     /// geometry once that has succeeded.
+    #[cfg(feature = "crengine")]
     pub fn set_layout_with_progress(
         &mut self,
         style: &Style,
         progress: Option<&Arc<AtomicU8>>,
     ) -> Result<(), Error> {
-        let engine = engine()?;
         let (size, top) = body_size(style)?;
-        let (face, fallback_faces) = faces_for(&engine, style);
-        let layout = layout_for(style, &face, &fallback_faces, &self.chapter_anchors);
+        let anchors = self
+            .chapter_anchors
+            .as_deref()
+            .ok_or_else(|| format_err!("reopen the document to change v2 layout"))?;
+        let (face, fallback_faces) = faces_for(&engine()?, style);
+        let layout = layout_for(style, &face, &fallback_faces, anchors);
         let mut cb = progress.map(|p| {
             let p = p.clone();
             move |val: u32| {
@@ -208,6 +417,18 @@ impl CrengineDoc {
     /// The layout the book was laid out with.
     pub fn layout(&self) -> &LayoutSettings {
         &self.layout
+    }
+
+    #[cfg(feature = "moyue-engine")]
+    pub(crate) fn title(&self) -> Option<String> {
+        let title = self.doc.title();
+        (!title.trim().is_empty()).then_some(title)
+    }
+
+    #[cfg(feature = "moyue-engine")]
+    pub(crate) fn author(&self) -> Option<String> {
+        let author = self.doc.author();
+        (!author.trim().is_empty()).then_some(author)
     }
 
     /// The book's page count.
@@ -311,7 +532,7 @@ impl CrengineDoc {
     }
 }
 
-fn resolve_font_file(file: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_font_file(file: &str) -> Option<PathBuf> {
     let p = PathBuf::from(file);
     if p.is_file() {
         return Some(p);
@@ -332,42 +553,49 @@ fn resolve_font_file(file: &str) -> Option<PathBuf> {
 }
 
 /// Register font files with crengine.
+#[cfg(feature = "crengine")]
 pub fn register_fonts<P: AsRef<Path>>(paths: &[P]) -> Result<(), Error> {
+    #[cfg(feature = "moyue-engine")]
+    crate::moyue::add_font_files(paths);
     inkread_engine::crengine::register_fonts(paths)
         .map_err(|e| format_err!("crengine register fonts: {e}"))
 }
 
 /// Register all TTF, OTF and TTC fonts found directly in `dir` with crengine.
+#[cfg(feature = "crengine")]
 pub fn register_font_dir(dir: &Path) -> Result<(), Error> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return Ok(()),
-    };
-    let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with('.'))
-        {
-            continue;
-        }
-        if path.is_file() {
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if ext.eq_ignore_ascii_case("ttf")
-                    || ext.eq_ignore_ascii_case("otf")
-                    || ext.eq_ignore_ascii_case("ttc")
-                {
-                    files.push(path);
-                }
-            }
-        }
-    }
+    #[cfg(feature = "moyue-engine")]
+    crate::moyue::add_font_dir(dir);
+    let files: Vec<_> = font_paths(dir)
+        .into_iter()
+        .filter(|path| path.is_file())
+        .collect();
     if !files.is_empty() {
-        register_fonts(&files)?;
+        inkread_engine::crengine::register_fonts(&files)
+            .map_err(|e| format_err!("crengine register fonts: {e}"))?;
     }
     Ok(())
+}
+
+pub(crate) fn font_paths(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ["ttf", "otf", "ttc"]
+                        .iter()
+                        .any(|kind| kind.eq_ignore_ascii_case(ext))
+                })
+        })
+        .collect();
+    paths.sort();
+    paths
 }
 
 /// The engine, with the package's fonts registered.
@@ -376,6 +604,7 @@ pub fn register_font_dir(dir: &Path) -> Result<(), Error> {
 /// serif the rest of Aristotle sets the body in, and the Chinese face the UI
 /// package ships. Without them the engine falls back to its own candidates,
 /// which on the host are the system's CJK fonts.
+#[cfg(feature = "crengine")]
 fn engine() -> Result<CrengineEngine, Error> {
     let fonts: Vec<PathBuf> = FONT_FILES
         .iter()
@@ -388,6 +617,7 @@ fn engine() -> Result<CrengineEngine, Error> {
 }
 
 /// The face names currently registered in crengine's font manager.
+#[cfg(feature = "crengine")]
 pub fn registered_faces() -> Vec<String> {
     engine().map(|e| e.font_faces()).unwrap_or_default()
 }
@@ -399,6 +629,7 @@ pub fn registered_faces() -> Vec<String> {
 /// characters. One font for the whole book would be a compromise: a Chinese
 /// book set in the Chinese face has its Latin words in a sans-serif face,
 /// and Literata would never be used at all.
+#[cfg(feature = "crengine")]
 fn faces_for(engine: &CrengineEngine, style: &Style) -> (String, Vec<String>) {
     let faces = engine.font_faces();
     let main = if !style.font_family.is_empty() {
@@ -500,6 +731,26 @@ pub fn build_typeset_css_em(
     fine_typesetting: bool,
     chapter_anchors: &[ChapterAnchor],
 ) -> String {
+    build_typeset_css_full(
+        indent_em,
+        gap_em,
+        None,
+        0.0,
+        fine_typesetting,
+        chapter_anchors,
+    )
+}
+
+/// Generate the full reader stylesheet with indent, paragraph gap, optional line height,
+/// and optional letter spacing.
+pub fn build_typeset_css_full(
+    indent_em: f32,
+    gap_em: f32,
+    line_height: Option<f32>,
+    letter_spacing_em: f32,
+    fine_typesetting: bool,
+    chapter_anchors: &[ChapterAnchor],
+) -> String {
     let indent_str = if (indent_em - indent_em.round()).abs() <= 0.001 {
         format!("{}em", indent_em.round().max(0.0) as i32)
     } else {
@@ -510,15 +761,31 @@ pub fn build_typeset_css_em(
     } else {
         format!("{gap_em:.1}em")
     };
+    let lh_decl = line_height
+        .filter(|lh| lh.is_finite() && *lh > 0.0)
+        .map(|lh| {
+            if fine_typesetting {
+                format!("\n    line-height: {lh:.2};")
+            } else {
+                format!("\n    line-height: {lh:.2} !important;")
+            }
+        });
+    let lh_str = lh_decl.as_deref().unwrap_or("");
     let mut css = if fine_typesetting {
         format!(
-            "body {{\n    text-indent: {indent_str};\n    page-break-before: always;\n}}\np {{\n    text-indent: {indent_str};\n    margin-bottom: {gap_str};\n}}"
+            "body {{{lh_str}\n    page-break-before: always;\n}}\np {{\n    text-indent: {indent_str};{lh_str}\n    margin-top: 0em;\n    margin-bottom: {gap_str};\n}}"
         )
     } else {
         format!(
-            "body {{\n    text-indent: {indent_str} !important;\n    page-break-before: always !important;\n}}\np {{\n    text-indent: {indent_str} !important;\n    margin-top: 0em !important;\n    margin-bottom: {gap_str} !important;\n}}"
+            "body {{\n    text-indent: {indent_str} !important;{lh_str}\n    page-break-before: always !important;\n}}\np {{\n    text-indent: {indent_str} !important;{lh_str}\n    margin-top: 0em !important;\n    margin-bottom: {gap_str} !important;\n}}"
         )
     };
+    if letter_spacing_em.is_finite() && letter_spacing_em.abs() > 0.0001 {
+        let clamped = letter_spacing_em.clamp(-0.5, 2.0);
+        css.push_str(&format!(
+            "\nbody, p, div, span, li {{\n    letter-spacing: {clamped:.3}em !important;\n}}"
+        ));
+    }
     for anchor in chapter_anchors {
         let id = format!("_doc_fragment_{}_ {}", anchor.spine, anchor.id);
         let Some(quoted) = css_quoted(&id) else {
@@ -581,7 +848,13 @@ fn body_size(style: &Style) -> Result<((u32, u32), i32), Error> {
             style.height
         ));
     }
-    let (top, body_height) = style.body();
+    if style.has_vertical_margin_override() {
+        return Ok(((style.width, style.height), 0));
+    }
+    let m = style.margin_px().clamp(0, MAX_MARGIN_PX as i32);
+    let top = style.text_top as i32 - m;
+    let bottom = style.height as i32 - style.text_bottom as i32 + m;
+    let body_height = (bottom - top) as u32;
     let size = (style.width, body_height);
     if size.1 == 0 || size.1 > MAX_PAGE_DIMENSION_PX {
         return Err(format_err!("page size {}x{} is not valid", size.0, size.1));
@@ -607,22 +880,41 @@ fn layout_for(
         .clamp(MIN_FONT_SIZE_PX as f32, MAX_FONT_SIZE_PX as f32) as u32;
     let line_spacing_percent = ((style.line_height * 100.0).round() as u32)
         .clamp(MIN_LINE_SPACING_PERCENT, MAX_LINE_SPACING_PERCENT);
-    let margin = style.margin_px().clamp(0, MAX_MARGIN_PX as i32) as u32;
-    let user_css = Some(build_typeset_css_em(
+    let left = style.margin_left_px().clamp(0, MAX_MARGIN_PX as i32) as u32;
+    let right = style.margin_right_px().clamp(0, MAX_MARGIN_PX as i32) as u32;
+    let (top, bottom) = if style.has_vertical_margin_override() {
+        (
+            style
+                .margin_top_px()
+                .max(style.text_top as i32)
+                .clamp(0, MAX_MARGIN_PX as i32) as u32,
+            style
+                .margin_bottom_px()
+                .max(style.text_bottom as i32)
+                .clamp(0, MAX_MARGIN_PX as i32) as u32,
+        )
+    } else {
+        let margin = style.margin_px().clamp(0, MAX_MARGIN_PX as i32) as u32;
+        (margin, margin)
+    };
+    let css = build_typeset_css_full(
         style.cjk_indent_em(),
         style.cjk_gap,
+        Some(style.line_height),
+        style.letter_spacing,
         style.fine_typesetting,
         chapter_anchors,
-    ));
+    );
+    let user_css = Some(css);
     let dpi = u32::from(style.dpi).clamp(MIN_DPI, MAX_DPI);
     LayoutSettings {
         font_size_px,
         line_spacing_percent,
         margins: Margins {
-            left: margin,
-            right: margin,
-            top: margin,
-            bottom: margin,
+            left,
+            right,
+            top,
+            bottom,
         },
         font_face: face.to_string(),
         // The glyphs the main face does not have: the Chinese ones.
@@ -638,6 +930,9 @@ fn layout_for(
         font_weight: style.font_weight,
         dpi,
         user_css,
+        // The engine draws every glyph in pure black, ignoring pale or
+        // coloured book colours: the black-and-white mode.
+        force_bw_text: style.bw_enhance,
     }
 }
 
@@ -791,6 +1086,20 @@ mod tests {
             uniform_css.contains("page-break-before: always !important;"),
             "{uniform_css}"
         );
+
+        let full_fine = build_typeset_css_full(1.5, 0.8, Some(1.75), 0.0, true, &[]);
+        let body_block = full_fine
+            .split("p {")
+            .next()
+            .expect("body block before p block");
+        assert!(
+            !body_block.contains("text-indent"),
+            "fine mode body rule must not set text-indent (inherited by headings/captions/quotes): {full_fine}"
+        );
+        assert!(body_block.contains("line-height: 1.75;"), "{full_fine}");
+        assert!(!body_block.contains("!important"), "{full_fine}");
+        assert!(full_fine.contains("text-indent: 1.5em;"), "{full_fine}");
+        assert!(full_fine.contains("margin-bottom: 0.8em;"), "{full_fine}");
     }
 
     #[test]
@@ -844,6 +1153,7 @@ mod tests {
         assert_eq!(layout.fallback_font_faces, vec![CJK_FACE.to_string()]);
     }
 
+    #[cfg(feature = "crengine")]
     #[test]
     fn faces_for_resolves_style_fonts_or_falls_back() {
         if let Ok(eng) = engine() {

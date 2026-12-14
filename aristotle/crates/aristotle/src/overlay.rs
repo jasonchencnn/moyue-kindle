@@ -18,7 +18,7 @@ use aristotle_ui::text::TextEngine;
 use aristotle_ui::text::{Align, Paragraph, ParagraphStyle, Span, TextStyle};
 use aristotle_ui::theme::{margin, Styles, INK, INK_2, RULE};
 use aristotle_ui::tree::{
-    pages, ActionId, Constraints, Cross, Kind, Node, NodeId, PaintCx, Tree, Widget,
+    pages, ActionId, Constraints, Cross, Feedback, Kind, Node, NodeId, PaintCx, Tree, Widget,
 };
 use aristotle_ui::widgets::Slider;
 use unicode_normalization::char::is_combining_mark;
@@ -44,6 +44,10 @@ pub mod act {
     pub const BACK: ActionId = 1009;
     /// + index of the dictionary in the service's list.
     pub const TAB: ActionId = 1100;
+    /// Previous dictionary in the popup's switcher.
+    pub const PREV_DICT: ActionId = 1098;
+    /// Next dictionary in the popup's switcher.
+    pub const NEXT_DICT: ActionId = 1099;
     /// + index of the suggestion.
     pub const SUGGEST: ActionId = 1200;
     /// + index of the list row.
@@ -142,6 +146,8 @@ pub struct PopupSpec<'a> {
     pub subtitle: Option<String>,
     /// Dictionary switcher: (label, active).
     pub tabs: Vec<(String, bool)>,
+    /// Draw the dictionary switcher as `‹ name ›` arrows instead of tabs.
+    pub dict_nav: bool,
     pub body: &'a RichText,
     /// Tappable words under the body ("Did you mean: …").
     pub suggestions: Vec<String>,
@@ -167,9 +173,11 @@ pub struct Popup {
 
 /// Body text size in popups: a little larger than the UI, for reading.
 const BODY_PT: f32 = 9.0;
-/// Most text a popup paragraph holds before it is split: about one popup
-/// page, so the pager can turn through long notes.
-const CHUNK: usize = 320;
+/// Most text a popup paragraph holds before it is split: small enough that
+/// multi-line definitions flow onto page 1 right under a phonetic line on
+/// compact screens (PW2/basic3) instead of pushing the whole paragraph to
+/// page 2, while still letting the pager turn through long notes.
+const CHUNK: usize = 90;
 /// Height of a popup: under half the screen, so the word stays visible.
 pub const POPUP_H: i32 = 700;
 
@@ -180,7 +188,7 @@ fn body_style(st: &Styles) -> TextStyle {
 }
 
 /// Split a block into pieces of at most about [`CHUNK`] characters, at
-/// sentence ends where possible, keeping run styles.
+/// sentence ends (ASCII or CJK) where possible, keeping run styles.
 fn chunks(b: &Block) -> Vec<Block> {
     let total: usize = b.runs.iter().map(|r| r.text.chars().count()).sum();
     if total <= CHUNK {
@@ -192,22 +200,44 @@ fn chunks(b: &Block) -> Vec<Block> {
         heading: b.heading,
     };
     let mut len = 0;
+    let push_piece = |cur: &mut Block, r: &aristotle_render::richtext::Run, piece: &str| match cur
+        .runs
+        .last_mut()
+    {
+        Some(last) if last.italic == r.italic && last.bold == r.bold => last.text.push_str(piece),
+        _ => cur.runs.push(aristotle_render::richtext::Run {
+            text: piece.to_string(),
+            italic: r.italic,
+            bold: r.bold,
+        }),
+    };
     for r in &b.runs {
-        for word in r.text.split_inclusive(' ') {
-            let n = word.chars().count();
-            let sentence_end = word.trim_end().ends_with(['.', ';', '?', '!']);
-            match cur.runs.last_mut() {
-                Some(last) if last.italic == r.italic && last.bold == r.bold => {
-                    last.text.push_str(word)
+        let mut piece = String::new();
+        for ch in r.text.chars() {
+            piece.push(ch);
+            let is_boundary =
+                ch == ' ' || matches!(ch, '.' | ';' | '?' | '!' | '。' | '；' | '？' | '！');
+            if is_boundary {
+                let n = piece.chars().count();
+                let sentence_end = matches!(
+                    piece.trim_end().chars().last(),
+                    Some('.' | ';' | '?' | '!' | '。' | '；' | '？' | '！')
+                );
+                push_piece(&mut cur, r, &piece);
+                piece.clear();
+                len += n;
+                if len >= CHUNK || (len >= CHUNK / 2 && sentence_end) {
+                    out.push(std::mem::take(&mut cur));
+                    cur.heading = b.heading;
+                    len = 0;
                 }
-                _ => cur.runs.push(aristotle_render::richtext::Run {
-                    text: word.to_string(),
-                    italic: r.italic,
-                    bold: r.bold,
-                }),
             }
+        }
+        if !piece.is_empty() {
+            let n = piece.chars().count();
+            push_piece(&mut cur, r, &piece);
             len += n;
-            if len >= CHUNK || (len >= CHUNK * 2 / 3 && sentence_end) {
+            if len >= CHUNK {
                 out.push(std::mem::take(&mut cur));
                 cur.heading = b.heading;
                 len = 0;
@@ -368,31 +398,87 @@ fn button_row(t: &mut Tree, st: &Styles, actions: &[(&str, ActionId)]) -> NodeId
     t.add(Node::row(18), row)
 }
 
+/// Format the current dictionary banner for the popup switcher, e.g.
+/// `当前词典：牛津高阶 (1/3)`.
+pub fn format_dict_banner(tabs: &[(String, bool)]) -> Option<String> {
+    if tabs.is_empty() {
+        return None;
+    }
+    let idx = tabs.iter().position(|(_, active)| *active).unwrap_or(0);
+    let label = tabs[idx].0.trim();
+    let name = if label.is_empty() { "词典" } else { label };
+    Some(format!("当前词典：{} ({}/{})", name, idx + 1, tabs.len()))
+}
+
 /// Build a popup sheet at the top or bottom of the screen. Returns the
 /// layer (full screen, transparent around the sheet).
 ///
-/// Layout, top to bottom: the title with the dictionary switcher beside it,
-/// the body (paged; a note such as "≈ base form" first, in gray),
-/// and the actions with the pager at the right.
+/// Layout, top to bottom: the title (with inline tabs when `!dict_nav`),
+/// an optional dedicated dictionary switcher bar (`当前词典：... (1/N)` +
+/// prev/next buttons when `dict_nav`), the body (paged; a note such as
+/// "≈ base form" first, in gray), and the actions with the pager at the right.
 pub fn popup(t: &mut Tree, st: &Styles, spec: &PopupSpec) -> Popup {
     let m = margin();
     let mut rows = Vec::new();
 
-    // Title, then the dictionary switcher: one tap per dictionary.
+    // Row 1: Headword title (and inline tabs only when `!spec.dict_nav`).
     let mut title = Paragraph::plain(spec.title.clone(), st.title(), Align::Left);
     title.style.max_lines = Some(1);
     let title = t.text(title);
     let title = t.add(Node::column(0).flex(1), [title]);
     let mut head = vec![title];
-    for (i, (label, active)) in spec.tabs.iter().enumerate() {
-        let l = t.label(label, if *active { st.ui_bold() } else { st.ui() });
-        let l = t.pad(Insets::vh(0, 14), l);
-        let node = Node::plain().border(2, INK, 12).inverted(*active);
-        head.push(t.button(node, l, act::TAB + i as ActionId));
+    if !spec.dict_nav {
+        for (i, (label, active)) in spec.tabs.iter().enumerate() {
+            let l = t.label(label, if *active { st.ui_bold() } else { st.ui() });
+            let l = t.pad(Insets::vh(0, 14), l);
+            let node = Node::plain().border(2, INK, 12).inverted(*active);
+            head.push(t.button(node, l, act::TAB + i as ActionId));
+        }
     }
     let head = t.add(Node::row(10), head);
-    let head = t.fixed(None, Some(MIN_TARGET), Some(head));
+    // Only enforce MIN_TARGET height on the title row when it contains inline
+    // interactive tabs; when `dict_nav` is true, the title row is read-only
+    // and keeping its natural height preserves vertical room for the body on
+    // smaller screens (PW2/basic3).
+    let head = if spec.dict_nav {
+        head
+    } else {
+        t.fixed(None, Some(MIN_TARGET), Some(head))
+    };
     rows.push(head);
+
+    // Row 2 (when `dict_nav` and at least one dictionary is present):
+    // Dedicated dictionary bar showing the active dictionary name + index,
+    // with clickable prev/next switcher buttons when multiple dictionaries exist.
+    if spec.dict_nav {
+        if let Some(banner) = format_dict_banner(&spec.tabs) {
+            let arrow = |t: &mut Tree, icon, id: ActionId| {
+                let node = t.icon(icon, 30, INK);
+                let center = t.align(0.5, 0.5, node);
+                let button = Node::new(Kind::Fixed {
+                    w: Some(MIN_TARGET),
+                    h: Some(MIN_TARGET),
+                })
+                .border(2, INK, 12)
+                .action(id)
+                .feedback(Feedback::Invert);
+                t.add(button, [center])
+            };
+            let mut name = Paragraph::plain(banner, st.ui_bold(), Align::Center);
+            name.style.max_lines = Some(1);
+            let name = t.text(name);
+            let name = t.add(Node::column(0).flex(1).cross(Cross::Center), [name]);
+            let dict_bar = if spec.tabs.len() > 1 {
+                let prev = arrow(t, Icon::ChevronLeft, act::PREV_DICT);
+                let next = arrow(t, Icon::ChevronRight, act::NEXT_DICT);
+                t.add(Node::row(10), [prev, name, next])
+            } else {
+                t.add(Node::row(10), [name])
+            };
+            let dict_bar = t.fixed(None, Some(MIN_TARGET), Some(dict_bar));
+            rows.push(dict_bar);
+        }
+    }
 
     // Body, paged.
     let mut paras = Vec::new();
@@ -439,8 +525,9 @@ pub fn popup(t: &mut Tree, st: &Styles, spec: &PopupSpec) -> Popup {
     );
     rows.push(foot);
 
-    let content = t.add(Node::column(14).cross(Cross::Stretch), rows);
-    let content = t.pad(Insets::new(18, m, 18, m), content);
+    let (row_gap, v_pad) = if spec.dict_nav { (10, 12) } else { (14, 18) };
+    let content = t.add(Node::column(row_gap).cross(Cross::Stretch), rows);
+    let content = t.pad(Insets::new(v_pad, m, v_pad, m), content);
     // Takes what the rule leaves, whichever side the rule is on. Without a
     // body the sheet has no fixed height to share, and a flexible child
     // would grow it over the whole page (the selection's action sheet
@@ -823,6 +910,7 @@ mod tests {
                 title: "脚注".into(),
                 subtitle: None,
                 tabs: Vec::new(),
+                dict_nav: false,
                 body: &body,
                 suggestions: Vec::new(),
                 actions: vec![close],
@@ -864,5 +952,78 @@ mod tests {
             y: sheet_rect.y + 40,
         };
         assert_eq!(t.hit(inside), Hit::Blocked);
+    }
+
+    #[test]
+    fn dict_popup_banner_and_switcher_buttons_are_clickable() {
+        use super::{act, format_dict_banner, popup, Place, PopupSpec};
+        use aristotle_render::richtext::RichText;
+        use aristotle_ui::geom::{Point, Rect};
+        use aristotle_ui::screens::sheet::Button;
+        use aristotle_ui::text::{FamilyId, Fonts, TextEngine};
+        use aristotle_ui::theme::Styles;
+        use aristotle_ui::tree::{Hit, Tree};
+
+        let tabs = vec![
+            ("牛津高阶".to_string(), true),
+            ("柯林斯英汉".to_string(), false),
+        ];
+        assert_eq!(
+            format_dict_banner(&tabs).as_deref(),
+            Some("当前词典：牛津高阶 (1/2)")
+        );
+        let single = vec![("牛津高阶".to_string(), true)];
+        assert_eq!(
+            format_dict_banner(&single).as_deref(),
+            Some("当前词典：牛津高阶 (1/1)")
+        );
+
+        let mut text = TextEngine::new(Fonts::embedded());
+        let st = Styles::new(FamilyId(0));
+        let mut t = Tree::new();
+        let body = RichText::plain("/ˈfəʊnətɪks/ n. 语音学");
+        let close = Button {
+            label: "关闭".into(),
+            action: act::CANCEL,
+            width: 140,
+        };
+        let p = popup(
+            &mut t,
+            &st,
+            &PopupSpec {
+                title: "phonetics".into(),
+                subtitle: None,
+                tabs,
+                dict_nav: true,
+                body: &body,
+                suggestions: Vec::new(),
+                actions: vec![close],
+                available: 1200,
+                place: Place::Bottom,
+                height: 600,
+            },
+        );
+        t.set_root(p.root);
+        t.layout(Rect::new(0, 0, 1264, 1680), &mut text);
+
+        // Both PREV_DICT and NEXT_DICT buttons exist and are hittable.
+        let prev_rect = t
+            .find_action(act::PREV_DICT)
+            .map(|id| t.rect(id))
+            .expect("PREV_DICT button");
+        let next_rect = t
+            .find_action(act::NEXT_DICT)
+            .map(|id| t.rect(id))
+            .expect("NEXT_DICT button");
+        assert!(prev_rect.w > 0 && prev_rect.h > 0);
+        assert!(next_rect.w > 0 && next_rect.h > 0);
+        assert!(prev_rect.x + prev_rect.w < next_rect.x);
+        assert_eq!(
+            t.hit(Point {
+                x: next_rect.x + next_rect.w / 2,
+                y: next_rect.y + next_rect.h / 2,
+            }),
+            Hit::Action(act::NEXT_DICT)
+        );
     }
 }

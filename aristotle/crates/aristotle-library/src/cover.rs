@@ -113,9 +113,38 @@ pub fn decode_gray(data: &[u8], min_width: u32) -> Result<Gray> {
     match sniff_image(data) {
         Some(ImageKind::Jpeg) => decode_jpeg(data, min_width),
         Some(ImageKind::Png) => decode_png(data),
-        Some(k) => Err(Error::format(format!("cover: {k:?} is not supported"))),
+        Some(ImageKind::Gif | ImageKind::Webp) => decode_with_image(data, min_width),
         None => Err(Error::format("cover: not an image")),
     }
+}
+
+/// GIF and WebP covers, through the pure-Rust `image` decoder. A GIF's
+/// first frame is the cover; the picture is scaled to `min_width` before it
+/// becomes luminance, which keeps a large comic cover cheap.
+fn decode_with_image(data: &[u8], min_width: u32) -> Result<Gray> {
+    use image::imageops::FilterType;
+    let decoded =
+        image::load_from_memory(data).map_err(|e| Error::format(format!("cover: {e}")))?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 {
+        return Err(Error::format("cover: empty image"));
+    }
+    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return Err(Error::format("cover: too large"));
+    }
+    let target_w = min_width.min(w).max(1);
+    let target_h = ((u64::from(target_w) * u64::from(h)).div_ceil(u64::from(w))).max(1) as u32;
+    let scaled = if (target_w, target_h) == (w, h) {
+        decoded
+    } else {
+        decoded.resize(target_w, target_h, FilterType::Triangle)
+    };
+    let luma = scaled.to_luma8();
+    Ok(Gray {
+        width: luma.width(),
+        height: luma.height(),
+        pixels: luma.into_raw(),
+    })
 }
 
 fn decode_jpeg(data: &[u8], min_width: u32) -> Result<Gray> {
@@ -611,6 +640,19 @@ mod tests {
         let g = read_pgm(&cache.path(&key)).unwrap();
         assert_eq!((g.width, g.height), (50, 60));
         assert_eq!(cache.store(&png).unwrap(), key);
+    }
+
+    #[test]
+    fn gif_covers_decode_to_gray() {
+        let image = image::RgbImage::from_pixel(40, 60, image::Rgb([12, 12, 12]));
+        let mut gif = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut gif), image::ImageFormat::Gif)
+            .unwrap();
+        assert!(matches!(sniff_image(&gif), Some(ImageKind::Gif)));
+        let gray = decode_gray(&gif, 20).unwrap();
+        assert_eq!((gray.width, gray.height), (20, 30));
+        assert!(gray.pixels.iter().all(|&v| v < 40));
     }
 
     #[test]

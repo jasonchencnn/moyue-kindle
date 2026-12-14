@@ -641,15 +641,28 @@ fn layout_steps(mut d: Driver) -> Result<(), Error> {
     d.snap("02-menu")?;
     let p = d.button(action::TYPESET)?;
     d.tap("typeset", p)?;
-    let before = d.app.prefs.size;
+    let before = d.app.prefs.font_size_half_pt();
     let p = d.button(typeset::SIZE_UP)?;
     d.tap("larger text", p)?;
-    if d.app.prefs.size != before + 1 {
+    let after = d.app.prefs.font_size_half_pt();
+    if after <= before {
         return Err(format_err!("text size did not change"));
     }
     d.snap("03-larger-text")?;
     let p = d.button(typeset::COLLAPSE)?;
     d.tap("close typeset", p)?;
+    let expected = f32::from(after) / 2.0;
+    let started = Instant::now();
+    loop {
+        if matches!(&d.app.screen, Screen::Reader(r) if r.session.style.font_size == expected) {
+            break;
+        }
+        if started.elapsed() >= Duration::from_secs(10) {
+            return Err(format_err!("new font size did not reach the rendered page"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        d.after_events(false)?;
+    }
     d.check_geometry()?;
     d.tap(
         "menu",

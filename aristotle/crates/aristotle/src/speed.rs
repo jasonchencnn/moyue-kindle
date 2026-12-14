@@ -54,6 +54,10 @@ impl Speed {
             .ok()
             .and_then(|d| serde_json::from_slice::<Stored>(&d).ok())
             .filter(|s| s.secs_per_page.is_finite() && s.secs_per_page > 0.0)
+            .map(|mut s| {
+                s.secs_per_page = s.secs_per_page.clamp(MIN_SECS, MAX_SECS);
+                s
+            })
             .unwrap_or_default();
         Speed {
             stored,
@@ -74,7 +78,27 @@ impl Speed {
     }
 
     pub fn secs_per_page(&self) -> f32 {
-        self.stored.secs_per_page
+        if self.stored.secs_per_page.is_finite() {
+            self.stored.secs_per_page.clamp(MIN_SECS, MAX_SECS)
+        } else {
+            DEFAULT_SECS_PER_PAGE
+        }
+    }
+
+    /// Estimate remaining reading minutes for `pages_left` at `secs_per_page`,
+    /// clamping speed to plausible bounds so corrupt/extreme values never yield
+    /// 0 minutes or thousands of hours.
+    pub fn estimate_remaining_minutes(pages_left: f32, secs_per_page: f32) -> Option<u32> {
+        if !pages_left.is_finite() || pages_left <= 0.0 {
+            return None;
+        }
+        let clamped_secs = if secs_per_page.is_finite() {
+            secs_per_page.clamp(MIN_SECS, MAX_SECS)
+        } else {
+            DEFAULT_SECS_PER_PAGE
+        };
+        let mins = (pages_left * clamped_secs / 60.0).ceil().max(1.0);
+        Some(mins.min(999.0 * 60.0) as u32)
     }
 
     /// A page appeared (opening a book, jumping): start timing it.
@@ -136,5 +160,16 @@ mod tests {
         s.add(2.0); // a double tap
         s.add(3600.0); // a break
         assert!((s.secs_per_page() - 60.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn estimate_clamps_extreme_speeds_and_avoids_zero_minutes() {
+        assert_eq!(Speed::estimate_remaining_minutes(0.0, 75.0), None);
+        assert_eq!(Speed::estimate_remaining_minutes(1.0, 0.01), Some(1));
+        assert_eq!(Speed::estimate_remaining_minutes(10.0, 75.0), Some(13));
+        assert_eq!(
+            Speed::estimate_remaining_minutes(10.0, 999_999.0),
+            Some(100)
+        );
     }
 }

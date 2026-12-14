@@ -23,9 +23,10 @@ use aristotle_library::text::fold;
 use aristotle_library::{BookRecord, Library, Query, SortKey, Status};
 use aristotle_ui::screens::home as ui_home;
 use aristotle_ui::screens::library::{
-    self as ui_lib, Book, CoverMode, Filter, Item, LibraryLayout, Place, Shelf, StatusLine, View,
+    self as ui_lib, Book, CoverMode, Filter, Item, LibraryLayout, LibraryLens, Place, Shelf,
+    StatusLine, View,
 };
-use aristotle_ui::widgets::GrayImage;
+use aristotle_ui::widgets::{CoverSyncState, GrayImage};
 
 /// Sort orders offered by the sort button, in the order it cycles.
 pub const SORTS: [(SortKey, Msg); 4] = [
@@ -40,6 +41,9 @@ pub const SORTS: [(SortKey, Msg); 4] = [
 pub struct Nav {
     pub view: View,
     pub filter: Filter,
+    /// The scope of the unified shelf: everything, the books Moyue Cloud
+    /// knows, or the ones whose files are on the device.
+    pub lens: LibraryLens,
     /// Index into [`SORTS`].
     pub sort: usize,
     /// The open folder, as path components below `documents/`.
@@ -57,6 +61,7 @@ impl Default for Nav {
         Nav {
             view: View::Books,
             filter: Filter::All,
+            lens: LibraryLens::All,
             sort: 0,
             folder: Vec::new(),
             series: None,
@@ -84,6 +89,9 @@ impl Nav {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Book(String),
+    /// A book Moyue Cloud lists whose file is not on the device yet: opening
+    /// it downloads the file and then opens it.
+    CloudBook(String),
     Folder(String),
     Series(String),
     Shelf(String),
@@ -136,7 +144,13 @@ impl Covers {
         rec: &BookRecord,
         spec: Option<ThumbSpec>,
     ) -> Option<GrayImage> {
-        let key = rec.cover.clone()?;
+        let key = match rec.cover.clone() {
+            Some(key) => key,
+            // A record whose scan found no cover: read the book once and
+            // cache the picture, so EPUB/MOBI/AZW3/CBZ and cloud downloads
+            // show a cover without a rescan.
+            None => lib.ensure_cover_key(rec)?,
+        };
         let cache_key = match spec {
             Some(s) => format!("{key}-{}x{}", s.width, s.max_height),
             None => key.clone(),
@@ -146,7 +160,10 @@ impl Covers {
         }
         let path = match spec {
             Some(s) => lib.ensure_cover_path(rec, s)?,
-            None => lib.cover_path(rec)?,
+            None => lib.cover_path(rec).or_else(|| {
+                let base = aristotle_library::cover::base_key(&key);
+                lib.cover_path_for_key(&base, lib.cover_spec())
+            })?,
         };
         let g = read_pgm(&path).ok()?;
         let image = GrayImage::new(g.width, g.height, g.pixels);
@@ -235,17 +252,25 @@ pub struct ChannelSources {
     pub weread_hashes: std::collections::HashSet<String>,
     pub jianguoyun_hashes: std::collections::HashSet<String>,
     pub readest_hashes: std::collections::HashSet<String>,
+    /// Book hashes whose file is on the reader's cloud (a receipt, an
+    /// uploaded path, or an entry of the cloud shelf).
+    pub moyue_synced: std::collections::HashSet<String>,
+    /// Book hashes waiting for their upload: the queue, and the local books
+    /// of a reader that syncs everything to the cloud automatically.
+    pub moyue_pending: std::collections::HashSet<String>,
 }
 
 impl ChannelSources {
     /// Resolve the book's origin channel: channel download/sync records first,
     /// then any directory segment fallback.
     ///
-    /// Priority: `WeRead` > `Jianguoyun` > `Readest` > `Local`.
+    /// An explicit Moyue download takes precedence over other account caches.
     pub fn resolve(&self, rec: &BookRecord) -> ui_lib::BookSource {
         let hash = rec.id.to_ascii_lowercase();
         let path_source = source_from_path(&rec.file.path);
-        if self.weread_hashes.contains(&hash) || path_source == ui_lib::BookSource::WeRead {
+        if path_source == ui_lib::BookSource::Moyue {
+            ui_lib::BookSource::Moyue
+        } else if self.weread_hashes.contains(&hash) || path_source == ui_lib::BookSource::WeRead {
             ui_lib::BookSource::WeRead
         } else if self.jianguoyun_hashes.contains(&hash)
             || path_source == ui_lib::BookSource::Jianguoyun
@@ -314,11 +339,42 @@ fn screen_book_with(rec: &BookRecord, cover: Option<GrayImage>, sources: &Channe
         b.folder = Some(dir.join("/"));
     }
     b.source = sources.resolve(rec);
+    b.sync = if sources.moyue_synced.contains(&rec.id) {
+        CoverSyncState::Synced
+    } else if sources.moyue_pending.contains(&rec.id) {
+        CoverSyncState::Pending
+    } else {
+        CoverSyncState::Unsaved
+    };
     if let Some(s) = &rec.meta.series {
         b.series = Some((s.name.clone(), s.index.unwrap_or(0.0) as f32));
     }
     b.cover = cover;
     b
+}
+
+/// A cloud book as the shelf shows it: the washed-in card of a book whose
+/// file the device still has to fetch.
+fn cloud_book(book: &inkread_core::cloud::CloudBook) -> Book {
+    let progress = book
+        .progress
+        .filter(|&(_, total)| total > 0)
+        .map_or(0.0, |(current, total)| {
+            (current as f32 / total as f32).clamp(0.0, 1.0)
+        });
+    let mut out = Book::new(&book.title, &book.author, progress)
+        .with_format(&book.format)
+        .with_source(ui_lib::BookSource::Moyue)
+        .with_cloud_only();
+    if book
+        .reading_status
+        .as_deref()
+        .is_some_and(|state| state.eq_ignore_ascii_case("finished"))
+    {
+        out.status = ui_lib::Status::Finished;
+        out.progress = 1.0;
+    }
+    out
 }
 
 /// Infer the origin channel from any folder segment of a library-relative path.
@@ -337,6 +393,9 @@ pub fn source_from_path(path: &str) -> ui_lib::BookSource {
         // Skip the final file name segment.
         if parts.peek().is_none() {
             break;
+        }
+        if part.eq_ignore_ascii_case("moyue-cloud") {
+            return ui_lib::BookSource::Moyue;
         }
         if part.eq_ignore_ascii_case("weread") {
             return ui_lib::BookSource::WeRead;
@@ -378,6 +437,19 @@ impl ShelfModel {
         nav: &Nav,
         layout: LibraryLayout,
         sources: &ChannelSources,
+    ) -> ShelfModel {
+        Self::build_with_cloud(lib, nav, layout, sources, &[])
+    }
+
+    /// The unified shelf: the local index, merged with the books Moyue Cloud
+    /// lists but the device does not hold yet. A cloud-only book is a normal
+    /// card of the one shelf; opening it downloads the file first.
+    pub fn build_with_cloud(
+        lib: &Library,
+        nav: &Nav,
+        layout: LibraryLayout,
+        sources: &ChannelSources,
+        cloud: &[inkread_core::cloud::CloudBook],
     ) -> ShelfModel {
         let sort = SORTS[nav.sort % SORTS.len()].0;
         let sorted = lib.query(&Query {
@@ -459,14 +531,42 @@ impl ShelfModel {
                     finished,
                 });
             }
+        } else if nav.view == View::Cloud {
+            let cloud_hashes: std::collections::HashSet<String> = cloud
+                .iter()
+                .map(|book| book.book_hash.to_ascii_lowercase())
+                .collect();
+            for r in &sorted {
+                if cloud_hashes.contains(&r.id.to_ascii_lowercase()) {
+                    book_rows.push(r);
+                }
+            }
         } else {
             for r in &sorted {
                 book_rows.push(r);
             }
         }
+        // The device's own books first; then the cloud list joins the one
+        // shelf on the books and cloud views, only for the books the device
+        // does not hold, so a downloaded book appears once, as its local
+        // record.
         for r in book_rows {
             items.push(Item::Book(screen_book_plain_with_sources(r, sources)));
             targets.push(Target::Book(r.id.clone()));
+        }
+        if nav.at_home() && matches!(nav.view, View::Books | View::Cloud) {
+            let local: std::collections::HashSet<String> = lib
+                .books()
+                .iter()
+                .map(|book| book.id.to_ascii_lowercase())
+                .collect();
+            for book in cloud {
+                if local.contains(&book.book_hash.to_ascii_lowercase()) {
+                    continue;
+                }
+                items.push(Item::Book(cloud_book(book)));
+                targets.push(Target::CloudBook(book.book_hash.clone()));
+            }
         }
         let total_local_books = lib.books().len();
         ShelfModel {
@@ -930,5 +1030,221 @@ mod tests {
         nav_open.up();
         assert!(nav_open.at_home());
         assert_eq!(nav_open.alpha, None);
+    }
+
+    #[test]
+    fn unified_shelf_merges_and_deduplicates_local_and_cloud_books_with_labels() {
+        use aristotle_library::index::{FileStamp, Index};
+        use inkread_core::cloud::CloudBook;
+
+        let dir = crate::testdir("unified-shelf-merge");
+        let root = dir.join("documents");
+        std::fs::create_dir_all(&root).unwrap();
+        let make_rec = |id: &str, title: &str| BookRecord {
+            id: id.into(),
+            file: FileStamp {
+                path: format!("{title}.epub"),
+                size: 100,
+                mtime: 1,
+                mtime_ns: 0,
+            },
+            format: aristotle_library::Format::Epub,
+            meta: aristotle_library::Meta {
+                title: title.into(),
+                ..Default::default()
+            },
+            cover: None,
+            added: 1,
+            last_opened: None,
+            status: Status::Unread,
+            progress: None,
+            settings: Default::default(),
+            annotations: Vec::new(),
+            annotation_tombstones: Vec::new(),
+        };
+        let index = Index {
+            version: aristotle_library::index::INDEX_VERSION,
+            root: Some(root.to_string_lossy().into_owned()),
+            books: vec![
+                make_rec("hash-local-only", "仅本地书"),
+                make_rec("hash-synced", "本地加云端书"),
+            ],
+            ..Default::default()
+        };
+        index.save(&dir.join("library.json")).unwrap();
+        let lib = Library::open(&dir).unwrap();
+
+        let mut sources = ChannelSources::default();
+        sources.moyue_synced.insert("hash-synced".into());
+
+        let cloud = vec![
+            CloudBook {
+                book_hash: "HASH-SYNCED".into(),
+                title: "本地加云端书".into(),
+                author: "作者".into(),
+                format: "EPUB".into(),
+                file_key: None,
+                progress: Some((3, 10)),
+                reading_status: None,
+                updated_at: 10,
+                deleted_at: None,
+                is_local: true,
+            },
+            CloudBook {
+                book_hash: "hash-cloud-only".into(),
+                title: "仅云端书".into(),
+                author: "作者".into(),
+                format: "EPUB".into(),
+                file_key: None,
+                progress: Some((1, 5)),
+                reading_status: None,
+                updated_at: 20,
+                deleted_at: None,
+                is_local: false,
+            },
+        ];
+
+        let model = ShelfModel::build_with_cloud(
+            &lib,
+            &Nav::default(),
+            LibraryLayout::List,
+            &sources,
+            &cloud,
+        );
+        // Deduplicated: 2 local + 1 cloud-only = 3 entries total.
+        assert_eq!(model.items.len(), 3);
+        assert_eq!(model.targets.len(), 3);
+        assert!(model
+            .targets
+            .contains(&Target::Book("hash-local-only".into())));
+        assert!(model.targets.contains(&Target::Book("hash-synced".into())));
+        assert!(model
+            .targets
+            .contains(&Target::CloudBook("hash-cloud-only".into())));
+
+        aristotle_i18n::with_language("zh", || {
+            for (item, target) in model.items.iter().zip(&model.targets) {
+                let Item::Book(book) = item else {
+                    panic!("expected book item");
+                };
+                match target {
+                    Target::Book(id) if id == "hash-local-only" => {
+                        assert_eq!(book.sync, CoverSyncState::Unsaved);
+                        assert!(!book.cloud_only);
+                        assert_eq!(book.storage_state_label(), "本地");
+                    }
+                    Target::Book(id) if id == "hash-synced" => {
+                        assert_eq!(book.sync, CoverSyncState::Synced);
+                        assert!(!book.cloud_only);
+                        assert_eq!(book.storage_state_label(), "本地+云端");
+                        assert_eq!(book.cloud_state_label(), Some("本地+云端"));
+                    }
+                    Target::CloudBook(id) if id == "hash-cloud-only" => {
+                        assert_eq!(book.sync, CoverSyncState::CloudOnly);
+                        assert!(book.cloud_only);
+                        assert_eq!(book.storage_state_label(), "云端");
+                        assert_eq!(book.cloud_state_label(), Some("云端"));
+                    }
+                    other => panic!("unexpected target: {other:?}"),
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn local_books_always_precede_cloud_only_books_across_all_sorts_and_sign_out() {
+        let dir = tempdir("shelf-local-first-sort");
+        let mut lib = Library::open(dir.path()).unwrap();
+        let make_rec = |id: &str, title: &str, author: &str, added: u64| BookRecord {
+            id: id.into(),
+            file: FileRef {
+                path: dir.path().join(format!("{id}.epub")),
+                size: 1024,
+                modified: added,
+            },
+            format: Format::Epub,
+            meta: Metadata {
+                title: title.into(),
+                author: author.into(),
+                language: None,
+                series: None,
+            },
+            added,
+            last_opened: Some(added),
+            status: Status::Unread,
+            progress: None,
+            cover: None,
+        };
+        lib.upsert(make_rec("local-z", "Z Local", "Z Author", 10));
+        lib.upsert(make_rec("local-m", "M Downloaded", "M Author", 20));
+        lib.save().unwrap();
+
+        let cloud = vec![
+            inkread_core::cloud::CloudBook {
+                book_hash: "cloud-a".into(),
+                title: "A Cloud Only".into(),
+                author: "A Author".into(),
+                format: "EPUB".into(),
+                file_key: None,
+                progress: None,
+                reading_status: None,
+                updated_at: 999,
+                deleted_at: None,
+                is_local: false,
+            },
+            inkread_core::cloud::CloudBook {
+                book_hash: "local-m".into(),
+                title: "M Downloaded".into(),
+                author: "M Author".into(),
+                format: "EPUB".into(),
+                file_key: None,
+                progress: None,
+                reading_status: None,
+                updated_at: 500,
+                deleted_at: None,
+                is_local: false,
+            },
+        ];
+
+        for sort_idx in 0..SORTS.len() {
+            let nav = Nav {
+                sort: sort_idx,
+                ..Nav::default()
+            };
+            let model = ShelfModel::build_with_cloud(
+                &lib,
+                &nav,
+                LibraryLayout::Grid,
+                &ChannelSources::default(),
+                &cloud,
+            );
+            assert_eq!(model.targets.len(), 3);
+            assert!(
+                matches!(model.targets[0], Target::Book(_))
+                    && matches!(model.targets[1], Target::Book(_)),
+                "sort {sort_idx}: local books must come first: {:?}",
+                model.targets
+            );
+            assert_eq!(
+                model.targets[2],
+                Target::CloudBook("cloud-a".into()),
+                "sort {sort_idx}: cloud-only books must come strictly after local books"
+            );
+        }
+
+        // After signing out (cloud list cleared), downloaded local books stay
+        // in the unified library while cloud-only books disappear completely.
+        let signed_out = ShelfModel::build_with_cloud(
+            &lib,
+            &Nav::default(),
+            LibraryLayout::Grid,
+            &ChannelSources::default(),
+            &[],
+        );
+        assert_eq!(signed_out.targets.len(), 2);
+        assert!(signed_out
+            .targets
+            .iter()
+            .all(|t| matches!(t, Target::Book(_))));
     }
 }

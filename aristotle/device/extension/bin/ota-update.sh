@@ -35,7 +35,22 @@ APP=${ARISTOTLE_APP_DIR:-$R/mnt/us/aristotle}
 OTA=${MOYUE_OTA_DIR:-$R/mnt/us/.aristotle/ota}
 LOG=$R/mnt/us/.aristotle/ota.log
 LOCK=$R/var/tmp/moyue-ota.lock
-OTA_BASE=${MOYUE_OTA_BASE_URL:-https://me.chen-cn.top/moyue/ota/chan}
+DEFAULT_OTA_ORIGINS="https://ota-direct.chen-cn.top:8443/moyue/ota/chan https://me.chen-cn.top/moyue/ota/chan"
+_raw_origins=${OTA_BASE_URLS:-${MOYUE_OTA_BASE_URLS:-}}
+if [ -n "$_raw_origins" ]; then
+    OTA_ORIGINS=$(printf '%s' "$_raw_origins" | tr ',' ' ')
+elif [ -n "${OTA_BASE_URL:-${MOYUE_OTA_BASE_URL:-}}" ]; then
+    OTA_ORIGINS=${OTA_BASE_URL:-$MOYUE_OTA_BASE_URL}
+else
+    OTA_ORIGINS=$DEFAULT_OTA_ORIGINS
+fi
+_norm_origins=
+for _o in $OTA_ORIGINS; do
+    _o=${_o%/}
+    [ -n "$_o" ] && _norm_origins="${_norm_origins:+$_norm_origins }$_o"
+done
+OTA_ORIGINS=${_norm_origins:-$DEFAULT_OTA_ORIGINS}
+OTA_BASE=${OTA_ORIGINS%% *}
 MAX_MANIFEST=4096
 MAX_PACKAGE=67108864
 TEST_HTTP=${MOYUE_OTA_TEST_HTTP:-0}
@@ -253,6 +268,18 @@ stop_app() {
     fi
 }
 
+url_allowed_for_channel() {
+    _u=$1
+    if [ -n "${MOYUE_OTA_ALLOWED_PREFIX:-}" ]; then
+        case "$_u" in "$MOYUE_OTA_ALLOWED_PREFIX"*) return 0 ;; *) return 1 ;; esac
+    fi
+    for _o in $OTA_ORIGINS https://me.chen-cn.top/moyue/ota/chan; do
+        _o=${_o%/}
+        case "$_u" in "$_o/$CHANNEL/"*) return 0 ;; esac
+    done
+    return 1
+}
+
 # parse_manifest FILE: all fields must be present exactly once, with no unknown
 # keys, no blank lines and no trailing carriage returns.
 parse_manifest() {
@@ -319,8 +346,8 @@ parse_manifest() {
     case "$m_size" in '' | *[!0-9]*) fail "清单包大小无效" ;; esac
     case "$m_source_size" in '' | *[!0-9]*) fail "清单源码大小无效" ;; esac
     [ "$m_size" -gt 0 ] && [ "$m_size" -le "$MAX_PACKAGE" ] || fail "清单包大小超出范围"
-    case "$m_package" in "$ALLOWED_PREFIX"*) ;; *) fail "包地址不是允许的 HTTPS 路径" ;; esac
-    case "$m_source" in "$ALLOWED_PREFIX"*) ;; *) fail "源码地址不是允许的 HTTPS 路径" ;; esac
+    url_allowed_for_channel "$m_package" || fail "包地址不是允许的 HTTPS 路径"
+    url_allowed_for_channel "$m_source" || fail "源码地址不是允许的 HTTPS 路径"
     case "$m_package" in *' '*) fail "包地址无效" ;; esac
     case "$m_source" in *' '*) fail "源码地址无效" ;; esac
 }
@@ -571,28 +598,51 @@ else
     [ "$TEST_HTTP" = 1 ] && [ -n "$R" ] && proto='=http,https'
 
     # fetch_manifest: try the channels this device could have, most specific
-    # first.  A manifest for an exact firmware wins; shorter firmware prefixes
-    # cover the entries that publish a firmware range (the PW4 5.13 one).  A 404
-    # moves to the next candidate, any other failure is a real error.
-    # Returns 0 with CHANNEL/ALLOWED_PREFIX set, 2 when no channel exists.
+    # first, and for each channel try configured origins in order (direct
+    # Oracle 8443 first, Cloudflare fallback second).  A 404 across origins
+    # moves to the next candidate channel; network/TLS/5xx failures fall back
+    # to the next origin.  Returns 0 with CHANNEL set, 2 when no channel exists.
     fetch_manifest() {
+        if [ -n "${MOYUE_OTA_MANIFEST_URL:-}" ]; then
+            _cand=$_fw
+            while :; do
+                _ch="$_code-$_cand"
+                curl -q --fail --silent --show-error --proto "$proto" --max-redirs 0 \
+                    --connect-timeout 8 --max-time 20 --max-filesize "$MAX_MANIFEST" \
+                    --output "$TMP/manifest.txt" "$MOYUE_OTA_MANIFEST_URL"
+                _rc=$?
+                if [ "$_rc" = 0 ]; then
+                    CHANNEL=$_ch
+                    MANIFEST_URL=$MOYUE_OTA_MANIFEST_URL
+                    return 0
+                fi
+                [ "$_rc" = 22 ] || fail "无法下载版本清单，请检查 Wi-Fi"
+                case "$_cand" in
+                *.*) _cand=${_cand%.*} ;;
+                *) return 2 ;;
+                esac
+            done
+        fi
+
         _cand=$_fw
         while :; do
             _ch="$_code-$_cand"
-            _url=${MOYUE_OTA_MANIFEST_URL:-$OTA_BASE/$_ch/manifest.txt}
-            _prefix=${MOYUE_OTA_ALLOWED_PREFIX:-$OTA_BASE/$_ch/}
-            curl -q --fail --silent --show-error --proto "$proto" --max-redirs 0 \
-                --connect-timeout 10 --max-time 30 --max-filesize "$MAX_MANIFEST" \
-                --output "$TMP/manifest.txt" "$_url"
-            _rc=$?
-            if [ "$_rc" = 0 ]; then
-                CHANNEL=$_ch
-                MANIFEST_URL=$_url
-                ALLOWED_PREFIX=$_prefix
-                return 0
-            fi
-            # 22 is curl's --fail HTTP error: this channel does not exist.
-            [ "$_rc" = 22 ] || fail "无法下载版本清单，请检查 Wi-Fi"
+            _saw_404=0
+            for _o in $OTA_ORIGINS; do
+                _url="$_o/$_ch/manifest.txt"
+                curl -q --fail --silent --show-error --proto "$proto" --max-redirs 0 \
+                    --connect-timeout 8 --max-time 20 --max-filesize "$MAX_MANIFEST" \
+                    --output "$TMP/manifest.txt" "$_url"
+                _rc=$?
+                if [ "$_rc" = 0 ]; then
+                    CHANNEL=$_ch
+                    MANIFEST_URL=$_url
+                    return 0
+                fi
+                log "manifest fetch failed on $_url (curl=$_rc)"
+                [ "$_rc" = 22 ] && _saw_404=1
+            done
+            [ "$_saw_404" = 1 ] || fail "无法下载版本清单，请检查 Wi-Fi"
             case "$_cand" in
             *.*) _cand=${_cand%.*} ;;
             *) return 2 ;;
@@ -603,12 +653,27 @@ else
     if [ -n "${MOYUE_OTA_CHANNEL:-}" ]; then
         # An explicit channel (tests, operators) pins this device's manifest.
         CHANNEL=$MOYUE_OTA_CHANNEL
-        MANIFEST_URL=${MOYUE_OTA_MANIFEST_URL:-$OTA_BASE/$CHANNEL/manifest.txt}
-        ALLOWED_PREFIX=${MOYUE_OTA_ALLOWED_PREFIX:-$OTA_BASE/$CHANNEL/}
-        curl -q --fail --silent --show-error --proto "$proto" --max-redirs 0 \
-            --connect-timeout 10 --max-time 30 --max-filesize "$MAX_MANIFEST" \
-            --output "$TMP/manifest.txt" "$MANIFEST_URL" \
-            || fail "无法下载版本清单，请检查 Wi-Fi"
+        if [ -n "${MOYUE_OTA_MANIFEST_URL:-}" ]; then
+            MANIFEST_URL=$MOYUE_OTA_MANIFEST_URL
+            curl -q --fail --silent --show-error --proto "$proto" --max-redirs 0 \
+                --connect-timeout 8 --max-time 20 --max-filesize "$MAX_MANIFEST" \
+                --output "$TMP/manifest.txt" "$MANIFEST_URL" \
+                || fail "无法下载版本清单，请检查 Wi-Fi"
+        else
+            _mf_ok=0
+            for _o in $OTA_ORIGINS; do
+                _url="$_o/$CHANNEL/manifest.txt"
+                if curl -q --fail --silent --show-error --proto "$proto" --max-redirs 0 \
+                    --connect-timeout 8 --max-time 20 --max-filesize "$MAX_MANIFEST" \
+                    --output "$TMP/manifest.txt" "$_url"; then
+                    MANIFEST_URL=$_url
+                    _mf_ok=1
+                    break
+                fi
+                log "manifest fetch failed on $_url"
+            done
+            [ "$_mf_ok" = 1 ] || fail "无法下载版本清单，请检查 Wi-Fi"
+        fi
     else
         fetch_manifest
     fi
@@ -645,10 +710,61 @@ else
 
     say "发现 ${m_version}（当前 ${installed}），正在下载..."
     _pkg=$TMP/package.tar.gz
-    curl -q --fail --silent --show-error --proto "$proto" --max-redirs 0 \
-        --connect-timeout 10 --max-time 300 --max-filesize "$MAX_PACKAGE" \
-        --output "$_pkg" "$m_package" \
-        || fail "下载更新包失败，请检查 Wi-Fi 后重试"
+    _pkg_part=$OTA/package.tar.gz.part
+    _pkg_urls=
+    if [ -z "${MOYUE_OTA_MANIFEST_URL:-}" ]; then
+        _pkg_rel=
+        for _o in $OTA_ORIGINS https://me.chen-cn.top/moyue/ota/chan; do
+            _o=${_o%/}
+            case "$m_package" in
+            "$_o"/*)
+                _pkg_rel=${m_package#"$_o"/}
+                break
+                ;;
+            esac
+        done
+        if [ -n "$_pkg_rel" ]; then
+            for _o in $OTA_ORIGINS; do
+                _pkg_urls="${_pkg_urls:+$_pkg_urls }$_o/$_pkg_rel"
+            done
+        fi
+    fi
+    _pkg_urls=${_pkg_urls:-$m_package}
+
+    _dl_ok=0
+    _dl_err=
+    for _pkg_url in $_pkg_urls; do
+        curl -q -fSL -s -C - --proto "$proto" --max-redirs 0 \
+            --connect-timeout 10 --speed-limit 20480 --speed-time 15 \
+            --max-filesize "$MAX_PACKAGE" --output "$_pkg_part" "$_pkg_url"
+        _rc=$?
+        if [ "$_rc" != 0 ]; then
+            log "package download failed on $_pkg_url (curl=$_rc)"
+            if [ -f "$_pkg_part" ] && { [ "$_rc" = 22 ] || [ "$_rc" = 33 ]; }; then
+                rm -f "$_pkg_part" 2> /dev/null || true
+            fi
+            _dl_err="下载更新包失败，请检查 Wi-Fi 后重试"
+            continue
+        fi
+        _actual=$(wc -c < "$_pkg_part" | tr -d " ")
+        if [ "$_actual" != "$m_size" ]; then
+            log "package size mismatch on $_pkg_url ($_actual != $m_size)"
+            rm -f "$_pkg_part" 2> /dev/null || true
+            _dl_err="更新包大小不符（${_actual}，应为 ${m_size}）"
+            continue
+        fi
+        _digest=$(sha256_file "$_pkg_part") || fail "缺少 SHA-256 工具（sha256sum 或 openssl）"
+        if [ "$_digest" != "$m_sha256" ]; then
+            log "package sha256 mismatch on $_pkg_url"
+            rm -f "$_pkg_part" 2> /dev/null || true
+            _dl_err="更新包 SHA-256 校验失败"
+            continue
+        fi
+        mv -f "$_pkg_part" "$_pkg" || fail "无法保存更新包"
+        _dl_ok=1
+        break
+    done
+    [ "$_dl_ok" = 1 ] || fail "${_dl_err:-下载更新包失败，请检查 Wi-Fi 后重试}"
 fi
 [ -f "$_pkg" ] && [ ! -L "$_pkg" ] || fail "更新包无效"
 _actual=$(wc -c < "$_pkg" | tr -d " ")

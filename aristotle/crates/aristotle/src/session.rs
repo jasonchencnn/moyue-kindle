@@ -436,11 +436,12 @@ impl Session {
             }
         }
         let t = Instant::now();
-        let mut book = Book::open_with_progress(
+        let mut book = Book::open_at_fraction_with_progress(
             &src.path,
             &style,
             Some(&src.mobi_cache),
             src.progress.as_ref(),
+            src.saved.as_ref().map_or(0.0, |saved| saved.fraction),
         )
         .with_context(|| format!("can't open {}", src.path.display()))?;
         book.set_night(src.night);
@@ -478,6 +479,7 @@ impl Session {
         let target = src
             .exact
             .or_else(|| jump.and_then(|position| book.location_of(&position)))
+            .or_else(|| book.initial_v2_location())
             .unwrap_or_else(|| {
                 progress::positions(
                     book.engine(),
@@ -517,6 +519,11 @@ impl Session {
             current,
             render_page(&mut book, &mut chrome, &deco, current, first_next, false)?,
         )];
+        if book.engine() == Engine::Moyue {
+            if let Some(progress) = &src.progress {
+                progress.store(100, Ordering::Relaxed);
+            }
+        }
         let t_render = t.elapsed();
         cancelled()?;
         let t = Instant::now();
@@ -626,6 +633,33 @@ impl Session {
         }
     }
 
+    pub fn idle_pagination_pending(&self) -> bool {
+        self.book
+            .as_ref()
+            .is_some_and(Book::idle_pagination_pending)
+    }
+
+    pub fn poll_idle_pagination(&mut self) -> bool {
+        let Some(book) = self.book.as_mut() else {
+            return false;
+        };
+        match book.step_idle_pagination(1) {
+            Ok(true) => {
+                self.pages.clear();
+                self.kept = None;
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                eprintln!(
+                    "aristotle: {}: background v2 pagination failed: {e:#}",
+                    self.title
+                );
+                false
+            }
+        }
+    }
+
     /// Whether laying the book out again at the current page (a new font
     /// size, spacing or margins) will take long enough to show the busy
     /// mark: about 300 ms on the device. Plato lays out the current
@@ -648,7 +682,7 @@ impl Session {
     pub fn position(&self) -> Position {
         self.book
             .as_ref()
-            .map(|b| b.position_at(self.current))
+            .map(|b| b.reflow_position_at(self.current))
             .unwrap_or(Position::Fraction(0.0))
     }
 
@@ -910,16 +944,12 @@ impl Session {
     /// vertically, and an EPUB or TXT the vertical engine cannot parse, or
     /// has no font for, falls back to the horizontal engine (VERT-101).
     pub fn is_vertical(&self) -> bool {
-        self.book
-            .as_ref()
-            .is_some_and(|book| book.engine() == Engine::Vertical)
+        self.book.as_ref().is_some_and(Book::is_vertical_layout)
     }
 
     /// Whether the loaded book is laid out by the fixed-layout engine (CBZ, PDF).
     pub fn is_fixed(&self) -> bool {
-        self.book
-            .as_ref()
-            .is_some_and(|book| book.engine() == Engine::Fixed)
+        self.book.as_ref().is_some_and(Book::is_fixed_layout)
     }
 
     /// Whether page-turn gestures should mirror horizontally (left tap / right
@@ -1229,6 +1259,9 @@ fn book_remaining_line(
             let here = pages.partition_point(|&p| p <= location);
             pages.len().saturating_sub(here) as f32
         }
+        _ if book.engine() == Engine::Moyue => {
+            book.len().saturating_sub(book.index_of(location)?) as f32
+        }
         _ => {
             let total = book.len();
             if total == 0 || location >= total {
@@ -1285,6 +1318,10 @@ fn remaining_line(
             let here = pages.partition_point(|&p| p <= location);
             let end = pages.partition_point(|&p| p < ch.end);
             end.saturating_sub(here.saturating_sub(1)) as f32
+        }
+        None if book.engine() == Engine::Moyue => {
+            book.index_of(ch.end)?
+                .saturating_sub(book.index_of(location)?) as f32
         }
         None => {
             // Bytes left over bytes per page, from this page's size.
@@ -1699,6 +1736,9 @@ fn start_pagination(
     path: &Path,
     paginate_with: Option<&Path>,
 ) -> (bool, Option<Paginator>) {
+    if book.engine() == Engine::Moyue {
+        return (book.known_page_count().is_some(), None);
+    }
     if book.engine() == Engine::Vertical {
         // The vertical engine finds its pages by laying them out, with no
         // rendering and no cache: do it now, so the footer can show

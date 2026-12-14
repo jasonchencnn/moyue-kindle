@@ -143,6 +143,7 @@ fn home_ui(screen: Screen, stats: bool, quote: bool, clock: ClockStyle) -> (Ui, 
         recent: &books[1..],
         quote: quote.then_some(&q),
         pet: true,
+        pet_kind: aristotle_ui::screens::home::pet::PetKind::FishingCat,
     };
     let (tree, ids) = HomeUi::build_for_size(&mut text, &st, &home, size);
     let mut ui = Ui::with_screen(tree, text, screen);
@@ -1045,6 +1046,7 @@ fn landscape_ko2_has_no_overlapping_or_offscreen_controls() {
                 recent: &books,
                 quote: Some(&quote),
                 pet: true,
+                pet_kind: aristotle_ui::screens::home::pet::PetKind::FishingCat,
             };
             let (tree, _ids) =
                 aristotle_ui::screens::home::HomeUi::build_for_size(&mut text, &st, &home, size);
