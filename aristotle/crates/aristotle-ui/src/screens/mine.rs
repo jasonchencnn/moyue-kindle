@@ -43,6 +43,8 @@ pub mod action {
     pub const ENTRY_OTA: ActionId = 11;
     /// The account card's "sign out", shown only while signed in.
     pub const SIGN_OUT: ActionId = 12;
+    /// Unified Download Manager screen.
+    pub const ENTRY_DOWNLOADS: ActionId = 13;
 }
 
 /// The account card: who the reader is.
@@ -589,6 +591,7 @@ fn entry_list_landscape(
         (tr(Msg::MineEntryCalendar), None, action::ENTRY_CALENDAR),
         (tr(Msg::MineEntryMarks), Some(marks), action::ENTRY_MARKS),
         (tr(Msg::MineEntryQuotes), Some(quotes), action::ENTRY_QUOTES),
+        (super::moyue::text("下载管理", "Downloads"), None, action::ENTRY_DOWNLOADS),
         (tr(Msg::SettingsTitle), None, action::SETTINGS),
         (tr(Msg::MineAbout), Some(version), action::ABOUT),
         (tr(Msg::OtaEntry), None, action::ENTRY_OTA),
@@ -597,7 +600,7 @@ fn entry_list_landscape(
     for (label, value, id) in items {
         let row = entry_row(t, s, label, value.as_deref(), id, false);
         rows.push(row);
-        list.push(t.fixed(None, Some(96), Some(row)));
+        list.push(t.fixed(None, Some(80), Some(row)));
     }
     let col = t.add(Node::column(0), list);
     t.add(
@@ -633,6 +636,7 @@ fn entry_list(
         (tr(Msg::MineEntryCalendar), None, action::ENTRY_CALENDAR),
         (tr(Msg::MineEntryMarks), Some(marks), action::ENTRY_MARKS),
         (tr(Msg::MineEntryQuotes), Some(quotes), action::ENTRY_QUOTES),
+        (super::moyue::text("下载管理", "Downloads"), None, action::ENTRY_DOWNLOADS),
         (tr(Msg::SettingsTitle), None, action::SETTINGS),
         (tr(Msg::MineAbout), Some(version), action::ABOUT),
         (tr(Msg::OtaEntry), None, action::ENTRY_OTA),
@@ -983,11 +987,11 @@ mod tests {
     }
 
     #[test]
-    fn the_list_has_six_entries() {
+    fn the_list_has_seven_entries() {
         let mut text = TextEngine::new(Fonts::embedded());
         let s = Styles::new(crate::text::FamilyId(0));
         let (_tree, view) = MineUi::build(&mut text, &s, &mine());
-        assert_eq!(view.rows.len(), 6);
+        assert_eq!(view.rows.len(), 7);
     }
 
     #[test]
@@ -1000,7 +1004,7 @@ mod tests {
             let mut ui = crate::ui::Ui::new(tree, text, w, h);
             ui.render();
             let bounds = ui.bounds();
-            assert_eq!(view.rows.len(), 6);
+            assert_eq!(view.rows.len(), 7);
             let mut found_settings = false;
             for &row in &view.rows {
                 let r = ui.tree.rect(row);

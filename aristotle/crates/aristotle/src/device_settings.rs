@@ -121,13 +121,14 @@ impl TimeSyncState {
 }
 
 /// Hardware capabilities probed once at startup to show/hide device-specific
-/// settings cleanly (keys, warm light, ALS, accelerometer).
+/// settings cleanly (keys, warm light, ALS, accelerometer, Bluetooth).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceCaps {
     pub has_page_keys: bool,
     pub has_warm_light: bool,
     pub has_als: bool,
     pub has_accelerometer: bool,
+    pub has_bluetooth: bool,
 }
 
 impl DeviceCaps {
@@ -139,6 +140,7 @@ impl DeviceCaps {
                 has_warm_light: model.has_warm_light(),
                 has_als: model.has_als(),
                 has_accelerometer: model.has_accelerometer(),
+                has_bluetooth: model.has_bluetooth(),
             };
         }
         if let Ok(Some(kobo)) = detect_kobo() {
@@ -148,6 +150,7 @@ impl DeviceCaps {
                 has_warm_light: m.has_warm_light(),
                 has_als: m.has_als(),
                 has_accelerometer: m.has_accelerometer(),
+                has_bluetooth: m.has_bluetooth(),
             };
         }
         Self::default()

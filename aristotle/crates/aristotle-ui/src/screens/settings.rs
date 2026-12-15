@@ -193,8 +193,10 @@ pub struct SettingsExtra<'a> {
     pub proxy_settings: Option<&'a str>,
     /// Summary label for Time & Timezone.
     pub time_settings: Option<&'a str>,
-    /// Summary label for Buttons & Touch zones.
+    /// Summary label for Buttons & Touch zones (or Touch zones only on buttonless devices).
     pub key_settings: Option<&'a str>,
+    /// Whether the device carries physical page-turn buttons (controls the row title).
+    pub key_settings_has_hw: bool,
     /// Warm frontlight `(step, max)` on dual-tone hardware; `None` hides the card.
     pub warmth: Option<(u32, u32)>,
     /// Auto-brightness toggle on ALS hardware; `None` hides the card.
@@ -846,10 +848,15 @@ impl Settings {
         }
         if let Some(keys_label) = v.extra.key_settings {
             reading_items.push(t.gap(0, spec.card_gap));
+            let keys_title = if v.extra.key_settings_has_hw {
+                tr(Msg::DeviceSettingsKeysTitle)
+            } else {
+                tr(Msg::DeviceSettingsKeysTouchZone)
+            };
             reading_items.push(value_card(
                 &mut t,
                 s,
-                tr(Msg::DeviceSettingsKeysTitle),
+                keys_title,
                 keys_label,
                 action::KEY_SETTINGS,
             ));

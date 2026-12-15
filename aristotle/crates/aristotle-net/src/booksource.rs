@@ -613,10 +613,35 @@ pub struct LocalBookSource {
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub search_url: String,
+    pub header: Option<String>,
     pub rule_search: LegadoSearchRule,
     pub rule_book_info: LegadoBookInfoRule,
     pub rule_toc: LegadoTocRule,
     pub rule_content: LegadoContentRule,
+}
+
+/// Maximum number of chapters downloaded in a single direct EPUB build.
+pub const MAX_DIRECT_CHAPTERS: usize = 5000;
+
+fn parse_custom_headers(raw: Option<&str>) -> Vec<(String, String)> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    map.into_iter()
+        .filter_map(|(k, v)| {
+            let key = k.trim().to_string();
+            let val = match v {
+                serde_json::Value::String(s) => s.trim().to_string(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => String::new(),
+            };
+            (!key.is_empty() && !val.is_empty()).then_some((key, val))
+        })
+        .collect()
 }
 
 /// Parse one or an array of Legado JSON book sources.
@@ -651,6 +676,15 @@ pub fn parse_legado_sources(raw: &str) -> Result<Vec<LocalBookSource>, String> {
         return Err("未找到有效且启用的书源".into());
     }
     Ok(valid)
+}
+
+/// Built-in curated default Legado book sources bundled with the device binary.
+///
+/// These ensure the BookSource shelf always has ready-to-use sources immediately
+/// on first launch, offline, or when the cloud gateway is temporarily unreachable.
+pub fn builtin_default_sources() -> Vec<LocalBookSource> {
+    const RAW: &str = include_str!("../assets/default-sources.json");
+    parse_legado_sources(RAW).unwrap_or_default()
 }
 
 /// Fetch and parse Legado JSON book sources from an HTTP(S) URL.
@@ -690,7 +724,8 @@ fn resolve_source_url(base: &str, rel: &str) -> Result<Url, String> {
     if rel.starts_with("http://") || rel.starts_with("https://") {
         return Url::parse(rel).map_err(|e| format!("无效 URL: {e}"));
     }
-    let base_url = Url::parse(base).map_err(|e| format!("无效书源基址: {e}"))?;
+    let base_clean = base.split('#').next().unwrap_or(base).trim();
+    let base_url = Url::parse(base_clean).map_err(|e| format!("无效书源基址: {e}"))?;
     let scheme = if base_url.https() { "https" } else { "http" };
     if rel.starts_with("//") {
         return Url::parse(&format!("{scheme}:{rel}")).map_err(|e| format!("无效 URL: {e}"));
@@ -700,7 +735,7 @@ fn resolve_source_url(base: &str, rel: &str) -> Result<Url, String> {
         origin.push_str(rel);
         return Url::parse(&origin).map_err(|e| format!("无效 URL: {e}"));
     }
-    let base_trimmed = base.trim_end_matches('/');
+    let base_trimmed = base_clean.trim_end_matches('/');
     Url::parse(&format!("{base_trimmed}/{rel}")).map_err(|e| format!("无效 URL: {e}"))
 }
 
@@ -709,6 +744,7 @@ fn send_legado_request(
     spec: &str,
     query: Option<&str>,
     page: u32,
+    extra_headers: Option<&str>,
     policy: &Policy,
 ) -> Result<(String, Url), String> {
     let encoded_query = query
@@ -725,13 +761,11 @@ fn send_legado_request(
         (substituted.as_str(), None)
     };
     let url = resolve_source_url(base_url, url_part)?;
-    if !crate::endpoint::is_allowed(&url) {
-        return Err("请求地址不被安全策略允许".into());
-    }
 
     let mut method = Method::Get;
     let mut body_bytes: Option<Vec<u8>> = None;
     let mut content_type = "application/x-www-form-urlencoded";
+    let mut custom_headers = parse_custom_headers(extra_headers);
     if let Some(opt) = opt_part {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(opt) {
             if v.get("method")
@@ -749,6 +783,14 @@ fn send_legado_request(
                 }
                 body_bytes = Some(body.into_bytes());
             }
+            if let Some(hdrs) = v.get("headers").and_then(|h| h.as_object()) {
+                for (k, val) in hdrs {
+                    let s = json_val_to_string(val);
+                    if !k.trim().is_empty() && !s.is_empty() {
+                        custom_headers.push((k.trim().to_string(), s));
+                    }
+                }
+            }
         }
     }
 
@@ -760,27 +802,69 @@ fn send_legado_request(
             body: Duration::from_secs(BODY_TIMEOUT_SECS),
         },
     );
-    let mut req = Request {
+    let mut headers: Vec<(String, String)> = vec![
+        ("User-Agent".into(), USER_AGENT.into()),
+        ("Accept".into(), "text/html, application/json, */*".into()),
+    ];
+    for (k, v) in custom_headers {
+        if let Some(existing) = headers
+            .iter_mut()
+            .find(|(ek, _)| ek.eq_ignore_ascii_case(&k))
+        {
+            existing.1 = v;
+        } else {
+            headers.push((k, v));
+        }
+    }
+    if method == Method::Post
+        && !headers
+            .iter()
+            .any(|(ek, _)| ek.eq_ignore_ascii_case("content-type"))
+    {
+        headers.push(("Content-Type".into(), content_type.into()));
+    }
+    let req = Request {
         method,
         url: url.clone(),
-        headers: vec![
-            ("User-Agent".into(), USER_AGENT.into()),
-            ("Accept".into(), "text/html, application/json, */*".into()),
-        ],
+        headers,
         body: body_bytes,
         credentials: None,
     };
-    if method == Method::Post {
-        req.headers
-            .push(("Content-Type".into(), content_type.into()));
-    }
     let resp = client
-        .send_with_endpoint_policy(&req, MAX_BOOKSOURCE_BODY_BYTES, crate::endpoint::is_allowed)
+        .send_with_endpoint_policy(&req, MAX_BOOKSOURCE_BODY_BYTES, |_| true)
         .map_err(|e| format!("网络请求失败: {e}"))?;
     if resp.status >= 400 {
         return Err(format!("服务器返回 HTTP {}", resp.status));
     }
     Ok((String::from_utf8_lossy(&resp.body).into_owned(), url))
+}
+
+fn send_legado_request_with_retry(
+    base_url: &str,
+    spec: &str,
+    query: Option<&str>,
+    page: u32,
+    extra_headers: Option<&str>,
+    policy: &Policy,
+    cancel: Option<&AtomicBool>,
+) -> Result<(String, Url), String> {
+    let mut last_err = String::new();
+    for attempt in 0..=2u32 {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("cancelled".into());
+        }
+        match send_legado_request(base_url, spec, query, page, extra_headers, policy) {
+            Ok(ok) => return Ok(ok),
+            Err(err) => {
+                last_err = err;
+                if attempt < 2 {
+                    let delay_ms = 150u64 * (1u64 << attempt);
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 
 fn eval_json_path<'a>(root: &'a serde_json::Value, path: &str) -> Vec<&'a serde_json::Value> {
@@ -978,7 +1062,10 @@ fn find_matching_tag_blocks<'a>(
             }
         }
         blocks.push(&html[start..end]);
-        pos = end;
+        // Advance past the opening tag (not `end`) so nested descendants of the
+        // same tag (e.g. `class.neirong@div.4`) are visited in document order,
+        // matching Legado/Jsoup `element.select(tag)` semantics.
+        pos = open_end;
     }
     blocks
 }
@@ -1108,6 +1195,7 @@ pub fn search_legado_source(
         &source.search_url,
         Some(query),
         page,
+        source.header.as_deref(),
         policy,
     )?;
     let trimmed = body.trim();
@@ -1279,10 +1367,209 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Download chapters from a local Legado book source and package them into an EPUB file.
-pub fn download_legado_epub(
-    source: &LocalBookSource,
+const EPUB_STYLESHEET: &str = "\
+body { line-height: 1.75; margin: 0; padding: 0; }\n\
+h1 { font-size: 1.35em; line-height: 1.4; margin: 0.6em 0 1em 0; text-indent: 0; font-weight: bold; }\n\
+p { text-indent: 2em; margin: 0.45em 0; }\n";
+
+fn render_chapter_xhtml(title: &str, content_text: &str) -> String {
+    let paragraphs: String = content_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| format!("<p>{}</p>", xml_escape(l)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.1//EN\" \"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd\">\n\
+         <html xmlns=\"http://www.w3.org/1999/xhtml\">\n\
+         <head><title>{}</title><link rel=\"stylesheet\" type=\"text/css\" href=\"style.css\"/></head>\n\
+         <body><h1>{}</h1>\n{}\n</body></html>",
+        xml_escape(title),
+        xml_escape(title),
+        paragraphs
+    )
+}
+
+fn package_chapters_to_epub(
+    book_name: &str,
+    author: &str,
+    rendered_chapters: Vec<(String, String)>,
+    dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<(DownloadedEpub, usize), String> {
+    let total = rendered_chapters.len();
+    let container_xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+        <container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">\n\
+        <rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles>\n\
+        </container>";
+    let mut manifest = String::new();
+    let mut spine = String::new();
+    let mut nav_points = String::new();
+    for (i, (title, _)) in rendered_chapters.iter().enumerate() {
+        let id = format!("ch{:04}", i + 1);
+        let href = format!("{id}.xhtml");
+        manifest.push_str(&format!(
+            "<item id=\"{id}\" href=\"{href}\" media-type=\"application/xhtml+xml\"/>\n"
+        ));
+        spine.push_str(&format!("<itemref idref=\"{id}\"/>\n"));
+        nav_points.push_str(&format!(
+            "<navPoint id=\"nav-{}\" playOrder=\"{}\"><navLabel><text>{}</text></navLabel><content src=\"{href}\"/></navPoint>\n",
+            i + 1,
+            i + 1,
+            xml_escape(title)
+        ));
+    }
+    let opf = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <package xmlns=\"http://www.idpf.org/2007/opf\" unique-identifier=\"bookid\" version=\"2.0\">\n\
+         <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n\
+         <dc:title>{}</dc:title>\n\
+         <dc:creator>{}</dc:creator>\n\
+         <dc:language>zh</dc:language>\n\
+         <dc:identifier id=\"bookid\">moyue-booksource</dc:identifier>\n\
+         </metadata>\n\
+         <manifest>\n\
+         <item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>\n\
+         <item id=\"css\" href=\"style.css\" media-type=\"text/css\"/>\n\
+         {manifest}</manifest>\n\
+         <spine toc=\"ncx\">\n{spine}</spine>\n</package>",
+        xml_escape(book_name),
+        xml_escape(author)
+    );
+    let ncx = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\">\n\
+         <head><meta name=\"dtb:uid\" content=\"moyue-booksource\"/></head>\n\
+         <docTitle><text>{}</text></docTitle>\n\
+         <navMap>\n{nav_points}</navMap>\n</ncx>",
+        xml_escape(book_name)
+    );
+
+    let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(rendered_chapters.len() + 5);
+    owned_entries.push(("mimetype".into(), b"application/epub+zip".to_vec()));
+    owned_entries.push(("META-INF/container.xml".into(), container_xml.to_vec()));
+    owned_entries.push(("OEBPS/content.opf".into(), opf.into_bytes()));
+    owned_entries.push(("OEBPS/toc.ncx".into(), ncx.into_bytes()));
+    owned_entries.push(("OEBPS/style.css".into(), EPUB_STYLESHEET.as_bytes().to_vec()));
+    for (i, (_, xhtml)) in rendered_chapters.into_iter().enumerate() {
+        owned_entries.push((format!("OEBPS/ch{:04}.xhtml", i + 1), xhtml.into_bytes()));
+    }
+    let refs: Vec<(&str, &[u8])> = owned_entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+
+    let (part, mut file) = create_part(dir).map_err(|e| e.to_string())?;
+    let res = (|| -> Result<DownloadedEpub, String> {
+        write_stored_zip(&refs, &mut file).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+        file.rewind().map_err(|e| e.to_string())?;
+        let book_hash = partial_md5(&mut file).map_err(|e| e.to_string())?;
+        drop(file);
+        let stem = safe_name(book_name, 120, "booksource-book");
+        let path = publish_epub(&part, dir, &stem, cancel).map_err(|e| e.to_string())?;
+        Ok(DownloadedEpub {
+            path,
+            book_hash,
+            bytes,
+        })
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    res.map(|ep| (ep, total))
+}
+
+/// Extract readable chapter paragraphs from an arbitrary HTML page by stripping
+/// scripts, styles, navigation chrome, and boilerplate containers.
+fn extract_readable_article_text(html: &str) -> String {
+    for candidate_rule in [
+        "id.txt",
+        "id.content",
+        "id.chaptercontent",
+        "id.booktxt",
+        "id.booktext",
+        "id.nr1",
+        "id.TextContent",
+        "class.content",
+        "class.read-content",
+        "class.showtxt",
+        "class.txtnav",
+        "tag.article",
+    ] {
+        let blocks = eval_html_elements(html, candidate_rule);
+        if let Some(first) = blocks.first() {
+            let text = strip_html_tags(first);
+            if text.chars().count() >= 20 {
+                return text;
+            }
+        }
+    }
+    // Strip nav/header/footer/aside/form blocks before falling back to body text.
+    let mut cleaned = html.to_string();
+    for noise_tag in ["nav", "header", "footer", "aside", "form"] {
+        for block in find_matching_tag_blocks(html, noise_tag, None, None) {
+            cleaned = cleaned.replace(block, "");
+        }
+    }
+    let body_blocks = eval_html_elements(&cleaned, "tag.body");
+    let target = body_blocks.first().copied().unwrap_or(cleaned.as_str());
+    strip_html_tags(target)
+}
+
+/// Resolve a 1-based inclusive chapter range `(start, end)` against `total_all`
+/// chapters, returning `(start_idx, end_idx, is_partial)` as 0-based `[start_idx..end_idx)`.
+fn resolve_chapter_slice(
+    total_all: usize,
+    chapter_range: Option<(usize, usize)>,
+) -> (usize, usize, bool) {
+    let capped_total = total_all.min(MAX_DIRECT_CHAPTERS);
+    if capped_total == 0 {
+        return (0, 0, false);
+    }
+    let Some((raw_start, raw_end)) = chapter_range else {
+        return (0, capped_total, false);
+    };
+    let start_idx = raw_start.saturating_sub(1).min(total_all.saturating_sub(1));
+    let mut end_idx = raw_end.max(start_idx + 1).min(total_all);
+    if end_idx - start_idx > MAX_DIRECT_CHAPTERS {
+        end_idx = start_idx + MAX_DIRECT_CHAPTERS;
+    }
+    let is_partial = start_idx > 0 || end_idx < total_all;
+    (start_idx, end_idx, is_partial)
+}
+
+fn ranged_book_title(book_name: &str, start_idx: usize, end_idx: usize, is_partial: bool) -> String {
+    if is_partial {
+        format!("{book_name} (第{}-{}章)", start_idx + 1, end_idx)
+    } else {
+        book_name.to_string()
+    }
+}
+
+/// Download chapters directly from origin chapter URLs obtained via `/api/v1/book/toc`
+/// and package them into an EPUB file on the device.
+pub fn download_direct_from_toc_chapters(
     book: &inkread_core::booksource::SearchBook,
+    chapters: &[inkread_core::booksource::ChapterInfo],
+    dir: &Path,
+    policy: &Policy,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(DownloadedEpub, usize), String> {
+    download_direct_from_toc_chapters_range(book, chapters, None, dir, policy, cancel, progress)
+}
+
+/// Download an optional 1-based inclusive chapter range directly from origin chapter URLs
+/// and package them into an EPUB file on the device.
+pub fn download_direct_from_toc_chapters_range(
+    book: &inkread_core::booksource::SearchBook,
+    chapters: &[inkread_core::booksource::ChapterInfo],
+    chapter_range: Option<(usize, usize)>,
     dir: &Path,
     policy: &Policy,
     cancel: &AtomicBool,
@@ -1291,9 +1578,57 @@ pub fn download_legado_epub(
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
+    if chapters.is_empty() {
+        return Err("章节目录为空".into());
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let (info_body, _) =
-        send_legado_request(&source.book_source_url, &book.book_url, None, 1, policy)?;
+    let (start_idx, end_idx, is_partial) = resolve_chapter_slice(chapters.len(), chapter_range);
+    let selected = &chapters[start_idx..end_idx];
+    let total = selected.len();
+    let mut rendered_chapters: Vec<(String, String)> = Vec::with_capacity(total);
+    for (idx, chapter) in selected.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        progress(idx, total);
+        let (ch_body, _) = send_legado_request_with_retry(
+            &book.source_url,
+            &chapter.url,
+            None,
+            1,
+            None,
+            policy,
+            Some(cancel),
+        )?;
+        let content_text = extract_readable_article_text(&ch_body);
+        let xhtml = render_chapter_xhtml(&chapter.title, &content_text);
+        rendered_chapters.push((chapter.title.clone(), xhtml));
+    }
+    progress(total, total);
+    let title = ranged_book_title(&book.name, start_idx, end_idx, is_partial);
+    package_chapters_to_epub(&title, &book.author, rendered_chapters, dir, cancel)
+}
+
+/// Fetch and parse a book's chapter list `(title, url)` from a Legado book source.
+pub fn fetch_legado_toc(
+    source: &LocalBookSource,
+    book: &inkread_core::booksource::SearchBook,
+    policy: &Policy,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<(String, String)>, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("cancelled".into());
+    }
+    let extra_headers = source.header.as_deref();
+    let (info_body, _) = send_legado_request_with_retry(
+        &source.book_source_url,
+        &book.book_url,
+        None,
+        1,
+        extra_headers,
+        policy,
+        cancel,
+    )?;
     let toc_body = if !source.rule_book_info.toc_url.trim().is_empty() {
         let toc_url = if info_body.trim_start().starts_with('{') {
             serde_json::from_str::<serde_json::Value>(&info_body)
@@ -1308,7 +1643,16 @@ pub fn download_legado_epub(
             eval_html_value(&info_body, &source.rule_book_info.toc_url)
         };
         if !toc_url.is_empty() && toc_url != book.book_url {
-            send_legado_request(&source.book_source_url, &toc_url, None, 1, policy)?.0
+            send_legado_request_with_retry(
+                &source.book_source_url,
+                &toc_url,
+                None,
+                1,
+                extra_headers,
+                policy,
+                cancel,
+            )?
+            .0
         } else {
             info_body
         }
@@ -1345,15 +1689,207 @@ pub fn download_legado_epub(
     if chapters.is_empty() {
         return Err("未解析到章节目录".into());
     }
-    let total = chapters.len().min(200);
-    let mut rendered_chapters: Vec<(String, String)> = Vec::with_capacity(total);
-    for (idx, (ch_title, ch_url)) in chapters.into_iter().take(total).enumerate() {
+    Ok(chapters)
+}
+
+/// Download chapters from a local Legado book source and package them into an EPUB file.
+pub fn download_legado_epub(
+    source: &LocalBookSource,
+    book: &inkread_core::booksource::SearchBook,
+    dir: &Path,
+    policy: &Policy,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(DownloadedEpub, usize), String> {
+    download_legado_epub_range(source, book, None, None, dir, policy, cancel, progress)
+}
+
+/// Read existing `(title, xhtml)` chapters from a stored-ZIP EPUB produced by
+/// [`package_chapters_to_epub`], preserving chapter order so incremental updates
+/// can append newly published chapters without re-downloading existing ones.
+pub fn read_stored_epub_chapters(epub_path: &Path) -> Result<Vec<(String, String)>, String> {
+    let bytes = fs::read(epub_path).map_err(|e| format!("读取本地 EPUB 失败: {e}"))?;
+    let mut pos = 0usize;
+    let mut ncx_titles: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut chapter_entries: Vec<(String, String)> = Vec::new();
+
+    while pos + 30 <= bytes.len() {
+        let sig = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+        if sig != 0x0403_4b50 {
+            break;
+        }
+        let method = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]);
+        let comp_size = u32::from_le_bytes([
+            bytes[pos + 18],
+            bytes[pos + 19],
+            bytes[pos + 20],
+            bytes[pos + 21],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
+        let name_start = pos + 30;
+        let data_start = name_start + name_len + extra_len;
+        let data_end = data_start.saturating_add(comp_size);
+        if data_end > bytes.len() {
+            return Err("本地 EPUB 结构不完整".into());
+        }
+        if method != 0 {
+            return Err("本地 EPUB 非未压缩格式，无法增量合并".into());
+        }
+        let name = std::str::from_utf8(&bytes[name_start..name_start + name_len])
+            .unwrap_or_default()
+            .to_string();
+        let data = &bytes[data_start..data_end];
+        if name == "OEBPS/toc.ncx" {
+            if let Ok(xml) = std::str::from_utf8(data) {
+                if let Ok(doc) = roxmltree::Document::parse(xml) {
+                    for node in doc.descendants().filter(|n| n.has_tag_name("navPoint")) {
+                        let title = node
+                            .descendants()
+                            .find(|n| n.has_tag_name("text"))
+                            .and_then(|n| n.text())
+                            .map(str::trim)
+                            .unwrap_or_default();
+                        let src = node
+                            .descendants()
+                            .find(|n| n.has_tag_name("content"))
+                            .and_then(|n| n.attribute("src"))
+                            .map(str::trim)
+                            .unwrap_or_default();
+                        if !title.is_empty() && !src.is_empty() {
+                            ncx_titles.insert(format!("OEBPS/{src}"), title.to_string());
+                        }
+                    }
+                }
+            }
+        } else if name.starts_with("OEBPS/ch") && name.ends_with(".xhtml") {
+            let xhtml = String::from_utf8_lossy(data).into_owned();
+            chapter_entries.push((name, xhtml));
+        }
+        pos = data_end;
+    }
+
+    if chapter_entries.is_empty() {
+        return Err("本地 EPUB 中未找到可合并的章节".into());
+    }
+    chapter_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::with_capacity(chapter_entries.len());
+    for (idx, (entry_name, xhtml)) in chapter_entries.into_iter().enumerate() {
+        let title = ncx_titles
+            .remove(&entry_name)
+            .or_else(|| {
+                roxmltree::Document::parse(&xhtml).ok().and_then(|doc| {
+                    doc.descendants()
+                        .find(|n| n.has_tag_name("h1") || n.has_tag_name("title"))
+                        .and_then(|n| n.text())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+            })
+            .unwrap_or_else(|| format!("第 {} 章", idx + 1));
+        out.push((title, xhtml));
+    }
+    Ok(out)
+}
+
+/// Download an optional 1-based inclusive chapter range from a Legado book source
+/// (reusing `prefetched_chapters` when already fetched for the range picker).
+pub fn download_legado_epub_range(
+    source: &LocalBookSource,
+    book: &inkread_core::booksource::SearchBook,
+    chapter_range: Option<(usize, usize)>,
+    prefetched_chapters: Option<Vec<(String, String)>>,
+    dir: &Path,
+    policy: &Policy,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(DownloadedEpub, usize), String> {
+    download_legado_epub_internal(
+        source,
+        book,
+        Vec::new(),
+        None,
+        chapter_range,
+        prefetched_chapters,
+        dir,
+        policy,
+        cancel,
+        progress,
+    )
+}
+
+/// Incrementally fetch chapters in `append_range` (1-based inclusive) from a Legado
+/// book source, append them after `existing_chapters`, and package the merged EPUB.
+/// `merged_start_chapter` is the 1-based start chapter of `existing_chapters` (usually 1).
+#[allow(clippy::too_many_arguments)]
+pub fn download_legado_epub_append(
+    source: &LocalBookSource,
+    book: &inkread_core::booksource::SearchBook,
+    existing_chapters: Vec<(String, String)>,
+    merged_start_chapter: usize,
+    append_range: (usize, usize),
+    prefetched_chapters: Option<Vec<(String, String)>>,
+    dir: &Path,
+    policy: &Policy,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(DownloadedEpub, usize), String> {
+    download_legado_epub_internal(
+        source,
+        book,
+        existing_chapters,
+        Some(merged_start_chapter),
+        Some(append_range),
+        prefetched_chapters,
+        dir,
+        policy,
+        cancel,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_legado_epub_internal(
+    source: &LocalBookSource,
+    book: &inkread_core::booksource::SearchBook,
+    existing_chapters: Vec<(String, String)>,
+    merged_start_chapter: Option<usize>,
+    chapter_range: Option<(usize, usize)>,
+    prefetched_chapters: Option<Vec<(String, String)>>,
+    dir: &Path,
+    policy: &Policy,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(DownloadedEpub, usize), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let extra_headers = source.header.as_deref();
+    let chapters = match prefetched_chapters {
+        Some(list) if !list.is_empty() => list,
+        _ => fetch_legado_toc(source, book, policy, Some(cancel))?,
+    };
+    let (start_idx, end_idx, is_partial) = resolve_chapter_slice(chapters.len(), chapter_range);
+    let selected = &chapters[start_idx..end_idx];
+    let total = selected.len();
+    let mut newly_rendered: Vec<(String, String)> = Vec::with_capacity(total);
+    for (idx, (ch_title, ch_url)) in selected.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
         progress(idx, total);
-        let (ch_body, _) = send_legado_request(&source.book_source_url, &ch_url, None, 1, policy)?;
-        let content_text = if ch_body.trim_start().starts_with('{') {
+        let (ch_body, _) = send_legado_request_with_retry(
+            &source.book_source_url,
+            ch_url,
+            None,
+            1,
+            extra_headers,
+            policy,
+            Some(cancel),
+        )?;
+        let mut content_text = if ch_body.trim_start().starts_with('{') {
             serde_json::from_str::<serde_json::Value>(&ch_body)
                 .ok()
                 .and_then(|v| {
@@ -1365,105 +1901,79 @@ pub fn download_legado_epub(
         } else {
             eval_html_value(&ch_body, &source.rule_content.content)
         };
-        let paragraphs: String = content_text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(|l| format!("<p>{}</p>", xml_escape(l)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let xhtml = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-             <!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.1//EN\" \"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd\">\n\
-             <html xmlns=\"http://www.w3.org/1999/xhtml\">\n\
-             <head><title>{}</title></head>\n\
-             <body><h1>{}</h1>\n{}\n</body></html>",
-            xml_escape(&ch_title),
-            xml_escape(&ch_title),
-            paragraphs
-        );
-        rendered_chapters.push((ch_title, xhtml));
+        if content_text.trim().is_empty() && !ch_body.trim_start().starts_with('{') {
+            content_text = extract_readable_article_text(&ch_body);
+        }
+        let xhtml = render_chapter_xhtml(ch_title, &content_text);
+        newly_rendered.push((ch_title.clone(), xhtml));
+        if idx == 2 && newly_rendered.iter().all(|(_, x)| !x.contains("<p>")) {
+            return Err("未能提取章节正文（书源正文规则可能已失效）".into());
+        }
     }
     progress(total, total);
+    let (effective_start_idx, effective_is_partial) = match merged_start_chapter {
+        Some(ms) => {
+            let s_idx = ms.saturating_sub(1);
+            (s_idx, s_idx > 0 || end_idx < chapters.len())
+        }
+        None => (start_idx, is_partial),
+    };
+    let mut all_rendered = existing_chapters;
+    all_rendered.extend(newly_rendered);
+    let title = ranged_book_title(&book.name, effective_start_idx, end_idx, effective_is_partial);
+    package_chapters_to_epub(&title, &book.author, all_rendered, dir, cancel)
+}
 
-    let container_xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-        <container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">\n\
-        <rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles>\n\
-        </container>";
-    let mut manifest = String::new();
-    let mut spine = String::new();
-    let mut nav_points = String::new();
-    for (i, (title, _)) in rendered_chapters.iter().enumerate() {
-        let id = format!("ch{:04}", i + 1);
-        let href = format!("{id}.xhtml");
-        manifest.push_str(&format!(
-            "<item id=\"{id}\" href=\"{href}\" media-type=\"application/xhtml+xml\"/>\n"
-        ));
-        spine.push_str(&format!("<itemref idref=\"{id}\"/>\n"));
-        nav_points.push_str(&format!(
-            "<navPoint id=\"nav-{}\" playOrder=\"{}\"><navLabel><text>{}</text></navLabel><content src=\"{href}\"/></navPoint>\n",
-            i + 1,
-            i + 1,
-            xml_escape(title)
-        ));
+/// Incrementally fetch chapters in `append_range` (1-based inclusive) directly from
+/// gateway TOC chapter URLs, append them after `existing_chapters`, and package the merged EPUB.
+#[allow(clippy::too_many_arguments)]
+pub fn download_direct_from_toc_chapters_append(
+    book: &inkread_core::booksource::SearchBook,
+    chapters: &[inkread_core::booksource::ChapterInfo],
+    existing_chapters: Vec<(String, String)>,
+    merged_start_chapter: usize,
+    append_range: (usize, usize),
+    dir: &Path,
+    policy: &Policy,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(DownloadedEpub, usize), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
     }
-    let opf = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-         <package xmlns=\"http://www.idpf.org/2007/opf\" unique-identifier=\"bookid\" version=\"2.0\">\n\
-         <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n\
-         <dc:title>{}</dc:title>\n\
-         <dc:creator>{}</dc:creator>\n\
-         <dc:language>zh</dc:language>\n\
-         <dc:identifier id=\"bookid\">moyue-booksource</dc:identifier>\n\
-         </metadata>\n\
-         <manifest>\n<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>\n{manifest}</manifest>\n\
-         <spine toc=\"ncx\">\n{spine}</spine>\n</package>",
-        xml_escape(&book.name),
-        xml_escape(&book.author)
-    );
-    let ncx = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-         <ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\">\n\
-         <head><meta name=\"dtb:uid\" content=\"moyue-booksource\"/></head>\n\
-         <docTitle><text>{}</text></docTitle>\n\
-         <navMap>\n{nav_points}</navMap>\n</ncx>",
-        xml_escape(&book.name)
-    );
-
-    let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(rendered_chapters.len() + 4);
-    owned_entries.push(("mimetype".into(), b"application/epub+zip".to_vec()));
-    owned_entries.push(("META-INF/container.xml".into(), container_xml.to_vec()));
-    owned_entries.push(("OEBPS/content.opf".into(), opf.into_bytes()));
-    owned_entries.push(("OEBPS/toc.ncx".into(), ncx.into_bytes()));
-    for (i, (_, xhtml)) in rendered_chapters.into_iter().enumerate() {
-        owned_entries.push((format!("OEBPS/ch{:04}.xhtml", i + 1), xhtml.into_bytes()));
+    if chapters.is_empty() {
+        return Err("章节目录为空".into());
     }
-    let refs: Vec<(&str, &[u8])> = owned_entries
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_slice()))
-        .collect();
-
-    let (part, mut file) = create_part(dir).map_err(|e| e.to_string())?;
-    let res = (|| -> Result<DownloadedEpub, String> {
-        write_stored_zip(&refs, &mut file).map_err(|e| e.to_string())?;
-        file.flush().map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        let bytes = file.metadata().map_err(|e| e.to_string())?.len();
-        file.rewind().map_err(|e| e.to_string())?;
-        let book_hash = partial_md5(&mut file).map_err(|e| e.to_string())?;
-        drop(file);
-        let stem = safe_name(&book.name, 120, "booksource-book");
-        let path = publish_epub(&part, dir, &stem, cancel).map_err(|e| e.to_string())?;
-        Ok(DownloadedEpub {
-            path,
-            book_hash,
-            bytes,
-        })
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&part);
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let (start_idx, end_idx, _) = resolve_chapter_slice(chapters.len(), Some(append_range));
+    let selected = &chapters[start_idx..end_idx];
+    let total = selected.len();
+    let mut newly_rendered: Vec<(String, String)> = Vec::with_capacity(total);
+    for (idx, chapter) in selected.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        progress(idx, total);
+        let (ch_body, _) = send_legado_request_with_retry(
+            &book.source_url,
+            &chapter.url,
+            None,
+            1,
+            None,
+            policy,
+            Some(cancel),
+        )?;
+        let content_text = extract_readable_article_text(&ch_body);
+        let xhtml = render_chapter_xhtml(&chapter.title, &content_text);
+        newly_rendered.push((chapter.title.clone(), xhtml));
     }
-    res.map(|ep| (ep, total))
+    progress(total, total);
+    let s_idx = merged_start_chapter.saturating_sub(1);
+    let is_partial = s_idx > 0 || end_idx < chapters.len();
+    let mut all_rendered = existing_chapters;
+    all_rendered.extend(newly_rendered);
+    let title = ranged_book_title(&book.name, s_idx, end_idx, is_partial);
+    package_chapters_to_epub(&title, &book.author, all_rendered, dir, cancel)
 }
 
 /// Payload delivered by the LAN QR BookSource import page.
@@ -2447,5 +2957,295 @@ mod tests {
                 "https://example.com/sources.json".into()
             ))
         );
+    }
+
+    #[test]
+    fn direct_download_supports_over_200_chapters_custom_headers_and_toc_fallback() {
+        let total_chapters = 205usize;
+        let mut toc_html = String::from("<html><body><ul id=\"toc\">");
+        for i in 1..=total_chapters {
+            toc_html.push_str(&format!("<li><a href=\"/ch/{i}\">第{i}章</a></li>"));
+        }
+        toc_html.push_str("</ul></body></html>");
+
+        let server = Server::start(move |req| {
+            if req.path == "/book/big" {
+                Reply::typed(200, "text/html; charset=utf-8", toc_html.as_bytes())
+            } else if req.path.starts_with("/ch/") {
+                assert_eq!(req.header("user-agent"), Some("CustomUA/1.0"));
+                assert_eq!(req.header("referer"), Some("https://ref.example"));
+                Reply::typed(
+                    200,
+                    "text/html; charset=utf-8",
+                    b"<html><body><nav>menu</nav><div id=\"content\"><p>chapter text line</p></div></body></html>",
+                )
+            } else if req.path == "/fallback/1" {
+                Reply::typed(
+                    200,
+                    "text/html; charset=utf-8",
+                    b"<html><body><nav>nav noise</nav><article><p>fallback body content paragraph</p></article></body></html>",
+                )
+            } else {
+                Reply::text(404, "not found")
+            }
+        });
+
+        let base = server
+            .url("/")
+            .to_string()
+            .trim_end_matches('/')
+            .to_string();
+        let src = LocalBookSource {
+            book_source_url: base.clone(),
+            book_source_name: "大书源".into(),
+            book_source_group: None,
+            enabled: true,
+            search_url: "/search?q={{key}}".into(),
+            header: Some(r#"{"User-Agent":"CustomUA/1.0","Referer":"https://ref.example"}"#.into()),
+            rule_search: LegadoSearchRule::default(),
+            rule_book_info: LegadoBookInfoRule::default(),
+            rule_toc: LegadoTocRule {
+                chapter_list: "id.toc@tag.li".into(),
+                chapter_name: "tag.a@text".into(),
+                chapter_url: "tag.a@href".into(),
+            },
+            rule_content: LegadoContentRule {
+                content: "id.content@html".into(),
+            },
+        };
+        let book = inkread_core::booksource::SearchBook {
+            source_book_key: "big_key".into(),
+            source_url: base.clone(),
+            source_name: "大书源".into(),
+            book_url: format!("{base}/book/big"),
+            name: "长篇测试".into(),
+            author: "作者".into(),
+            kind: None,
+            intro: None,
+            cover_url: None,
+            latest_chapter: None,
+            word_count: None,
+        };
+        let dir = testdir("direct-over-200");
+        let cancel = AtomicBool::new(false);
+        let mut last_progress = (0, 0);
+        let (ep, count) = download_legado_epub(
+            &src,
+            &book,
+            &dir,
+            &Policy::open(),
+            &cancel,
+            &mut |done, total| last_progress = (done, total),
+        )
+        .unwrap();
+        assert_eq!(count, total_chapters);
+        assert_eq!(last_progress, (total_chapters, total_chapters));
+        let epub_bytes = fs::read(&ep.path).unwrap();
+        assert!(epub_bytes.windows(9).any(|w| w == b"style.css"));
+
+        // Fallback direct download from TOC chapters
+        let fallback_chapters = vec![inkread_core::booksource::ChapterInfo {
+            index: 0,
+            title: "第一章".into(),
+            url: format!("{base}/fallback/1"),
+        }];
+        let (fb_ep, fb_count) = download_direct_from_toc_chapters(
+            &book,
+            &fallback_chapters,
+            &dir,
+            &Policy::open(),
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(fb_count, 1);
+        assert!(fb_ep.path.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_default_sources_parse_and_resolve_fragment_urls() {
+        let sources = builtin_default_sources();
+        assert_eq!(sources.len(), 18);
+        assert!(sources.iter().all(|s| s.enabled && !s.book_source_name.is_empty()));
+        assert_eq!(
+            resolve_source_url("http://source.example##", "/s.php?q=test")
+                .unwrap()
+                .to_string(),
+            "http://source.example/s.php?q=test"
+        );
+        assert_eq!(
+            resolve_source_url("https://source.example#tag", "?s=test")
+                .unwrap()
+                .to_string(),
+            "https://source.example/?s=test"
+        );
+    }
+
+    #[test]
+    fn eval_html_elements_matches_nested_div_index_like_dingdian() {
+        let html = r#"
+            <div class="neirong" id="neirong">
+                <div class="dizhi"><a>首页</a></div>
+                <div class="gongneng"><select></select></div>
+                <div class="baocuo_style"><a>报错</a></div>
+                <div id="txt">欢迎来到惊悚世界<br/>当前幸存者：36<br/>请找出伪人！</div>
+            </div>
+        "#;
+        let text = eval_html_value(html, "class.neirong@div.4@textNodes");
+        assert!(text.contains("欢迎来到惊悚世界"), "got: {text:?}");
+        assert!(text.contains("请找出伪人"), "got: {text:?}");
+
+        let fb = extract_readable_article_text(html);
+        assert!(fb.contains("欢迎来到惊悚世界"), "fallback got: {fb:?}");
+    }
+
+    #[test]
+    fn resolve_chapter_slice_and_ranged_title_handle_full_and_partial_ranges() {
+        assert_eq!(resolve_chapter_slice(0, None), (0, 0, false));
+        assert_eq!(resolve_chapter_slice(120, None), (0, 120, false));
+        assert_eq!(resolve_chapter_slice(120, Some((1, 120))), (0, 120, false));
+        assert_eq!(resolve_chapter_slice(120, Some((1, 50))), (0, 50, true));
+        assert_eq!(resolve_chapter_slice(120, Some((51, 100))), (50, 100, true));
+        // Inverted or out-of-bounds ranges clamp safely.
+        assert_eq!(resolve_chapter_slice(120, Some((0, 0))), (0, 1, true));
+        assert_eq!(resolve_chapter_slice(120, Some((80, 10))), (79, 80, true));
+        assert_eq!(resolve_chapter_slice(120, Some((100, 999))), (99, 120, true));
+
+        assert_eq!(ranged_book_title("测试书", 0, 120, false), "测试书");
+        assert_eq!(
+            ranged_book_title("测试书", 0, 50, true),
+            "测试书 (第1-50章)"
+        );
+        assert_eq!(
+            ranged_book_title("测试书", 50, 100, true),
+            "测试书 (第51-100章)"
+        );
+    }
+
+    #[test]
+    fn read_stored_epub_chapters_and_append_update_preserves_existing_chapters() {
+        let server = Server::start(|req| match req.path.as_str() {
+            "/book/u" => Reply::typed(
+                200,
+                "text/html; charset=utf-8",
+                r#"<html><body><ul id="toc">
+                    <li><a href="/u/1">第一章 起点</a></li>
+                    <li><a href="/u/2">第二章 发展</a></li>
+                    <li><a href="/u/3">第三章 转折</a></li>
+                    <li><a href="/u/4">第四章 结局</a></li>
+                </ul></body></html>"#
+                    .as_bytes(),
+            ),
+            "/u/1" => Reply::typed(
+                200,
+                "text/html",
+                "<html><body><div id=\"content\"><p>第1章内容</p></div></body></html>".as_bytes(),
+            ),
+            "/u/2" => Reply::typed(
+                200,
+                "text/html",
+                "<html><body><div id=\"content\"><p>第2章内容</p></div></body></html>".as_bytes(),
+            ),
+            "/u/3" => Reply::typed(
+                200,
+                "text/html",
+                "<html><body><div id=\"content\"><p>第3章新增</p></div></body></html>".as_bytes(),
+            ),
+            "/u/4" => Reply::typed(
+                200,
+                "text/html",
+                "<html><body><div id=\"content\"><p>第4章新增</p></div></body></html>".as_bytes(),
+            ),
+            _ => Reply::text(404, "not found"),
+        });
+
+        let base = server
+            .url("/")
+            .to_string()
+            .trim_end_matches('/')
+            .to_string();
+        let src = LocalBookSource {
+            book_source_url: base.clone(),
+            book_source_name: "更新测试源".into(),
+            book_source_group: None,
+            enabled: true,
+            search_url: "/s?q={{key}}".into(),
+            header: None,
+            rule_search: LegadoSearchRule::default(),
+            rule_book_info: LegadoBookInfoRule::default(),
+            rule_toc: LegadoTocRule {
+                chapter_list: "id.toc@tag.li".into(),
+                chapter_name: "tag.a@text".into(),
+                chapter_url: "tag.a@href".into(),
+            },
+            rule_content: LegadoContentRule {
+                content: "id.content@html".into(),
+            },
+        };
+        let book = inkread_core::booksource::SearchBook {
+            source_book_key: "u_key".into(),
+            source_url: base.clone(),
+            source_name: "更新测试源".into(),
+            book_url: format!("{base}/book/u"),
+            name: "追更小说".into(),
+            author: "作者".into(),
+            kind: None,
+            intro: None,
+            cover_url: None,
+            latest_chapter: None,
+            word_count: None,
+        };
+        let dir = testdir("append-update");
+        let cancel = AtomicBool::new(false);
+
+        let (ep1, count1) = download_legado_epub_range(
+            &src,
+            &book,
+            Some((1, 2)),
+            None,
+            &dir,
+            &Policy::open(),
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(count1, 2);
+        assert_eq!(server.hits("/u/1"), 1);
+        assert_eq!(server.hits("/u/2"), 1);
+        assert_eq!(server.hits("/u/3"), 0);
+
+        let existing = read_stored_epub_chapters(&ep1.path).unwrap();
+        assert_eq!(existing.len(), 2);
+        assert_eq!(existing[0].0, "第一章 起点");
+        assert_eq!(existing[1].0, "第二章 发展");
+
+        let (ep2, count2) = download_legado_epub_append(
+            &src,
+            &book,
+            existing,
+            1,
+            (3, 4),
+            None,
+            &dir,
+            &Policy::open(),
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(count2, 4);
+        assert_eq!(server.hits("/u/1"), 1);
+        assert_eq!(server.hits("/u/2"), 1);
+        assert_eq!(server.hits("/u/3"), 1);
+        assert_eq!(server.hits("/u/4"), 1);
+
+        let merged = read_stored_epub_chapters(&ep2.path).unwrap();
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].0, "第一章 起点");
+        assert_eq!(merged[2].0, "第三章 转折");
+        assert_eq!(merged[3].0, "第四章 结局");
+        assert!(merged[0].1.contains("第1章内容"));
+        assert!(merged[3].1.contains("第4章新增"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

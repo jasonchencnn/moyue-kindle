@@ -495,7 +495,7 @@ impl App {
         });
     }
 
-    fn start_zlibrary_download(&mut self, book: ZLibraryBook) {
+    pub(crate) fn start_zlibrary_download(&mut self, book: ZLibraryBook) {
         if self.zlibrary.download.is_some() {
             return;
         }
@@ -516,6 +516,7 @@ impl App {
         let running = cancel.clone();
         let key_worker = key.clone();
         let title_worker = title.clone();
+        let retry_book = book.clone();
         let started = self.net.spawn_zlibrary(move |tx| {
             let mut last_percent: Option<u64> = None;
             let mut last_sent = Instant::now();
@@ -557,6 +558,16 @@ impl App {
         });
         if started.is_ok() {
             self.zlibrary.message.clear();
+            self.downloads.start(
+                crate::downloader::DownloadChannel::ZLibrary,
+                key.clone(),
+                title,
+                Some(cancel.clone()),
+                Some(crate::downloader::RetryPayload::ZLibrary {
+                    book: retry_book,
+                }),
+            );
+            let _ = self.sync_download_status_bar(false);
             self.zlibrary.download = Some(DownloadJob {
                 token,
                 key,
@@ -569,9 +580,10 @@ impl App {
         }
     }
 
-    fn zlibrary_row(&self, book: &ZLibraryBook) -> ZLibraryRow {
+    fn zlibrary_row(&mut self, book: &ZLibraryBook) -> ZLibraryRow {
         let key = book.key();
         let active = self.zlibrary.download.as_ref().filter(|j| j.key == key);
+        let local_id = self.zlibrary_local_book_id(book);
         let (subtitle, button) = if let Some(job) = active {
             if job.admitting {
                 (tr(Msg::ZlibraryAdmitting).to_string(), None)
@@ -582,7 +594,7 @@ impl App {
                 };
                 (sub, Some(RowButton::Cancel))
             }
-        } else if self.zlibrary_local_book_id(book).is_some() {
+        } else if local_id.is_some() {
             (format_book_subtitle(book), Some(RowButton::Open))
         } else {
             let btn = self
@@ -597,10 +609,14 @@ impl App {
         } else {
             book.title.clone()
         };
+        let cover = local_id
+            .and_then(|id| self.lib.book(&id).cloned())
+            .and_then(|rec| self.covers.get(&self.lib, &rec));
         ZLibraryRow {
             title,
             subtitle,
             button,
+            cover,
         }
     }
 
@@ -682,12 +698,16 @@ impl App {
                 let per_page = self.zlibrary_page_size();
                 let local_pages = self.zlibrary.results.len().div_ceil(per_page).max(1);
                 self.zlibrary.local_page = self.zlibrary.local_page.min(local_pages - 1);
-                let rows: Vec<ZLibraryRow> = self
+                let visible: Vec<ZLibraryBook> = self
                     .zlibrary
                     .results
                     .iter()
                     .skip(self.zlibrary.local_page * per_page)
                     .take(per_page)
+                    .cloned()
+                    .collect();
+                let rows: Vec<ZLibraryRow> = visible
+                    .iter()
                     .map(|b| self.zlibrary_row(b))
                     .collect();
                 let page_label = format_page_label(
@@ -1078,7 +1098,7 @@ impl App {
     fn record_zlibrary_download(&mut self, key: String, title: String, saved: ZLibraryDownloaded) {
         let path = saved.path.clone();
         self.zlibrary.downloaded.insert(
-            key,
+            key.clone(),
             LocalDownload {
                 path: saved.path,
                 book_hash: saved.book_hash,
@@ -1089,6 +1109,9 @@ impl App {
             job.admitting = true;
             job.percent = Some(100);
         }
+        self.downloads
+            .set_admitting(crate::downloader::DownloadChannel::ZLibrary, &key);
+        let _ = self.sync_download_status_bar(false);
         self.admit_explicit_file(&path);
         if self.scan_task.is_none() {
             self.zlibrary.download = None;
@@ -1107,7 +1130,21 @@ impl App {
         if !finished {
             return Ok(());
         }
+        let key = self.zlibrary.download.as_ref().map(|j| j.key.clone());
         self.zlibrary.download = None;
+        if let Some(key) = key {
+            let book_id = self
+                .zlibrary
+                .downloaded
+                .get(&key)
+                .and_then(|d| self.lib.book(&d.book_hash).map(|r| r.id.clone()));
+            self.downloads.mark_completed(
+                crate::downloader::DownloadChannel::ZLibrary,
+                &key,
+                book_id,
+            );
+            let _ = self.sync_download_status_bar(false);
+        }
         if self.asleep.is_none()
             && self.ui.quick_panel_state().is_none()
             && matches!(self.screen, Screen::ZLibrary)
@@ -1323,6 +1360,15 @@ impl App {
                             job.percent = total
                                 .filter(|t| *t > 0)
                                 .map(|t| (bytes.saturating_mul(100) / t).min(100));
+                            self.downloads.update_progress(
+                                crate::downloader::DownloadChannel::ZLibrary,
+                                &key,
+                                crate::downloader::DownloadProgress::Bytes {
+                                    received: bytes,
+                                    total,
+                                },
+                            );
+                            let _ = self.sync_download_status_bar(true);
                             changed = true;
                         }
                     }
@@ -1341,19 +1387,43 @@ impl App {
                     if !matches_active {
                         continue;
                     }
+                    let was_cancelled = self
+                        .zlibrary
+                        .download
+                        .as_ref()
+                        .is_some_and(|j| j.cancel.load(Ordering::Relaxed));
                     changed = true;
                     match result {
                         Ok(saved) => self.record_zlibrary_download(key, title, saved),
                         Err(ZLibraryError::Unauthorized(_)) => {
                             self.zlibrary.download = None;
-                            self.transition_zlibrary_to_login(Some(
-                                tr(Msg::ZlibrarySessionExpired).to_string(),
-                            ));
+                            let msg = tr(Msg::ZlibrarySessionExpired).to_string();
+                            self.downloads.mark_failed(
+                                crate::downloader::DownloadChannel::ZLibrary,
+                                &key,
+                                msg.clone(),
+                            );
+                            let _ = self.sync_download_status_bar(false);
+                            self.transition_zlibrary_to_login(Some(msg));
                             full_refresh = true;
                         }
                         Err(err) => {
                             self.zlibrary.download = None;
-                            self.zlibrary.message = describe_error(&err);
+                            let msg = describe_error(&err);
+                            if was_cancelled {
+                                self.downloads.mark_cancelled(
+                                    crate::downloader::DownloadChannel::ZLibrary,
+                                    &key,
+                                );
+                            } else {
+                                self.downloads.mark_failed(
+                                    crate::downloader::DownloadChannel::ZLibrary,
+                                    &key,
+                                    msg.clone(),
+                                );
+                            }
+                            let _ = self.sync_download_status_bar(false);
+                            self.zlibrary.message = msg;
                         }
                     }
                 }

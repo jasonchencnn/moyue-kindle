@@ -219,7 +219,12 @@ fn parse_opf(opf: &str, base: &str) -> Result<Package> {
             .find(|(p, _)| p == prop)
             .map(|(_, v)| v.clone())
     };
-    let named_get = |key: &str| named.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    let named_get = |key: &str| {
+        named
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
+    };
 
     let m = &mut pkg.meta;
     // Title: the one refined as "main", else the first.
@@ -471,26 +476,62 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Read a ZIP entry by exact path first, then fall back to a case-insensitive
+/// lookup (ignoring leading `./` or `/`). Windows-packed and Chinese EPUBs
+/// frequently differ in filename casing between the OPF manifest and ZIP table.
+fn read_zip_ci(zip: &mut ZipArchive, href: &str) -> Option<Vec<u8>> {
+    if let Ok(data) = zip.read(href) {
+        return Some(data);
+    }
+    let norm = href.trim_start_matches("./").trim_start_matches('/');
+    if norm != href {
+        if let Ok(data) = zip.read(norm) {
+            return Some(data);
+        }
+    }
+    let matched = zip
+        .entries()
+        .iter()
+        .find(|e| {
+            e.name
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .eq_ignore_ascii_case(norm)
+        })
+        .cloned()?;
+    zip.read_entry(&matched).ok()
+}
+
 /// Cover lookup, in order of reliability:
 /// 1. EPUB 3 manifest item with `properties="cover-image"`;
 /// 2. EPUB 2 `<meta name="cover" content="item-id">` (some tools put the href there);
 /// 3. the guide's `type="cover"` page, then the first image it shows;
-/// 4. a manifest image whose id or href says "cover" (or Polish "okladka");
-/// 5. the first spine page if it is named like a cover page.
+/// 4. a manifest image whose id or href says "cover" (or Polish/Chinese variants);
+/// 5. the first spine page (inspecting its first embedded image even when the
+///    XHTML file has a generic name such as `Section0001.xhtml` or `part0000.html`);
+/// 6. the first suitable image in the manifest as a last resort.
 fn find_cover(zip: &mut ZipArchive, pkg: &Package) -> Option<Vec<u8>> {
     let mut candidates: Vec<String> = Vec::new();
-    if let Some((href, _, _)) = pkg
-        .items
-        .values()
-        .find(|(_, _, p)| p.split_whitespace().any(|p| p == "cover-image"))
-    {
+    if let Some((href, _, _)) = pkg.items.values().find(|(_, _, p)| {
+        p.split_whitespace()
+            .any(|p| p.eq_ignore_ascii_case("cover-image"))
+    }) {
         candidates.push(href.clone());
     }
     if let Some(c) = &pkg.meta_cover {
+        let c_lower = c.to_ascii_lowercase();
         if let Some((href, _, _)) = pkg.items.get(c) {
             candidates.push(href.clone());
-        } else if let Some((href, _, _)) =
-            pkg.items.values().find(|(h, _, _)| h.ends_with(c.as_str()))
+        } else if let Some((_, (href, _, _))) = pkg
+            .items
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(c))
+        {
+            candidates.push(href.clone());
+        } else if let Some((href, _, _)) = pkg
+            .items
+            .values()
+            .find(|(h, _, _)| h.to_ascii_lowercase().ends_with(&c_lower))
         {
             candidates.push(href.clone());
         }
@@ -503,20 +544,24 @@ fn find_cover(zip: &mut ZipArchive, pkg: &Package) -> Option<Vec<u8>> {
         .iter()
         .filter(|(id, (href, mt, _))| {
             let k = format!("{id} {href}").to_lowercase();
-            mt.starts_with("image/")
-                && (k.contains("cover") || k.contains("okladka") || k.contains("okładka"))
+            mt.to_ascii_lowercase().starts_with("image/")
+                && (k.contains("cover")
+                    || k.contains("okladka")
+                    || k.contains("okładka")
+                    || k.contains("封面")
+                    || k.contains("fengmian")
+                    || k.contains("titlepage"))
         })
         .collect();
     named.sort();
     candidates.extend(named.into_iter().map(|(_, (h, _, _))| h.clone()));
     if let Some((href, _, _)) = pkg.spine_first.as_ref().and_then(|id| pkg.items.get(id)) {
-        let k = href.to_lowercase();
-        if k.contains("cover") || k.contains("okladka") || k.contains("title") {
-            candidates.push(href.clone());
-        }
+        candidates.push(href.clone());
     }
     for href in candidates {
-        let Ok(data) = zip.read(&href) else { continue };
+        let Some(data) = read_zip_ci(zip, &href) else {
+            continue;
+        };
         if crate::cover::sniff_image(&data).is_some() {
             return Some(data);
         }
@@ -524,14 +569,38 @@ fn find_cover(zip: &mut ZipArchive, pkg: &Package) -> Option<Vec<u8>> {
         let page = String::from_utf8_lossy(&data);
         let dir = href.rfind('/').map(|i| &href[..i + 1]).unwrap_or("");
         if let Some(src) = first_image_src(&page) {
-            if let Ok(img) = zip.read(&resolve(dir, &src)) {
+            if let Some(img) = read_zip_ci(zip, &resolve(dir, &src)) {
                 if crate::cover::sniff_image(&img).is_some() {
                     return Some(img);
                 }
             }
         }
     }
-    None
+    // Last-resort fallback: pick the first decodable manifest image, preferring
+    // non-tiny images (>= 1 KiB) to skip spacer/icon graphics when a larger
+    // image exists.
+    let mut fallback_images: Vec<(&String, &String)> = pkg
+        .items
+        .iter()
+        .filter(|(_, (_, mt, _))| mt.to_ascii_lowercase().starts_with("image/"))
+        .map(|(id, (href, _, _))| (id, href))
+        .collect();
+    fallback_images.sort();
+    let mut small_fallback: Option<Vec<u8>> = None;
+    for (_, href) in fallback_images {
+        let Some(data) = read_zip_ci(zip, href) else {
+            continue;
+        };
+        if crate::cover::sniff_image(&data).is_some() {
+            if data.len() >= 1024 {
+                return Some(data);
+            }
+            if small_fallback.is_none() {
+                small_fallback = Some(data);
+            }
+        }
+    }
+    small_fallback
 }
 
 /// Finds the first `<img src>` or SVG `<image xlink:href>` in an XHTML page
@@ -623,10 +692,7 @@ pub fn extract_cbz(path: &Path, want_cover: bool) -> Result<Extracted> {
     if want_cover {
         if let Some(first) = images.first() {
             if let Ok(bytes) = zip.read_entry(first) {
-                if matches!(
-                    crate::cover::sniff_image(&bytes),
-                    Some(crate::cover::ImageKind::Jpeg | crate::cover::ImageKind::Png)
-                ) {
+                if crate::cover::sniff_image(&bytes).is_some() {
                     ex.cover = Some(bytes);
                 }
             }
@@ -793,5 +859,63 @@ mod tests {
         let ex = extract_cbz(&ltr_path, false).unwrap();
         assert_eq!(ex.meta.title, "Tintin");
         assert!(!ex.meta.manga_rtl);
+    }
+
+    #[test]
+    fn epub_cover_from_generic_spine_first_and_case_insensitive_path() {
+        let dir = crate::testdir("epub-cover-spine-ci");
+        let path = dir.join("book.epub");
+        let container = br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let opf = br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+            <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Generic Spine Cover</dc:title></metadata>
+            <manifest>
+                <item id="s1" href="Text/Section0001.xhtml" media-type="application/xhtml+xml"/>
+                <item id="img1" href="images/cover.jpg" media-type="image/jpeg"/>
+            </manifest>
+            <spine><itemref idref="s1"/></spine>
+        </package>"#;
+        let xhtml = br#"<html><body><div><img src="../images/cover.jpg"/></div></body></html>"#;
+        let jpg: Vec<u8> = [&[0xFF, 0xD8, 0xFF, 0xE0][..], &[0x11u8; 128]].concat();
+        std::fs::write(
+            &path,
+            crate::zip::testutil::build(&[
+                ("META-INF/container.xml", container, false),
+                ("OEBPS/content.opf", opf, false),
+                ("OEBPS/Text/Section0001.xhtml", xhtml, false),
+                ("OEBPS/Images/Cover.JPG", &jpg, false),
+            ]),
+        )
+        .unwrap();
+        let ex = extract(&path, true).unwrap();
+        assert_eq!(ex.cover.as_deref(), Some(&jpg[..]));
+    }
+
+    #[test]
+    fn epub_cover_falls_back_to_first_manifest_image() {
+        let dir = crate::testdir("epub-cover-manifest-fallback");
+        let path = dir.join("fallback.epub");
+        let container = br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let opf = br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+            <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Manifest Fallback</dc:title></metadata>
+            <manifest>
+                <item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="p1" href="art/img_001.png" media-type="image/png"/>
+            </manifest>
+            <spine><itemref idref="c1"/></spine>
+        </package>"#;
+        let xhtml = br#"<html><body><p>Plain text only</p></body></html>"#;
+        let png: Vec<u8> = [&b"\x89PNG\r\n\x1a\n"[..], &[0x22u8; 1200]].concat();
+        std::fs::write(
+            &path,
+            crate::zip::testutil::build(&[
+                ("META-INF/container.xml", container, false),
+                ("content.opf", opf, false),
+                ("ch1.xhtml", xhtml, false),
+                ("art/img_001.png", &png, false),
+            ]),
+        )
+        .unwrap();
+        let ex = extract(&path, true).unwrap();
+        assert_eq!(ex.cover.as_deref(), Some(&png[..]));
     }
 }

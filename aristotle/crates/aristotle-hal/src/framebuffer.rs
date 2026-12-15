@@ -1246,6 +1246,17 @@ impl Framebuffer {
         }
     }
 
+    /// The kernel framebuffer's rotation as it is now.
+    ///
+    /// Read this *before* [`Framebuffer::ensure_rotate`] forces the startup
+    /// rotation back: the drift it reports is the device's physical
+    /// orientation on the Kindles whose accelerometer moves `var.rotate`.
+    pub fn kernel_rotate(&self) -> io::Result<u32> {
+        let mut var = VarScreenInfo::default();
+        ioctl(&self.file, FBIOGET_VSCREENINFO, &mut var)?;
+        Ok(var.rotate)
+    }
+
     /// Verify the kernel framebuffer's `var.rotate` still matches `expected`
     /// (the startup rotation bound to the touchscreen digitizer). If the
     /// native Kindle accelerometer/powerd changed `var.rotate` (for example on

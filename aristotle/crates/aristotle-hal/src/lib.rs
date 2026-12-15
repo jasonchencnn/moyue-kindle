@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Hardware layer for Aristotle on the Kindle Paperwhite 4 and the Oasis 2.
 
+pub mod accelerometer;
 pub mod audio;
 pub mod bluetooth;
 pub mod display;

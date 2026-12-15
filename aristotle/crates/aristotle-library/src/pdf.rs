@@ -761,6 +761,78 @@ pub fn extract(path: &Path, want_cover: bool) -> Result<Extracted> {
 /// pure Rust (a static build without a C toolchain), so the largest image
 /// object of page one is returned as it is stored — a JPEG stream is handed
 /// back undecoded, a Flate one is re-wrapped as a PNG.
+fn find_largest_page_image(
+    pdf: &mut Pdf,
+    entries: &[(String, Obj)],
+    depth: u32,
+    best: &mut Option<(u64, u32)>,
+) {
+    if depth >= 4 {
+        return;
+    }
+    for (_, v) in entries {
+        let num = match v {
+            Obj::Ref(n, _) => *n,
+            _ => continue,
+        };
+        let Ok(Obj::Dict(d)) = pdf.resolve_ref(num, 1) else {
+            continue;
+        };
+        let is_subtype = |name: &str| {
+            d.iter()
+                .any(|(k, v)| k == "Subtype" && v == &Obj::Name(name.into()))
+        };
+        if is_subtype("Image") {
+            let n = |k: &str| d.iter().find(|(a, _)| a == k).and_then(|(_, v)| v.as_u64());
+            let area = n("Width")
+                .unwrap_or(0)
+                .saturating_mul(n("Height").unwrap_or(0));
+            if area > best.map_or(0, |(a, _)| a) {
+                *best = Some((area, num));
+            }
+        } else if is_subtype("Form") {
+            let Some(res_obj) = d.iter().find(|(k, _)| k == "Resources").map(|(_, v)| v.clone())
+            else {
+                continue;
+            };
+            let Some(res) = pdf.resolve(&res_obj) else {
+                continue;
+            };
+            let Some(xobj_ref) = res.get("XObject").cloned() else {
+                continue;
+            };
+            if let Some(Obj::Dict(nested)) = pdf.resolve(&xobj_ref) {
+                find_largest_page_image(pdf, &nested, depth + 1, best);
+            }
+        }
+    }
+}
+
+fn resolve_colorspace_channels(pdf: &mut Pdf, cs: &Obj) -> Option<usize> {
+    let resolved = pdf.resolve(cs)?;
+    match resolved {
+        Obj::Name(n) => match n.as_str() {
+            "DeviceGray" | "G" => Some(1),
+            "DeviceRGB" | "RGB" => Some(3),
+            _ => None,
+        },
+        Obj::Array(items) => {
+            if let Some(Obj::Name(kind)) = items.first() {
+                if kind == "ICCBased" {
+                    let profile = items.get(1).and_then(|o| pdf.resolve(o))?;
+                    return match profile.get("N").and_then(Obj::as_u64) {
+                        Some(1) => Some(1),
+                        Some(3) => Some(3),
+                        _ => None,
+                    };
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn first_page_image(pdf: &mut Pdf, trailer: &Obj) -> Option<Vec<u8>> {
     let root = pdf.resolve(trailer.get("Root")?)?;
     let mut page = pdf.resolve(root.get("Pages")?)?;
@@ -793,29 +865,10 @@ fn first_page_image(pdf: &mut Pdf, trailer: &Obj) -> Option<Vec<u8>> {
         return None;
     };
     let mut best: Option<(u64, u32)> = None;
-    for (_, v) in &entries {
-        let num = match v {
-            Obj::Ref(n, _) => *n,
-            _ => continue,
-        };
-        let Ok(Obj::Dict(d)) = pdf.resolve_ref(num, 1) else {
-            continue;
-        };
-        if d.iter()
-            .any(|(k, v)| k == "Subtype" && v == &Obj::Name("Image".into()))
-        {
-            let n = |k: &str| d.iter().find(|(a, _)| a == k).and_then(|(_, v)| v.as_u64());
-            let area = n("Width")
-                .unwrap_or(0)
-                .saturating_mul(n("Height").unwrap_or(0));
-            if area > best.map_or(0, |(a, _)| a) {
-                best = Some((area, num));
-            }
-        }
-    }
+    find_largest_page_image(pdf, &entries, 0, &mut best);
     let (area, num) = best?;
-    // A logo or a rule is not a cover; a 300 × 400 page image at 300 ppi is.
-    if !(100_000..=crate::cover::MAX_PIXELS).contains(&area) {
+    // A logo or a rule is not a cover; a 200 × 200+ page image is.
+    if !(40_000..=crate::cover::MAX_PIXELS).contains(&area) {
         return None;
     }
     let offset = pdf.stream_offset(num).ok()?;
@@ -834,15 +887,7 @@ fn first_page_image(pdf: &mut Pdf, trailer: &Obj) -> Option<Vec<u8>> {
         // the scale the thumbnail needs.
         "DCTDecode" | "DCT" if crate::cover::sniff_image(&raw).is_some() => Some(raw),
         "FlateDecode" | "Fl" => {
-            let color = match dict.get("ColorSpace") {
-                Some(Obj::Name(n)) => n.as_str(),
-                _ => return None,
-            };
-            let (colors, _bpc) = match color {
-                "DeviceGray" | "G" => (1, 8),
-                "DeviceRGB" | "RGB" => (3, 8),
-                _ => return None,
-            };
+            let colors = resolve_colorspace_channels(pdf, dict.get("ColorSpace")?)?;
             if dict.get("BitsPerComponent").and_then(Obj::as_u64) != Some(8) {
                 return None;
             }
@@ -1193,5 +1238,56 @@ mod tests {
         )
         .unwrap();
         assert!(extract(&p, true).unwrap().cover.is_none());
+    }
+
+    #[test]
+    fn form_xobject_and_iccbased_cover_images_are_extracted() {
+        let dir = crate::testdir("pdf-form-icc");
+
+        // 1. Page 1 wraps a JPEG cover inside a /Subtype /Form XObject.
+        let p_form = dir.join("form.pdf");
+        let jpeg: Vec<u8> = [&[0xFF, 0xD8, 0xFF, 0xE0][..], &[0x44u8; 256]].concat();
+        let mut img_obj = format!(
+            "<< /Type /XObject /Subtype /Image /Width 300 /Height 400 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+            jpeg.len()
+        )
+        .into_bytes();
+        img_obj.extend_from_slice(&jpeg);
+        img_obj.extend_from_slice(b"\nendstream");
+        let form_bytes = testutil::build(vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm0 4 0 R >> >> >>".to_vec(),
+            b"<< /Type /XObject /Subtype /Form /BBox [0 0 300 400] /Resources << /XObject << /Im0 5 0 R >> >> /Length 0 >>\nstream\n\nendstream".to_vec(),
+            img_obj,
+        ]);
+        std::fs::write(&p_form, form_bytes).unwrap();
+        assert_eq!(extract(&p_form, true).unwrap().cover.as_deref(), Some(&jpeg[..]));
+
+        // 2. 200x250 FlateDecode image with [/ICCBased 5 0 R] ColorSpace (area 50_000 >= 40_000).
+        let p_icc = dir.join("icc.pdf");
+        let (w, h) = (200u32, 250u32);
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&vec![128u8; (w * h * 3) as usize], 6);
+        let mut icc_img = format!(
+            "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace [/ICCBased 5 0 R] /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+            z.len()
+        )
+        .into_bytes();
+        icc_img.extend_from_slice(&z);
+        icc_img.extend_from_slice(b"\nendstream");
+        let icc_bytes = testutil::build(vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 4 0 R >> >> >>".to_vec(),
+            icc_img,
+            b"<< /N 3 /Length 0 >>\nstream\n\nendstream".to_vec(),
+        ]);
+        std::fs::write(&p_icc, icc_bytes).unwrap();
+        let cover = extract(&p_icc, true)
+            .unwrap()
+            .cover
+            .expect("200x250 ICCBased cover should be extracted");
+        let g = crate::cover::decode_gray(&cover, 200).unwrap();
+        assert_eq!((g.width, g.height), (w, h));
     }
 }

@@ -275,17 +275,23 @@ impl Sequencer {
     }
 }
 
-/// Software rotation step in quarter-turns clockwise (`0..=3`):
+/// Software rotation step in quarter-turns clockwise (`0..=3`) for a concrete
+/// orientation:
 /// - `0`: upright portrait (0°)
 /// - `1`: landscape right (90° CW)
 /// - `2`: upside-down portrait (180°)
 /// - `3`: landscape left (270° CW / 90° CCW)
-pub fn soft_rotate_for(o: aristotle_screen::Orientation) -> u8 {
+///
+/// [`aristotle_screen::Orientation::Auto`] has no fixed step: its rotation is
+/// the gravity reading (`aristotle_hal::accelerometer`), so callers keep the
+/// current step rather than snapping to portrait.
+pub fn soft_rotate_for(o: aristotle_screen::Orientation) -> Option<u8> {
     match o {
-        aristotle_screen::Orientation::Portrait | aristotle_screen::Orientation::Auto => 0,
-        aristotle_screen::Orientation::LandscapeRight => 1,
-        aristotle_screen::Orientation::PortraitInverted => 2,
-        aristotle_screen::Orientation::LandscapeLeft => 3,
+        aristotle_screen::Orientation::Portrait => Some(0),
+        aristotle_screen::Orientation::LandscapeRight => Some(1),
+        aristotle_screen::Orientation::PortraitInverted => Some(2),
+        aristotle_screen::Orientation::LandscapeLeft => Some(3),
+        aristotle_screen::Orientation::Auto => None,
     }
 }
 
@@ -499,6 +505,13 @@ impl Device {
     /// content is drawn the way the panel is, 2 when it is turned around.
     pub fn rotate(&self) -> u32 {
         self.fb.geometry().rotate
+    }
+
+    /// The kernel framebuffer's rotation as it is now, before
+    /// [`Device::enforce_fb_rotate`] resets it. A drift from [`Device::rotate`]
+    /// is the device's physical orientation on accelerometer Kindles.
+    pub fn kernel_rotate(&mut self) -> io::Result<u32> {
+        self.fb.kernel_rotate()
     }
 
     /// Force the kernel framebuffer's `var.rotate` back to the startup value
@@ -985,6 +998,15 @@ impl Panel {
         match self {
             Panel::Device(d) => d.rotate(),
             Panel::Memory(_) => 0,
+        }
+    }
+
+    /// See [`Device::kernel_rotate`]. A panel in memory never turns its
+    /// kernel and reports the startup rotation.
+    pub fn kernel_rotate(&mut self) -> io::Result<u32> {
+        match self {
+            Panel::Device(d) => d.kernel_rotate(),
+            Panel::Memory(_) => Ok(0),
         }
     }
 

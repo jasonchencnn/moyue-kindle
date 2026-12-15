@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Cloud BookSource shelf: default source selector, keyword search, download to
-//! local library, and add-source modal (QR JSON drag-and-drop or online URL).
+//! local library, incremental chapter updates, and add-source modal.
 //!
 //! Layout strictly mirrors [`super::library`]: status bar -> header -> channel
 //! segmented control -> controls/list -> pager -> bottom navigation bar.
@@ -48,9 +48,24 @@ pub mod action {
     pub const SUBMIT_SEARCH: ActionId = 12;
     pub const PREV: ActionId = 13;
     pub const NEXT: ActionId = 14;
+    pub const SOURCE_PICKER_PREV: ActionId = 15;
+    pub const SOURCE_PICKER_NEXT: ActionId = 16;
 
-    /// Pick default source `SELECT_SOURCE_BASE + i`.
-    pub const SELECT_SOURCE_BASE: ActionId = 100;
+    pub const CLOSE_DOWNLOAD_MODAL: ActionId = 17;
+    pub const CONFIRM_DOWNLOAD: ActionId = 18;
+    pub const MODE_ALL: ActionId = 19;
+    pub const MODE_LATEST: ActionId = 20;
+    pub const MODE_CUSTOM: ActionId = 21;
+    pub const FOCUS_START: ActionId = 22;
+    pub const FOCUS_END: ActionId = 23;
+    pub const KEY_BASE: ActionId = 40;
+    pub const KEY_BACKSPACE: ActionId = 50;
+    pub const KEY_CLEAR: ActionId = 51;
+
+    /// Toggle source enabled/disabled `TOGGLE_SOURCE_BASE + slot` (slot is page-local).
+    pub const TOGGLE_SOURCE_BASE: ActionId = 100;
+    /// Delete a local source `DELETE_SOURCE_BASE + i`.
+    pub const DELETE_SOURCE_BASE: ActionId = 200;
     pub const MAX_SOURCE_SLOTS: ActionId = 64;
 
     /// Each visible book row owns an independent range of slots.
@@ -58,12 +73,20 @@ pub mod action {
     pub const DOWNLOAD: ActionId = 72_000;
     pub const CANCEL: ActionId = DOWNLOAD + PAGE_ACTION_SLOTS;
     pub const OPEN: ActionId = CANCEL + PAGE_ACTION_SLOTS;
+    pub const UPDATE: ActionId = OPEN + PAGE_ACTION_SLOTS;
 
     /// Decode an action within `[base, base + PAGE_ACTION_SLOTS)`.
     pub fn slot(id: ActionId, base: ActionId) -> Option<usize> {
         id.checked_sub(base)
             .filter(|offset| *offset < PAGE_ACTION_SLOTS)
             .map(|offset| offset as usize)
+    }
+
+    /// Decode a numeric keypad digit (`0..=9`).
+    pub fn digit(id: ActionId) -> Option<u8> {
+        id.checked_sub(KEY_BASE)
+            .filter(|offset| *offset <= 9)
+            .map(|offset| offset as u8)
     }
 }
 
@@ -76,17 +99,21 @@ pub struct RowAction {
 }
 
 /// A search result book row.
+#[derive(Default)]
 pub struct Row {
     pub title: String,
+    pub source_name: String,
     pub subtitle: String,
     pub buttons: Vec<RowAction>,
+    pub cover: Option<crate::widgets::GrayImage>,
 }
 
-/// One selectable book source in the default-source picker.
+/// One book source entry in the source management modal.
 pub struct SourceChoice<'a> {
     pub name: &'a str,
     pub detail: &'a str,
-    pub selected: bool,
+    pub enabled: bool,
+    pub is_local: bool,
 }
 
 /// Result of routing an action into [`BookSourceTextInput`].
@@ -207,6 +234,7 @@ fn handle_keyboard_action(keyboard: &mut KeyboardState, id: ActionId) -> bool {
 }
 
 /// Add-source modal model (QR JSON drag-and-drop + online URL input).
+#[derive(Clone, Copy)]
 pub struct AddSourceModal<'a> {
     pub qr_url: Option<&'a str>,
     pub url_input: &'a BookSourceTextInput,
@@ -214,15 +242,53 @@ pub struct AddSourceModal<'a> {
     pub message: &'a str,
 }
 
+/// Download scope options in the simplified BookSource pre-download modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadMode {
+    All,
+    Latest,
+    Custom,
+}
+
+/// Active numeric input box when [`DownloadMode::Custom`] is selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeField {
+    Start,
+    End,
+}
+
+/// Pre-download chapter range picker modal model.
+#[derive(Clone, Copy)]
+pub struct DownloadRangeModal<'a> {
+    pub book_title: &'a str,
+    pub author: &'a str,
+    pub loading: bool,
+    pub error: Option<&'a str>,
+    pub total_chapters: usize,
+    pub latest_title: Option<&'a str>,
+    pub mode: DownloadMode,
+    pub active_field: RangeField,
+    pub start_input: &'a str,
+    pub end_input: &'a str,
+    /// Resolved 1-based inclusive start chapter.
+    pub start_chapter: usize,
+    /// Resolved 1-based inclusive end chapter.
+    pub end_chapter: usize,
+    pub start_title: Option<&'a str>,
+    pub end_title: Option<&'a str>,
+}
+
 /// Shelf inputs for Cloud BookSource.
 pub struct Shelf<'a> {
     pub status: StatusLine<'a>,
     pub local_count: usize,
     pub channels: ChannelVisibility,
-    pub default_source_name: &'a str,
+    pub enabled_source_count: usize,
     pub sources: &'a [SourceChoice<'a>],
     pub show_source_picker: bool,
+    pub source_picker_page: usize,
     pub add_source: Option<AddSourceModal<'a>>,
+    pub download_modal: Option<DownloadRangeModal<'a>>,
     pub query: &'a str,
     pub search_input: Option<&'a BookSourceTextInput>,
     pub rows: &'a [Row],
@@ -232,11 +298,20 @@ pub struct Shelf<'a> {
 }
 
 const CHANNEL_H: i32 = 76;
-const TOOLBAR_H: i32 = 70;
+const TOOLBAR_H: i32 = 66;
 const MESSAGE_H: i32 = 40;
-const PAGER_H: i32 = 64;
-const ROW_H: i32 = 104;
-const ROW_GAP: i32 = 6;
+const PAGER_H: i32 = 60;
+const ROW_H: i32 = 108;
+const ROW_GAP: i32 = 10;
+const ROW_BTN_W: i32 = 96;
+const ROW_BTN_H: i32 = 48;
+
+/// Number of book sources per page inside the source management modal.
+pub fn sources_per_page(size: Size, s: &Styles) -> usize {
+    let px = |v| s.density.px(v);
+    let avail = size.h - px(340);
+    (avail / px(78)).clamp(4, 8) as usize
+}
 
 /// Number of result rows that fit on this panel, matching `library.rs` vertical budget.
 pub fn rows_per_page(size: Size, s: &Styles) -> usize {
@@ -279,7 +354,7 @@ fn button_styled(
     } else if on_card {
         (PAPER, 1, INK)
     } else {
-        (CARD, 0, 0)
+        (CARD, 1, INK_3)
     };
     let mut node = Node::column(0)
         .flex(1)
@@ -291,6 +366,32 @@ fn button_styled(
     t.add(node, [padded])
 }
 
+fn fixed_row_btn(
+    t: &mut Tree,
+    s: &Styles,
+    label: &str,
+    id: ActionId,
+    active: bool,
+) -> NodeId {
+    let (gray, bg, bw, bc) = if active {
+        (PAPER, INK, 0, 0)
+    } else {
+        (INK, PAPER, 1, INK)
+    };
+    let text = line(t, label, s.font_xs().bold().gray(gray));
+    let centered = t.align(0.5, 0.5, text);
+    let card = t.add(
+        Node::column(0)
+            .cross(Cross::Stretch)
+            .bg(bg)
+            .border(bw, bc, 12)
+            .action(id)
+            .feedback(Feedback::Invert),
+        [centered],
+    );
+    t.fixed(Some(ROW_BTN_W), Some(ROW_BTN_H), Some(card))
+}
+
 fn pill_button(
     t: &mut Tree,
     s: &Styles,
@@ -300,20 +401,23 @@ fn pill_button(
 ) -> NodeId {
     let gray = if primary { PAPER } else { INK };
     let text = line(t, label, s.font_xs().bold().gray(gray));
-    let padded = t.pad(Insets::vh(14, 16), text);
+    let padded = t.pad(Insets::vh(0, 16), text);
+    let row = t.add(Node::row(0).cross(Cross::Center), [padded]);
     let (bg, bw, bc) = if primary {
         (INK, 0, 0)
     } else {
         (PAPER, 1, INK)
     };
-    let mut node = Node::column(0)
-        .cross(Cross::Center)
-        .bg(bg)
-        .border(bw, bc, 14);
+    let mut node = Node::new(Kind::Fixed {
+        w: None,
+        h: Some(48),
+    })
+    .bg(bg)
+    .border(bw, bc, 14);
     if let Some(id) = id {
         node = node.action(id).feedback(Feedback::Invert);
     }
-    t.add(node, [padded])
+    t.add(node, [row])
 }
 
 fn margins(t: &mut Tree, child: NodeId) -> NodeId {
@@ -387,7 +491,7 @@ impl Widget for InputBoxWidget {
 }
 
 fn input_box(t: &mut Tree, s: &Styles, input: &BookSourceTextInput, placeholder: &str) -> NodeId {
-    let height_px = s.density.px(64).max(34);
+    let height_px = s.density.px(56).max(34);
     let font_px = (s.density.px(26) as f32).max(14.0);
     t.add(
         Node::new(Kind::Custom(Box::new(InputBoxWidget {
@@ -404,31 +508,54 @@ fn input_box(t: &mut Tree, s: &Styles, input: &BookSourceTextInput, placeholder:
     )
 }
 
+fn source_badge(t: &mut Tree, s: &Styles, name: &str) -> NodeId {
+    let label = line(t, name, s.font_xs().gray(INK_2));
+    let padded = t.pad(Insets::vh(3, 10), label);
+    t.add(
+        Node::column(0)
+            .cross(Cross::Center)
+            .bg(PAPER)
+            .border(1, INK_3, 8),
+        [padded],
+    )
+}
+
 fn book_row(t: &mut Tree, s: &Styles, row: &Row, slot: ActionId) -> NodeId {
+    let cover = crate::widgets::Cover::new(&row.title, "", s.family).with_image(row.cover.clone());
+    let cover_node = t.custom(cover);
+    let cover_box = t.fixed(Some(64), Some(86), Some(cover_node));
     let title = line(t, &row.title, s.font_sm().bold().line_height(1.25));
+    let title_line = if row.source_name.trim().is_empty() {
+        title
+    } else {
+        let title_wrap = t.add(Node::column(0).flex(1), [title]);
+        let badge = source_badge(t, s, row.source_name.trim());
+        t.add(Node::row(8).cross(Cross::Center), [title_wrap, badge])
+    };
     let subtitle = line(
         t,
         &row.subtitle,
         s.font_xs().gray(INK_MID).line_height(1.25),
     );
     let title_area = t.add(
-        Node::column(2).flex(3).cross(Cross::Start),
-        [title, subtitle],
+        Node::column(6).flex(1).cross(Cross::Stretch),
+        [title_line, subtitle],
     );
-    let mut children = vec![title_area];
+    let mut children = vec![cover_box, title_area];
     for b in &row.buttons {
-        children.push(button_styled(
-            t,
-            s,
-            tr(b.label),
-            Some(b.base + slot),
-            b.active,
-            true,
-        ));
+        let label = if b.base == action::UPDATE {
+            zh_en("章节更新", "Update")
+        } else {
+            tr(b.label)
+        };
+        children.push(fixed_row_btn(t, s, label, b.base + slot, b.active));
     }
-    let inner = t.add(Node::row(8).cross(Cross::Center), children);
-    let padded = t.pad(Insets::new(8, 12, 8, 12), inner);
-    let card = t.add(Node::column(0).bg(CARD).border(0, 0, 12), [padded]);
+    let inner = t.add(Node::row(10).cross(Cross::Center), children);
+    let padded = t.pad(Insets::vh(10, 14), inner);
+    let card = t.add(
+        Node::column(0).bg(CARD).border(1, INK_3, 16),
+        [padded],
+    );
     t.fixed(None, Some(ROW_H), Some(card))
 }
 
@@ -452,45 +579,111 @@ impl Widget for Qr {
     }
 }
 
-fn attach_source_picker(t: &mut Tree, s: &Styles, sources: &[SourceChoice<'_>]) {
-    let title = t.label(
-        zh_en("选择默认书源", "Default Book Source"),
-        s.font_sm().bold(),
+fn attach_source_picker(
+    t: &mut Tree,
+    s: &Styles,
+    size: Size,
+    sources: &[SourceChoice<'_>],
+    page: usize,
+) {
+    let enabled_count = sources.iter().filter(|src| src.enabled).count();
+    let header_text = format!(
+        "{}（{}/{}）",
+        zh_en("书源管理", "Manage Book Sources"),
+        enabled_count,
+        sources.len()
     );
+    let title = t.label(&header_text, s.font_sm().bold());
     let mut items = vec![title];
+    let per_page = sources_per_page(size, s);
+    let total_pages = sources.len().div_ceil(per_page).max(1);
+    let page = page.min(total_pages - 1);
     if sources.is_empty() {
         items.push(t.label(
             zh_en("暂无书源，请先添加书源", "No sources yet. Add one first."),
             s.font_xs().gray(INK_2),
         ));
     } else {
-        for (i, src) in sources
+        for (slot, src) in sources
             .iter()
-            .take(action::MAX_SOURCE_SLOTS as usize)
+            .skip(page * per_page)
+            .take(per_page)
             .enumerate()
         {
-            let name = line(t, src.name, s.font_sm().bold().gray(INK));
+            let name = line(
+                t,
+                src.name,
+                s.font_sm()
+                    .bold()
+                    .gray(if src.enabled { INK } else { INK_2 }),
+            );
             let detail = line(t, src.detail, s.font_xs().gray(INK_2));
             let col = t.add(Node::column(2).flex(1).cross(Cross::Start), [name, detail]);
-            let mut row_children = vec![col];
-            if src.selected {
-                row_children.push(t.icon(Icon::Check, 28, INK));
+            let toggle_label = if src.enabled {
+                zh_en("已启用", "On")
+            } else {
+                zh_en("已停用", "Off")
+            };
+            let toggle_btn = fixed_row_btn(
+                t,
+                s,
+                toggle_label,
+                action::TOGGLE_SOURCE_BASE + slot as ActionId,
+                src.enabled,
+            );
+            let mut row_children = vec![col, toggle_btn];
+            if src.is_local {
+                let del_btn = fixed_row_btn(
+                    t,
+                    s,
+                    zh_en("删除", "Del"),
+                    action::DELETE_SOURCE_BASE + slot as ActionId,
+                    false,
+                );
+                row_children.push(del_btn);
             }
-            let row = t.add(Node::row(10).cross(Cross::Center), row_children);
-            let padded = t.pad(Insets::vh(10, 14), row);
+            let row = t.add(Node::row(8).cross(Cross::Center), row_children);
+            let padded = t.pad(Insets::vh(8, 12), row);
             let card = t.add(
-                Node::new(Kind::MinSize(Size::new(0, 68)))
-                    .bg(if src.selected { CARD } else { PAPER })
-                    .border(
-                        if src.selected { 2 } else { 1 },
-                        if src.selected { INK } else { INK_3 },
-                        12,
-                    )
-                    .action(action::SELECT_SOURCE_BASE + i as ActionId)
-                    .feedback(Feedback::Invert),
+                Node::new(Kind::MinSize(Size::new(0, 64)))
+                    .bg(if src.enabled { CARD } else { PAPER })
+                    .border(1, if src.enabled { INK } else { INK_3 }, 12),
                 [padded],
             );
             items.push(card);
+        }
+        if total_pages > 1 {
+            let mut pager = Vec::new();
+            if page > 0 {
+                pager.push(button_styled(
+                    t,
+                    s,
+                    tr(Msg::BooksourcePrevious),
+                    Some(action::SOURCE_PICKER_PREV),
+                    false,
+                    false,
+                ));
+            } else {
+                pager.push(t.spacer(1));
+            }
+            let page_label = tf!(Msg::LibraryPagerPageOf, page = page + 1, count = total_pages);
+            let page_node = line(t, &page_label, s.font_xs().gray(INK_2));
+            let page_centered = t.align(0.5, 0.5, page_node);
+            pager.push(t.add(Node::column(0).flex(2), [page_centered]));
+            if page + 1 < total_pages {
+                pager.push(button_styled(
+                    t,
+                    s,
+                    tr(Msg::BooksourceNext),
+                    Some(action::SOURCE_PICKER_NEXT),
+                    false,
+                    false,
+                ));
+            } else {
+                pager.push(t.spacer(1));
+            }
+            let pager_row = t.add(Node::row(8).cross(Cross::Center), pager);
+            items.push(t.fixed(None, Some(52), Some(pager_row)));
         }
     }
     let add_btn = button_styled(
@@ -509,14 +702,14 @@ fn attach_source_picker(t: &mut Tree, s: &Styles, sources: &[SourceChoice<'_>]) 
         true,
         false,
     );
-    let footer = t.add(Node::row(8).cross(Cross::Stretch), [add_btn, close_btn]);
-    let footer = t.fixed(None, Some(60), Some(footer));
+    let footer = t.add(Node::row(10).cross(Cross::Stretch), [add_btn, close_btn]);
+    let footer = t.fixed(None, Some(56), Some(footer));
     items.push(footer);
 
-    let contents = t.add(Node::column(8).cross(Cross::Stretch), items);
+    let contents = t.add(Node::column(10).cross(Cross::Stretch), items);
     let padded = t.pad(Insets::all(20), contents);
     let card = t.add(Node::column(0).bg(PAPER).border(2, INK, 16), [padded]);
-    let card = t.fixed(Some(560), None, Some(card));
+    let card = t.fixed(Some(580), None, Some(card));
     let center = t.align(0.5, 0.5, card);
     let scrim = t.add(
         Node::plain()
@@ -586,10 +779,10 @@ fn attach_add_source(t: &mut Tree, s: &Styles, size: Size, add: &AddSourceModal<
         false,
         false,
     );
-    let btn_row = t.add(Node::row(8).cross(Cross::Stretch), [import_btn, close_btn]);
-    children.push(t.fixed(None, Some(60), Some(btn_row)));
+    let btn_row = t.add(Node::row(10).cross(Cross::Stretch), [import_btn, close_btn]);
+    children.push(t.fixed(None, Some(56), Some(btn_row)));
 
-    let contents = t.add(Node::column(8).cross(Cross::Stretch), children);
+    let contents = t.add(Node::column(10).cross(Cross::Stretch), children);
     let padded = t.pad(Insets::all(18), contents);
     let card = t.add(Node::column(0).bg(PAPER).border(2, INK, 16), [padded]);
     let card = t.fixed(Some(580), None, Some(card));
@@ -615,6 +808,296 @@ fn attach_add_source(t: &mut Tree, s: &Styles, size: Size, add: &AddSourceModal<
     t.attach_overlay(overlay);
 }
 
+fn keypad_btn(t: &mut Tree, s: &Styles, label: &str, id: ActionId, muted: bool) -> NodeId {
+    let text = line(t, label, s.font_sm().bold().gray(if muted { INK_2 } else { INK }));
+    let centered = t.align(0.5, 0.5, text);
+    let bg = if muted { CARD } else { PAPER };
+    t.add(
+        Node::column(0)
+            .flex(1)
+            .bg(bg)
+            .border(1, INK_3, 10)
+            .action(id)
+            .feedback(Feedback::Invert),
+        [centered],
+    )
+}
+
+fn format_latest_chapter(total: usize, latest_title: Option<&str>) -> String {
+    match latest_title.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(name) if name.starts_with('第') && name.contains('章') => {
+            format!("最新章节：{name}")
+        }
+        Some(name) => format!("最新章节：第{total}章 {name}"),
+        None => format!("最新章节：第{total}章"),
+    }
+}
+
+fn inline_chapter_box(
+    t: &mut Tree,
+    s: &Styles,
+    value: &str,
+    placeholder: &str,
+    active: bool,
+    focused: bool,
+    id: ActionId,
+) -> NodeId {
+    let display = if value.is_empty() { placeholder } else { value };
+    let val_style = if value.is_empty() {
+        s.font_sm().gray(INK_3).line_height(1.1)
+    } else {
+        s.font_sm().bold().gray(INK).line_height(1.1)
+    };
+    let val_text = if active && focused {
+        format!("{display}|")
+    } else {
+        display.to_string()
+    };
+    let val_node = line(t, &val_text, val_style);
+    let centered = t.align(0.5, 0.5, val_node);
+    let (bg, bw, bc) = if active && focused {
+        (PAPER, 2, INK)
+    } else if active {
+        (PAPER, 1, INK)
+    } else {
+        (PAPER, 1, INK_3)
+    };
+    t.add(
+        Node::column(0)
+            .flex(1)
+            .bg(bg)
+            .border(bw, bc, 10)
+            .action(id)
+            .feedback(Feedback::Invert),
+        [centered],
+    )
+}
+
+fn attach_download_modal(t: &mut Tree, s: &Styles, _size: Size, dl: &DownloadRangeModal<'_>) {
+    let title = line(
+        t,
+        zh_en("下载章节", "Download Chapters"),
+        s.font_sm().bold(),
+    );
+    let book_line = if dl.author.trim().is_empty() {
+        dl.book_title.to_string()
+    } else {
+        format!("{} · {}", dl.book_title, dl.author.trim())
+    };
+    let book_node = line(t, &book_line, s.font_xs().gray(INK_2));
+    let mut items = vec![title, book_node];
+
+    if dl.loading {
+        let loading_node = t.label(
+            zh_en("正在获取章节目录，请稍候...", "Fetching chapter list..."),
+            s.font_xs().gray(INK_MID),
+        );
+        items.push(t.pad(Insets::vh(24, 0), loading_node));
+        let cancel_btn = button_styled(
+            t,
+            s,
+            tr(Msg::CommonCancel),
+            Some(action::CLOSE_DOWNLOAD_MODAL),
+            false,
+            false,
+        );
+        let busy_btn = button_styled(
+            t,
+            s,
+            zh_en("获取目录中...", "Loading TOC..."),
+            None,
+            true,
+            false,
+        );
+        let footer = t.add(Node::row(10).cross(Cross::Stretch), [cancel_btn, busy_btn]);
+        items.push(t.fixed(None, Some(52), Some(footer)));
+    } else if let Some(err) = dl.error {
+        let err_msg = format!(
+            "{}{}",
+            zh_en("目录获取失败：", "Failed to fetch TOC: "),
+            err
+        );
+        items.push(t.label(&err_msg, s.font_xs().gray(INK_2)));
+        let cancel_btn = button_styled(
+            t,
+            s,
+            tr(Msg::CommonCancel),
+            Some(action::CLOSE_DOWNLOAD_MODAL),
+            false,
+            false,
+        );
+        let fallback_btn = button_styled(
+            t,
+            s,
+            zh_en("下载", "Download"),
+            Some(action::CONFIRM_DOWNLOAD),
+            true,
+            false,
+        );
+        let footer = t.add(
+            Node::row(10).cross(Cross::Stretch),
+            [cancel_btn, fallback_btn],
+        );
+        items.push(t.fixed(None, Some(52), Some(footer)));
+    } else {
+        let total = dl.total_chapters.max(1);
+        let start = dl.start_chapter.clamp(1, total);
+        let end = dl.end_chapter.clamp(start, total);
+        let count = end - start + 1;
+        let is_custom = dl.mode == DownloadMode::Custom;
+
+        // a. Latest chapter banner
+        let latest_text = format_latest_chapter(total, dl.latest_title.or(dl.end_title));
+        let latest_node = line(t, &latest_text, s.font_xs().bold().gray(INK));
+        let latest_pad = t.pad(Insets::vh(10, 14), latest_node);
+        items.push(t.add(Node::column(0).bg(CARD).border(1, INK_3, 10), [latest_pad]));
+
+        // c1. 全部下载 / 最新章节下载
+        let opt_all = button_styled(
+            t,
+            s,
+            zh_en("全部下载", "Download All"),
+            Some(action::MODE_ALL),
+            dl.mode == DownloadMode::All,
+            false,
+        );
+        let opt_latest = button_styled(
+            t,
+            s,
+            zh_en("最新章节下载", "Latest Chapters"),
+            Some(action::MODE_LATEST),
+            dl.mode == DownloadMode::Latest,
+            false,
+        );
+        let mode_row = t.add(
+            Node::row(10).cross(Cross::Stretch),
+            [opt_all, opt_latest],
+        );
+        items.push(t.fixed(None, Some(50), Some(mode_row)));
+
+        // c2. 第 [方框] 章 —— 第 [方框] 章 (inline range input, always visible so modal height never jumps)
+        let total_str = total.to_string();
+        let pre_txt = line(t, "第", s.font_xs().bold().gray(INK));
+        let start_inner = inline_chapter_box(
+            t,
+            s,
+            dl.start_input,
+            "1",
+            is_custom,
+            dl.active_field == RangeField::Start,
+            action::FOCUS_START,
+        );
+        let start_fixed = t.fixed(None, Some(46), Some(start_inner));
+        let start_box = t.add(
+            Node::column(0).flex(1).cross(Cross::Stretch),
+            [start_fixed],
+        );
+        let mid_txt = line(t, "章 —— 第", s.font_xs().bold().gray(INK));
+        let end_inner = inline_chapter_box(
+            t,
+            s,
+            dl.end_input,
+            &total_str,
+            is_custom,
+            dl.active_field == RangeField::End,
+            action::FOCUS_END,
+        );
+        let end_fixed = t.fixed(None, Some(46), Some(end_inner));
+        let end_box = t.add(
+            Node::column(0).flex(1).cross(Cross::Stretch),
+            [end_fixed],
+        );
+        let suf_txt = line(t, "章", s.font_xs().bold().gray(INK));
+        let range_inner = t.add(
+            Node::row(8).cross(Cross::Center),
+            [pre_txt, start_box, mid_txt, end_box, suf_txt],
+        );
+        let range_pad = t.pad(Insets::vh(8, 12), range_inner);
+        let (r_bg, r_bw, r_bc) = if is_custom {
+            (CARD, 2, INK)
+        } else {
+            (CARD, 1, INK_3)
+        };
+        items.push(t.add(Node::column(0).bg(r_bg).border(r_bw, r_bc, 12), [range_pad]));
+
+        let summary_text = match dl.mode {
+            DownloadMode::All => format!("已选：全部下载（第 1 - {total} 章，共 {total} 章）"),
+            DownloadMode::Latest => format!("已选：最新章节下载（第 {start} - {end} 章，共 {count} 章）"),
+            DownloadMode::Custom => format!("已选：区间下载（第 {start} - {end} 章，共 {count} 章）"),
+        };
+        items.push(line(t, &summary_text, s.font_xs().gray(INK_MID)));
+
+        // Constant-height 4x3 numeric keypad (eliminates modal resize & e-ink ghosting)
+        let rows_spec: [[(&str, ActionId, bool); 3]; 4] = [
+            [
+                ("1", action::KEY_BASE + 1, false),
+                ("2", action::KEY_BASE + 2, false),
+                ("3", action::KEY_BASE + 3, false),
+            ],
+            [
+                ("4", action::KEY_BASE + 4, false),
+                ("5", action::KEY_BASE + 5, false),
+                ("6", action::KEY_BASE + 6, false),
+            ],
+            [
+                ("7", action::KEY_BASE + 7, false),
+                ("8", action::KEY_BASE + 8, false),
+                ("9", action::KEY_BASE + 9, false),
+            ],
+            [
+                (zh_en("清空", "Clear"), action::KEY_CLEAR, true),
+                ("0", action::KEY_BASE, false),
+                (zh_en("退格", "Del"), action::KEY_BACKSPACE, true),
+            ],
+        ];
+        let mut pad_rows = Vec::with_capacity(4);
+        for r in rows_spec {
+            let k0 = keypad_btn(t, s, r[0].0, r[0].1, r[0].2);
+            let k1 = keypad_btn(t, s, r[1].0, r[1].1, r[1].2);
+            let k2 = keypad_btn(t, s, r[2].0, r[2].1, r[2].2);
+            let row = t.add(Node::row(8).cross(Cross::Stretch), [k0, k1, k2]);
+            pad_rows.push(t.fixed(None, Some(44), Some(row)));
+        }
+        items.push(t.add(Node::column(6).cross(Cross::Stretch), pad_rows));
+
+        let cancel_btn = button_styled(
+            t,
+            s,
+            tr(Msg::CommonCancel),
+            Some(action::CLOSE_DOWNLOAD_MODAL),
+            false,
+            false,
+        );
+        let confirm_btn = button_styled(
+            t,
+            s,
+            zh_en("下载", "Download"),
+            Some(action::CONFIRM_DOWNLOAD),
+            true,
+            false,
+        );
+        let footer = t.add(
+            Node::row(10).cross(Cross::Stretch),
+            [cancel_btn, confirm_btn],
+        );
+        items.push(t.fixed(None, Some(52), Some(footer)));
+    }
+
+    let contents = t.add(Node::column(10).cross(Cross::Stretch), items);
+    let padded = t.pad(Insets::all(20), contents);
+    let card = t.add(Node::column(0).bg(PAPER).border(2, INK, 16), [padded]);
+    let card = t.fixed(Some(580), None, Some(card));
+    let center = t.align(0.5, 0.5, card);
+    let scrim = t.add(
+        Node::plain()
+            .bg(INK_MID)
+            .action(action::CLOSE_DOWNLOAD_MODAL),
+        [],
+    );
+    let overlay = t.add(Node::new(Kind::Stack), [scrim, center]);
+    t.attach_overlay(overlay);
+}
+
 /// Build the Cloud BookSource shelf strictly aligned with `library.rs` layout.
 pub fn build(s: &Styles, size: Size, shelf: &Shelf<'_>) -> Tree {
     let mut t = Tree::new();
@@ -637,7 +1120,7 @@ pub fn build(s: &Styles, size: Size, shelf: &Shelf<'_>) -> Tree {
     );
     let search_icon_btn = icon_button(&mut t, Icon::Search, 44, action::OPEN_SEARCH);
     let buttons = t.add(
-        Node::row(8).cross(Cross::Center),
+        Node::row(10).cross(Cross::Center),
         [add_btn, search_icon_btn],
     );
     let fill = t.spacer(1);
@@ -660,12 +1143,12 @@ pub fn build(s: &Styles, size: Size, shelf: &Shelf<'_>) -> Tree {
     let channels = t.fixed(None, Some(CHANNEL_H), Some(channels));
     let channels = t.pad(Insets::new(0, home_margin(), 16, home_margin()), channels);
 
-    // 4. Default source selector + Search bar row
-    let source_label = if shelf.default_source_name.trim().is_empty() {
-        zh_en("选择默认书源", "Select Source").to_string()
-    } else {
-        shelf.default_source_name.to_string()
-    };
+    // 4. Source manager button + Search bar row (uniform 54px height)
+    let source_label = format!(
+        "{} ({})",
+        zh_en("书源管理", "Sources"),
+        shelf.enabled_source_count
+    );
     let source_text = line(&mut t, &source_label, s.font_xs().bold().gray(INK));
     let source_text_col = t.add(Node::column(0).flex(1), [source_text]);
     let source_chevron = t.icon(Icon::ChevronDown, 22, INK);
@@ -673,16 +1156,18 @@ pub fn build(s: &Styles, size: Size, shelf: &Shelf<'_>) -> Tree {
         Node::row(8).cross(Cross::Center),
         [source_text_col, source_chevron],
     );
-    let source_padded = t.pad(Insets::vh(10, 14), source_row);
-    let source_btn = t.add(
+    let source_padded = t.pad(Insets::vh(0, 14), source_row);
+    let source_card = t.add(
         Node::column(0)
-            .flex(2)
+            .cross(Cross::Stretch)
             .bg(CARD)
             .border(1, INK_3, 12)
             .action(action::OPEN_SOURCE_PICKER)
             .feedback(Feedback::Invert),
         [source_padded],
     );
+    let source_fixed = t.fixed(None, Some(54), Some(source_card));
+    let source_btn = t.add(Node::column(0).flex(2).cross(Cross::Stretch), [source_fixed]);
 
     if let Some(search) = shelf.search_input {
         // Inline search keyboard mode
@@ -690,7 +1175,7 @@ pub fn build(s: &Styles, size: Size, shelf: &Shelf<'_>) -> Tree {
             &mut t,
             s,
             search,
-            zh_en("输入书名或作者搜索...", "Search title or author..."),
+            zh_en("全书源统一检索书名/作者...", "Search all enabled sources..."),
         );
         let search_wrap = t.add(Node::column(0).flex(3), [search_box]);
         let go_btn = pill_button(
@@ -737,12 +1222,12 @@ pub fn build(s: &Styles, size: Size, shelf: &Shelf<'_>) -> Tree {
         return t;
     }
 
-    // Browse mode: default source selector + tappable search trigger
-    let search_icon = t.icon(Icon::Search, 28, INK_2);
+    // Browse mode: source manager trigger + tappable search trigger (both 54px height)
+    let search_icon = t.icon(Icon::Search, 24, INK_2);
     let search_label = if shelf.query.trim().is_empty() {
         line(
             &mut t,
-            zh_en("搜索当前默认书源...", "Search default source..."),
+            zh_en("全书源统一检索书名/作者...", "Search all enabled sources..."),
             s.font_xs().gray(INK_3),
         )
     } else {
@@ -753,24 +1238,30 @@ pub fn build(s: &Styles, size: Size, shelf: &Shelf<'_>) -> Tree {
         Node::row(8).cross(Cross::Center),
         [search_icon, search_text_wrap],
     );
-    let search_padded = t.pad(Insets::vh(10, 14), search_inner);
-    let search_field = t.add(
+    let search_padded = t.pad(Insets::vh(0, 14), search_inner);
+    let search_card = t.add(
         Node::column(0)
-            .flex(3)
+            .cross(Cross::Stretch)
             .bg(PAPER)
             .border(1, INK, 12)
             .action(action::OPEN_SEARCH)
             .feedback(Feedback::Invert),
         [search_padded],
     );
+    let search_fixed = t.fixed(None, Some(54), Some(search_card));
+    let search_field = t.add(
+        Node::column(0).flex(3).cross(Cross::Stretch),
+        [search_fixed],
+    );
     let toolbar = t.add(
-        Node::row(8).cross(Cross::Center),
+        Node::row(10).cross(Cross::Center),
         [source_btn, search_field],
     );
     let toolbar = t.fixed(None, Some(TOOLBAR_H), Some(toolbar));
     let toolbar = t.pad(Insets::new(0, home_margin(), 8, home_margin()), toolbar);
 
     let message = line(&mut t, shelf.message, s.font_xs().gray(INK_MID));
+    let message = t.align(0.0, 0.5, message);
     let message = t.fixed(None, Some(MESSAGE_H), Some(message));
 
     let mut body = vec![message];
@@ -785,20 +1276,20 @@ pub fn build(s: &Styles, size: Size, shelf: &Shelf<'_>) -> Tree {
     }
     body.push(t.spacer(1));
 
-    // Pager (matching library.rs)
-    let mut pager = Vec::new();
-    if shelf.page > 0 {
-        pager.push(button_styled(
+    // Pager (uniform fixed-width buttons matching downloads.rs)
+    let left_pager = if shelf.page > 0 {
+        let btn = button_styled(
             &mut t,
             s,
             tr(Msg::BooksourcePrevious),
             Some(action::PREV),
             false,
             false,
-        ));
+        );
+        t.fixed(Some(128), Some(48), Some(btn))
     } else {
-        pager.push(t.spacer(1));
-    }
+        t.fixed(Some(128), Some(48), None)
+    };
     let page = tf!(
         Msg::LibraryPagerPageOf,
         page = shelf.page + 1,
@@ -806,20 +1297,24 @@ pub fn build(s: &Styles, size: Size, shelf: &Shelf<'_>) -> Tree {
     );
     let page = line(&mut t, &page, s.font_xs().gray(INK_2));
     let page_centered = t.align(0.5, 0.5, page);
-    pager.push(t.add(Node::column(0).flex(2), [page_centered]));
-    if shelf.page + 1 < shelf.pages {
-        pager.push(button_styled(
+    let page_mid = t.add(Node::column(0).flex(1), [page_centered]);
+    let right_pager = if shelf.page + 1 < shelf.pages {
+        let btn = button_styled(
             &mut t,
             s,
             tr(Msg::BooksourceNext),
             Some(action::NEXT),
             false,
             false,
-        ));
+        );
+        t.fixed(Some(128), Some(48), Some(btn))
     } else {
-        pager.push(t.spacer(1));
-    }
-    let pager_row = t.add(Node::row(8).cross(Cross::Center), pager);
+        t.fixed(Some(128), Some(48), None)
+    };
+    let pager_row = t.add(
+        Node::row(12).cross(Cross::Center),
+        [left_pager, page_mid, right_pager],
+    );
     body.push(t.fixed(None, Some(PAGER_H), Some(pager_row)));
 
     let body = t.add(Node::column(0).flex(1).cross(Cross::Stretch), body);
@@ -841,9 +1336,11 @@ pub fn build(s: &Styles, size: Size, shelf: &Shelf<'_>) -> Tree {
     t.set_root(root);
 
     if shelf.show_source_picker {
-        attach_source_picker(&mut t, s, shelf.sources);
+        attach_source_picker(&mut t, s, size, shelf.sources, shelf.source_picker_page);
     } else if let Some(add) = &shelf.add_source {
         attach_add_source(&mut t, s, size, add);
+    } else if let Some(dl) = &shelf.download_modal {
+        attach_download_modal(&mut t, s, size, dl);
     }
     t
 }
@@ -857,8 +1354,8 @@ mod tests {
 
     #[test]
     fn row_actions_do_not_overlap_shared_actions() {
-        let row_bases = [action::DOWNLOAD, action::CANCEL, action::OPEN];
-        let fixed_actions = [
+        let row_bases = [action::DOWNLOAD, action::CANCEL, action::OPEN, action::UPDATE];
+        let mut fixed_actions = vec![
             action::CHANNEL,
             action::LOCAL,
             action::READEST,
@@ -874,10 +1371,24 @@ mod tests {
             action::SUBMIT_SEARCH,
             action::PREV,
             action::NEXT,
+            action::SOURCE_PICKER_PREV,
+            action::SOURCE_PICKER_NEXT,
+            action::CLOSE_DOWNLOAD_MODAL,
+            action::CONFIRM_DOWNLOAD,
+            action::MODE_ALL,
+            action::MODE_LATEST,
+            action::MODE_CUSTOM,
+            action::FOCUS_START,
+            action::FOCUS_END,
+            action::KEY_BACKSPACE,
+            action::KEY_CLEAR,
             super::super::zlibrary::action::CHANNEL,
             crate::status::action::QUICK_PANEL,
         ];
-        let unique: std::collections::HashSet<_> = fixed_actions.into_iter().collect();
+        for d in 0..=9 {
+            fixed_actions.push(action::KEY_BASE + d);
+        }
+        let unique: std::collections::HashSet<_> = fixed_actions.iter().copied().collect();
         assert_eq!(unique.len(), fixed_actions.len());
 
         for (idx, &base) in row_bases.iter().enumerate() {
@@ -891,7 +1402,8 @@ mod tests {
                 }
             }
             for shared in fixed_actions
-                .into_iter()
+                .iter()
+                .copied()
                 .chain(nav::action::TAB..nav::action::TAB + Tab::ALL.len() as ActionId)
             {
                 assert_eq!(action::slot(shared, base), None);
@@ -918,24 +1430,48 @@ mod tests {
             let rows: Vec<_> = (0..count)
                 .map(|idx| Row {
                     title: format!("测试书名 {idx}"),
-                    subtitle: "作者 · 笔趣阁 · 最新章".into(),
-                    buttons: vec![RowAction {
-                        label: Msg::BooksourceDownload,
-                        base: action::DOWNLOAD,
-                        active: false,
-                    }],
+                    source_name: "笔趣阁".into(),
+                    subtitle: "作者 · 最新章".into(),
+                    buttons: if idx == 0 {
+                        vec![
+                            RowAction {
+                                label: Msg::BooksourceOpen,
+                                base: action::OPEN,
+                                active: true,
+                            },
+                            RowAction {
+                                label: Msg::BooksourceDownload,
+                                base: action::UPDATE,
+                                active: false,
+                            },
+                            RowAction {
+                                label: Msg::BooksourceDownload,
+                                base: action::DOWNLOAD,
+                                active: false,
+                            },
+                        ]
+                    } else {
+                        vec![RowAction {
+                            label: Msg::BooksourceDownload,
+                            base: action::DOWNLOAD,
+                            active: false,
+                        }]
+                    },
+                    cover: None,
                 })
                 .collect();
             let sources = vec![
                 SourceChoice {
                     name: "笔趣阁",
-                    detail: "小说 · 本地书源",
-                    selected: true,
+                    detail: "本地 · 小说",
+                    enabled: true,
+                    is_local: true,
                 },
                 SourceChoice {
                     name: "起点源",
-                    detail: "精选 · 本地书源",
-                    selected: false,
+                    detail: "云端 · 精选",
+                    enabled: false,
+                    is_local: false,
                 },
             ];
             let shelf = Shelf {
@@ -950,14 +1486,16 @@ mod tests {
                     weread: true,
                     jianguoyun: true,
                 },
-                default_source_name: "笔趣阁",
+                enabled_source_count: 1,
                 sources: &sources,
                 show_source_picker: false,
+                source_picker_page: 0,
                 add_source: None,
+                download_modal: None,
                 query: "三体",
                 search_input: None,
                 rows: &rows,
-                message: "共找到 3 本",
+                message: "共找到 3 本（来自 1 个书源）",
                 page: 0,
                 pages: 1,
             };
@@ -985,18 +1523,50 @@ mod tests {
             }
             assert_eq!(slots, (0..count).collect::<Vec<_>>());
 
-            // Verify source picker overlay blocks underlay
-            let picker_shelf = Shelf {
-                show_source_picker: true,
-                ..shelf
-            };
-            let mut picker_tree = build(&styles, size, &picker_shelf);
-            picker_tree.set_density(density);
-            picker_tree.layout(Rect::new(0, 0, w, h), &mut text);
-            assert!(matches!(
-                picker_tree.hit(crate::geom::Point { x: 2, y: h - 2 }),
-                Hit::Target(node) if picker_tree.node(node).action == Some(action::CLOSE_SOURCE_PICKER)
-            ));
+            // Verify All, Latest, and Custom modes fit cleanly without overflow
+            for mode in [DownloadMode::All, DownloadMode::Latest, DownloadMode::Custom] {
+                let dl_shelf = Shelf {
+                    download_modal: Some(DownloadRangeModal {
+                        book_title: "伪人指南",
+                        author: "作者甲",
+                        loading: false,
+                        error: None,
+                        total_chapters: 320,
+                        latest_title: Some("第320章 终局之战"),
+                        mode,
+                        active_field: RangeField::Start,
+                        start_input: "1",
+                        end_input: "100",
+                        start_chapter: 1,
+                        end_chapter: 100,
+                        start_title: Some("第一章 开始"),
+                        end_title: Some("第一百章 终章"),
+                    }),
+                    ..shelf
+                };
+                let mut dl_tree = build(&styles, size, &dl_shelf);
+                dl_tree.set_density(density);
+                dl_tree.layout(Rect::new(0, 0, w, h), &mut text);
+                for i in 0..dl_tree.len() {
+                    let node = NodeId(i as u32);
+                    if let Some(id) = dl_tree.node(node).action {
+                        let rect = dl_tree.rect(node);
+                        assert!(
+                            rect.w > 0
+                                && rect.h > 0
+                                && rect.x >= 0
+                                && rect.y >= 0
+                                && rect.right() <= w
+                                && rect.bottom() <= h,
+                            "download_modal {mode:?} {w}x{h} act={id}: {rect:?}"
+                        );
+                    }
+                }
+                assert!(matches!(
+                    dl_tree.hit(crate::geom::Point { x: 2, y: h - 2 }),
+                    Hit::Target(node) if dl_tree.node(node).action == Some(action::CLOSE_DOWNLOAD_MODAL)
+                ));
+            }
         }
     }
 
@@ -1037,43 +1607,70 @@ mod tests {
 
         let rows = vec![
             Row {
+                title: "伪人指南".into(),
+                source_name: "顶点小说".into(),
+                subtitle: "作者甲 · 已下载至第100章 · 最新第128章".into(),
+                buttons: vec![
+                    RowAction {
+                        label: Msg::BooksourceOpen,
+                        base: action::OPEN,
+                        active: true,
+                    },
+                    RowAction {
+                        label: Msg::BooksourceDownload,
+                        base: action::UPDATE,
+                        active: false,
+                    },
+                    RowAction {
+                        label: Msg::BooksourceDownload,
+                        base: action::DOWNLOAD,
+                        active: false,
+                    },
+                ],
+                cover: None,
+            },
+            Row {
                 title: "三体".into(),
-                subtitle: "刘慈欣 · 笔趣阁 · 第42章".into(),
-                buttons: vec![RowAction {
-                    label: Msg::BooksourceOpen,
-                    base: action::OPEN,
-                    active: true,
-                }],
+                source_name: "笔趣阁".into(),
+                subtitle: "刘慈欣 · 第42章".into(),
+                buttons: vec![
+                    RowAction {
+                        label: Msg::BooksourceOpen,
+                        base: action::OPEN,
+                        active: true,
+                    },
+                    RowAction {
+                        label: Msg::BooksourceDownload,
+                        base: action::UPDATE,
+                        active: false,
+                    },
+                ],
+                cover: None,
             },
             Row {
                 title: "流浪地球".into(),
-                subtitle: "刘慈欣 · 笔趣阁 · 全本".into(),
+                source_name: "起点中文".into(),
+                subtitle: "刘慈欣 · 全本".into(),
                 buttons: vec![RowAction {
                     label: Msg::BooksourceDownload,
                     base: action::DOWNLOAD,
                     active: false,
                 }],
-            },
-            Row {
-                title: "球状闪电".into(),
-                subtitle: "刘慈欣 · 笔趣阁 · 全本".into(),
-                buttons: vec![RowAction {
-                    label: Msg::BooksourceDownload,
-                    base: action::DOWNLOAD,
-                    active: false,
-                }],
+                cover: None,
             },
         ];
         let sources = vec![
             SourceChoice {
                 name: "笔趣阁",
-                detail: "小说 · https://biquge.example",
-                selected: true,
+                detail: "本地 · 小说",
+                enabled: true,
+                is_local: true,
             },
             SourceChoice {
                 name: "起点中文",
-                detail: "精选 · https://qidian.example",
-                selected: false,
+                detail: "云端 · 精选",
+                enabled: false,
+                is_local: false,
             },
         ];
         let status = StatusLine {
@@ -1100,37 +1697,62 @@ mod tests {
                 status,
                 local_count: 18,
                 channels,
-                default_source_name: "笔趣阁",
+                enabled_source_count: 1,
                 sources: &sources,
                 show_source_picker: false,
+                source_picker_page: 0,
                 add_source: None,
+                download_modal: None,
                 query: "三体",
                 search_input: None,
                 rows: &rows,
-                message: "共找到 3 本",
+                message: "共找到 3 本（来自 2 个书源）",
                 page: 0,
                 pages: 1,
             };
             shoot("booksource_main.png", &main_shelf);
 
-            let picker_shelf = Shelf {
-                show_source_picker: true,
-                ..main_shelf
-            };
-            shoot("booksource_source_picker.png", &picker_shelf);
-
-            let url_input = BookSourceTextInput::new("https://example.com/sources.json", false);
-            let add_shelf = Shelf {
-                show_source_picker: false,
-                add_source: Some(AddSourceModal {
-                    qr_url: Some("http://192.168.1.23:8089"),
-                    url_input: &url_input,
-                    busy: false,
-                    message: "",
+            let dl_all_shelf = Shelf {
+                download_modal: Some(DownloadRangeModal {
+                    book_title: "伪人指南",
+                    author: "作者甲",
+                    loading: false,
+                    error: None,
+                    total_chapters: 320,
+                    latest_title: Some("第320章 终局之战"),
+                    mode: DownloadMode::All,
+                    active_field: RangeField::Start,
+                    start_input: "1",
+                    end_input: "320",
+                    start_chapter: 1,
+                    end_chapter: 320,
+                    start_title: Some("第一章 欢迎来到惊悚世界"),
+                    end_title: Some("第320章 终局之战"),
                 }),
                 ..main_shelf
             };
-            shoot("booksource_add_source.png", &add_shelf);
+            shoot("booksource_download_modal.png", &dl_all_shelf);
+
+            let dl_custom_shelf = Shelf {
+                download_modal: Some(DownloadRangeModal {
+                    book_title: "伪人指南",
+                    author: "作者甲",
+                    loading: false,
+                    error: None,
+                    total_chapters: 320,
+                    latest_title: Some("第320章 终局之战"),
+                    mode: DownloadMode::Custom,
+                    active_field: RangeField::End,
+                    start_input: "51",
+                    end_input: "120",
+                    start_chapter: 51,
+                    end_chapter: 120,
+                    start_title: Some("第五十一章 迷雾"),
+                    end_title: Some("第一百二十章 决战"),
+                }),
+                ..main_shelf
+            };
+            shoot("booksource_download_modal_custom.png", &dl_custom_shelf);
         });
     }
 }

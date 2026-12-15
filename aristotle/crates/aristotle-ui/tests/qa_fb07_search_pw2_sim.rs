@@ -461,21 +461,25 @@ fn fb07_zlibrary_and_booksource_search_across_all_sizes() {
             title: "深入理解计算机系统（原书第3版）".to_string(),
             subtitle: "Randal E. Bryant · EPUB · 14.2 MB".to_string(),
             button: Some(RowButton::Download),
+            cover: None,
         },
         ZLibraryRow {
             title: "三体全集：地球往事三部曲".to_string(),
             subtitle: "刘慈欣 · EPUB · 4.8 MB".to_string(),
             button: Some(RowButton::Open),
+            cover: None,
         },
     ];
     let bs_rows = vec![BsRow {
         title: "凡人修仙传（精校全本）".to_string(),
-        subtitle: "忘语 · 连载中 · 笔趣阁".to_string(),
+        source_name: "笔趣阁".to_string(),
+        subtitle: "忘语 · 连载中".to_string(),
         buttons: vec![BsRowAction {
             label: aristotle_i18n::Msg::BooksourceOpen,
             base: bs_action::OPEN,
             active: true,
         }],
+        cover: None,
     }];
 
     for profile in PROFILES {
@@ -516,10 +520,12 @@ fn fb07_zlibrary_and_booksource_search_across_all_sizes() {
                 status,
                 local_count: 12,
                 channels: ChannelVisibility::readest_and_weread(true, true),
-                default_source_name: "笔趣阁示例源",
+                enabled_source_count: 1,
                 sources: &[],
                 show_source_picker: false,
+                source_picker_page: 0,
                 add_source: None,
+                download_modal: None,
                 query: "凡人",
                 search_input: Some(&bs_search),
                 rows: &bs_rows,

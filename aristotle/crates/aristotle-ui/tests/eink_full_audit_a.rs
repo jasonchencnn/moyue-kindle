@@ -439,6 +439,7 @@ fn audit_02_library() {
                             filter: Filter::All,
                         },
                         items: &cloud_items,
+                        layout: LibraryLayout::List,
                         ..shelf
                     };
                     let mut text = text_engine();
@@ -961,6 +962,7 @@ fn audit_06_cloud_channels() {
                 archive: false,
                 secret: false,
                 download: WereadDownloadState::NotDownloaded,
+                cover: None,
             },
             WereadBook {
                 id: "w2".into(),
@@ -971,6 +973,7 @@ fn audit_06_cloud_channels() {
                 archive: true,
                 secret: false,
                 download: WereadDownloadState::Downloaded,
+                cover: None,
             },
         ];
         let wr_view = WereadShelfView {
@@ -1028,6 +1031,7 @@ fn audit_06_cloud_channels() {
                 format: "EPUB".into(),
                 download: JianguoyunDownloadState::Downloaded,
                 reading: Some(JianguoyunReadingStatus::Reading { percent: 90 }),
+                cover: None,
             },
         ];
         let jgy_view = JianguoyunShelfView {
@@ -1063,82 +1067,94 @@ fn audit_06_cloud_channels() {
         let bs_sources = vec![
             SourceChoice {
                 name: "笔趣阁书源",
-                detail: "wap.biquge.tv · 已启用",
-                selected: true,
+                detail: "本地 · 小说",
+                enabled: true,
+                is_local: true,
             },
             SourceChoice {
                 name: "起点精选",
-                detail: "m.qidian.com · 已启用",
-                selected: false,
+                detail: "云端 · 精选",
+                enabled: false,
+                is_local: false,
             },
         ];
         let bs_rows = vec![
             BsRow {
                 title: "诡秘之主".into(),
+                source_name: "笔趣阁书源".into(),
                 subtitle: "爱潜水的乌贼 · 西方奇幻 · 已完结".into(),
                 buttons: vec![RowAction {
                     label: Msg::CloudDownload,
                     base: bs_action::DOWNLOAD,
                     active: true,
                 }],
+                cover: None,
             },
             BsRow {
                 title: "凡人修仙传".into(),
+                source_name: "起点精选".into(),
                 subtitle: "忘语 · 仙侠 · 已下载".into(),
                 buttons: vec![RowAction {
                     label: Msg::ZlibraryOpen,
                     base: bs_action::OPEN,
                     active: true,
                 }],
+                cover: None,
             },
         ];
-        with_booksource_channel(true, || {
-            with_zlibrary_channel(true, || {
-                let bs_shelf = BsShelf {
-                    status: dummy_status(),
-                    local_count: 18,
-                    channels: all_channels(),
-                    default_source_name: "笔趣阁书源",
-                    sources: &bs_sources,
-                    show_source_picker: false,
-                    add_source: None,
-                    query: "诡秘",
-                    search_input: None,
-                    rows: &bs_rows,
-                    message: "",
-                    page: 0,
-                    pages: 3,
-                };
-                let bs_tree = booksource_shelf::build(&styles, ko2_size(), &bs_shelf);
-                let (bs_tree, _) =
-                    render_and_audit("booksource_shelf", "06_booksource_shelf.png", bs_tree, true);
-                assert_tap_hits("booksource_shelf", &bs_tree, bs_action::OPEN_SOURCE_PICKER);
-                assert_tap_hits("booksource_shelf", &bs_tree, bs_action::ADD_SOURCE);
-                assert_tap_hits("booksource_shelf", &bs_tree, bs_action::DOWNLOAD);
+        with_moyue_channel(|| {
+            with_booksource_channel(true, || {
+                with_zlibrary_channel(true, || {
+                    let bs_shelf = BsShelf {
+                        status: dummy_status(),
+                        local_count: 18,
+                        channels: all_channels(),
+                        enabled_source_count: 1,
+                        sources: &bs_sources,
+                        show_source_picker: false,
+                        source_picker_page: 0,
+                        add_source: None,
+                        download_modal: None,
+                        query: "诡秘",
+                        search_input: None,
+                        rows: &bs_rows,
+                        message: "",
+                        page: 0,
+                        pages: 3,
+                    };
+                    let bs_tree = booksource_shelf::build(&styles, ko2_size(), &bs_shelf);
+                    let (bs_tree, _) =
+                        render_and_audit("booksource_shelf", "06_booksource_shelf.png", bs_tree, true);
+                    assert_tap_hits("booksource_shelf", &bs_tree, bs_action::OPEN_SOURCE_PICKER);
+                    assert_tap_hits("booksource_shelf", &bs_tree, bs_action::ADD_SOURCE);
+                    assert_tap_hits("booksource_shelf", &bs_tree, bs_action::DOWNLOAD);
+                });
             });
         });
 
         // 6i. Z-Library Login
         let zl_form = ZLibraryLoginForm::with_email("reader@zlibrary.sk");
-        with_booksource_channel(true, || {
-            with_zlibrary_channel(true, || {
-                let zl_login_tree = zlibrary::build_with_chrome(
-                    &styles,
-                    ko2_size(),
-                    &dummy_status(),
-                    &ZLibraryView::Login(&zl_form),
-                    Some(ZLibraryShelfChrome {
-                        local_count: 18,
-                        channels: all_channels(),
-                    }),
-                );
-                let (zl_login_tree, _) = render_and_audit(
-                    "zlibrary_login",
-                    "06_zlibrary_login.png",
-                    zl_login_tree,
-                    true,
-                );
-                assert_tap_hits("zlibrary_login", &zl_login_tree, zl_action::LOGIN);
+        with_moyue_channel(|| {
+            with_booksource_channel(true, || {
+                with_zlibrary_channel(true, || {
+                    let zl_login_tree = zlibrary::build_with_chrome(
+                        &styles,
+                        ko2_size(),
+                        &dummy_status(),
+                        &ZLibraryView::Login(&zl_form),
+                        Some(ZLibraryShelfChrome {
+                            local_count: 18,
+                            channels: all_channels(),
+                        }),
+                    );
+                    let (zl_login_tree, _) = render_and_audit(
+                        "zlibrary_login",
+                        "06_zlibrary_login.png",
+                        zl_login_tree,
+                        true,
+                    );
+                    assert_tap_hits("zlibrary_login", &zl_login_tree, zl_action::LOGIN);
+                });
             });
         });
 
@@ -1148,11 +1164,13 @@ fn audit_06_cloud_channels() {
                 title: "The Art of Computer Programming".into(),
                 subtitle: "Donald E. Knuth · EPUB · 14.2 MB".into(),
                 button: Some(ZlRowButton::Download),
+                cover: None,
             },
             ZLibraryRow {
                 title: "深入理解计算机系统".into(),
                 subtitle: "Randal E. Bryant · PDF · 28.5 MB".into(),
                 button: Some(ZlRowButton::Open),
+                cover: None,
             },
         ];
         let zl_browse = ZLibraryBrowse {
@@ -1169,26 +1187,28 @@ fn audit_06_cloud_channels() {
             can_prev: false,
             can_next: true,
         };
-        with_booksource_channel(true, || {
-            with_zlibrary_channel(true, || {
-                let zl_browse_tree = zlibrary::build_with_chrome(
-                    &styles,
-                    ko2_size(),
-                    &dummy_status(),
-                    &ZLibraryView::Browse(zl_browse),
-                    Some(ZLibraryShelfChrome {
-                        local_count: 18,
-                        channels: all_channels(),
-                    }),
-                );
-                let (zl_browse_tree, _) = render_and_audit(
-                    "zlibrary_browse",
-                    "06_zlibrary_browse.png",
-                    zl_browse_tree,
-                    true,
-                );
-                assert_tap_hits("zlibrary_browse", &zl_browse_tree, zl_action::NEXT_PAGE);
-                assert_tap_hits("zlibrary_browse", &zl_browse_tree, zl_action::DOWNLOAD);
+        with_moyue_channel(|| {
+            with_booksource_channel(true, || {
+                with_zlibrary_channel(true, || {
+                    let zl_browse_tree = zlibrary::build_with_chrome(
+                        &styles,
+                        ko2_size(),
+                        &dummy_status(),
+                        &ZLibraryView::Browse(zl_browse),
+                        Some(ZLibraryShelfChrome {
+                            local_count: 18,
+                            channels: all_channels(),
+                        }),
+                    );
+                    let (zl_browse_tree, _) = render_and_audit(
+                        "zlibrary_browse",
+                        "06_zlibrary_browse.png",
+                        zl_browse_tree,
+                        true,
+                    );
+                    assert_tap_hits("zlibrary_browse", &zl_browse_tree, zl_action::NEXT_PAGE);
+                    assert_tap_hits("zlibrary_browse", &zl_browse_tree, zl_action::DOWNLOAD);
+                });
             });
         });
 
@@ -1208,26 +1228,28 @@ fn audit_06_cloud_channels() {
             can_prev: false,
             can_next: true,
         };
-        with_booksource_channel(true, || {
-            with_zlibrary_channel(true, || {
-                let zl_search_tree = zlibrary::build_with_chrome(
-                    &styles,
-                    ko2_size(),
-                    &dummy_status(),
-                    &ZLibraryView::Browse(zl_search_browse),
-                    Some(ZLibraryShelfChrome {
-                        local_count: 18,
-                        channels: all_channels(),
-                    }),
-                );
-                let (zl_search_tree, _) = render_and_audit(
-                    "zlibrary_search",
-                    "06_zlibrary_search.png",
-                    zl_search_tree,
-                    true,
-                );
-                assert_tap_hits("zlibrary_search", &zl_search_tree, zl_action::SUBMIT_SEARCH);
-                assert_tap_hits("zlibrary_search", &zl_search_tree, zl_action::CLOSE_SEARCH);
+        with_moyue_channel(|| {
+            with_booksource_channel(true, || {
+                with_zlibrary_channel(true, || {
+                    let zl_search_tree = zlibrary::build_with_chrome(
+                        &styles,
+                        ko2_size(),
+                        &dummy_status(),
+                        &ZLibraryView::Browse(zl_search_browse),
+                        Some(ZLibraryShelfChrome {
+                            local_count: 18,
+                            channels: all_channels(),
+                        }),
+                    );
+                    let (zl_search_tree, _) = render_and_audit(
+                        "zlibrary_search",
+                        "06_zlibrary_search.png",
+                        zl_search_tree,
+                        true,
+                    );
+                    assert_tap_hits("zlibrary_search", &zl_search_tree, zl_action::SUBMIT_SEARCH);
+                    assert_tap_hits("zlibrary_search", &zl_search_tree, zl_action::CLOSE_SEARCH);
+                });
             });
         });
     });

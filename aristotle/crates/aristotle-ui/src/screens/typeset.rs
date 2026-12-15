@@ -335,6 +335,38 @@ pub mod action {
     pub const LETTER_SPACING_DOWN: ActionId = 845;
     /// Letter spacing stepper: increase by 0.05em.
     pub const LETTER_SPACING_UP: ActionId = 846;
+    /// Sub-menu tab selection base: `TAB_BASE + i` (0: 字体, 1: 间距, 2: 版式, 3: 辅助).
+    pub const TAB_BASE: ActionId = 4190;
+    /// Number of sub-menu tabs in the reflowable typeset sheet.
+    pub const TAB_COUNT: usize = 4;
+}
+
+/// Sub-menu tab selection base (`action::TAB_BASE + i`).
+pub const TAB_BASE: ActionId = action::TAB_BASE;
+/// Number of sub-menu tabs in the reflowable typeset sheet.
+pub const TAB_COUNT: usize = action::TAB_COUNT;
+
+static ACTIVE_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns the active sub-menu tab index (`0..TAB_COUNT`).
+pub fn active_tab() -> usize {
+    ACTIVE_TAB
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .min(TAB_COUNT - 1)
+}
+
+/// Sets the active sub-menu tab index (`0..TAB_COUNT`, clamped).
+pub fn set_active_tab(tab: usize) {
+    ACTIVE_TAB.store(tab.min(TAB_COUNT - 1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Maps a tab button `ActionId` to its tab index (`0..TAB_COUNT`), if any.
+pub fn tab_from_action(id: ActionId) -> Option<usize> {
+    if id >= TAB_BASE && id < TAB_BASE + TAB_COUNT as ActionId {
+        Some((id - TAB_BASE) as usize)
+    } else {
+        None
+    }
 }
 
 /// A font family option in the typography sheet.
@@ -918,26 +950,8 @@ const LABEL_MIN_PAD: i32 = 16;
 /// Room left for the rounding of the density scaling, in reference pixels.
 const BUDGET_SLACK: i32 = 4;
 
-/// The least width of a short chip (a stepper's button, an on/off switch),
-/// and the width of the value readout between two stepper buttons, in
-/// reference pixels.
-const SMALL_CHIP_W: i32 = 64;
-const STEP_VALUE_W: i32 = 132;
-
-/// Gap inside a stepper, between two chips of the same group, and between
-/// the weight presets group and its fine-tuning stepper, in reference pixels.
-const STEP_GAP: i32 = 8;
+/// Gap between two chips of the same group, in reference pixels.
 const CHIP_GAP: i32 = 10;
-const WEIGHT_GROUP_GAP: i32 = 24;
-
-/// Gaps of the sheet's header: between its title and the switch, between
-/// the switch and its buttons, and between the buttons themselves.
-const FINE_LABEL_GAP: i32 = 12;
-const HEADER_GAP: i32 = 16;
-
-/// Room the header keeps between its title and the rest of itself to show
-/// the title at all.
-const HEADER_MIN_GAP: i32 = 24;
 
 /// Measures text for the sheet.
 ///
@@ -1048,9 +1062,6 @@ fn chip_weights(
     )
 }
 
-/// Room kept inside a two-line font chip, in reference pixels.
-const FONT_CHIP_PADDING: i32 = 30;
-
 /// Gap between the two stacked lines of a compact row, in reference pixels.
 const STACK_GAP: i32 = 12;
 
@@ -1104,72 +1115,70 @@ fn chip_button(
     t.add(node, [center])
 }
 
-/// Builds a 2-line font selection button (font name + sample text).
-#[allow(clippy::too_many_arguments)]
-fn font_chip_button(
-    t: &mut Tree,
-    st: &Styles,
-    name: &str,
-    sample: &str,
-    sample_family: FamilyId,
-    action: ActionId,
-    active: bool,
-    height: i32,
-    flex: u16,
-) -> NodeId {
-    let (border_w, border_col, bg_col, fg_col, is_bold) = chip_style(active);
-
-    let name_style = if is_bold {
-        st.font_xs().bold().gray(fg_col)
-    } else {
-        st.font_xs().gray(fg_col)
+/// Builds the minimalist horizontal tab bar with a 3px active underline,
+/// 1px bottom hairline divider, and right-aligned `×` close button.
+fn build_tab_bar(t: &mut Tree, st: &Styles, active: usize, tab_bar_h: i32) -> (NodeId, NodeId) {
+    let tab_labels = match aristotle_i18n::language() {
+        lang if lang.starts_with("zh") => ["字体", "间距", "版式", "辅助"],
+        lang if lang.starts_with("pl") => ["Czcionki", "Odstępy", "Układ", "Więcej"],
+        _ => ["Fonts", "Spacing", "Layout", "More"],
     };
-    let name_node = t.label(name, name_style);
+    let active = active.min(TAB_COUNT - 1);
+    let inner_h = (tab_bar_h - 1).max(36);
+    let label_h = (inner_h - 3).max(32);
 
-    let mut sample_style = st.font_xs().gray(fg_col);
-    sample_style.family = sample_family;
-    let sample_node = t.label(sample, sample_style);
+    let mut row_children = Vec::with_capacity(TAB_COUNT + 2);
+    for (i, label) in tab_labels.iter().enumerate() {
+        let is_active = i == active;
+        let style = if is_active {
+            st.font_sm().bold().gray(INK)
+        } else {
+            st.font_sm().gray(INK_2)
+        };
+        let text = t.label(label, style);
+        let centered = t.align(0.5, 0.5, text);
+        let text_box = t.fixed(None, Some(label_h), Some(centered));
+        let bar_col = if is_active { INK } else { CARD };
+        let bar = t.add(
+            Node::new(Kind::Fixed {
+                w: None,
+                h: Some(3),
+            })
+            .bg(bar_col),
+            [],
+        );
+        let tab_col = t.add(
+            Node::column(0)
+                .cross(Cross::Stretch)
+                .flex(1)
+                .action(TAB_BASE + i as ActionId)
+                .feedback(Feedback::Invert),
+            [text_box, bar],
+        );
+        row_children.push(tab_col);
+    }
 
-    let col = t.add(
-        Node::column(6).cross(Cross::Center),
-        [name_node, sample_node],
-    );
-    let center = t.align(0.5, 0.5, col);
-    let pad = t.pad(Insets::vh(8, 12), center);
-
-    t.add(
+    let close_text = t.label("×", st.font_base().bold().gray(INK));
+    let close_center = t.align(0.5, 0.5, close_text);
+    let close_btn = t.add(
         Node::new(Kind::Fixed {
-            w: None,
-            h: Some(height),
+            w: Some(64),
+            h: Some(inner_h),
         })
-        .flex(flex.max(1))
-        .bg(bg_col)
-        .border(border_w, border_col, 16)
-        .action(action)
+        .action(action::COLLAPSE)
         .feedback(Feedback::Invert),
-        [pad],
-    )
+        [close_center],
+    );
+    row_children.push(close_btn);
+
+    let tabs_row = t.add(Node::row(0).cross(Cross::Center), row_children);
+    let divider = t.rule(1, INK_2);
+    let tab_bar = t.add(Node::column(0).cross(Cross::Stretch), [tabs_row, divider]);
+    (tab_bar, close_btn)
 }
 
-/// Builds a non-interactive read-only badge for settings locked by publisher fine typesetting.
-fn fine_locked_badge(t: &mut Tree, st: &Styles, height: i32) -> NodeId {
-    let text = t.label(tr(Msg::TypesetFineLocked), st.font_xs().gray(INK_2));
-    let center = t.align(0.5, 0.5, text);
-    let pad = t.pad(Insets::vh(0, 14), center);
-    t.add(
-        Node::new(Kind::Fixed {
-            w: None,
-            h: Some(height),
-        })
-        .flex(1)
-        .bg(PAPER)
-        .border(2, INK_2, 16),
-        [pad],
-    )
-}
-
-/// Builds a numeric stepper (`−  <value>  +`).
-fn numeric_stepper(
+/// Builds a minimalist inline numeric stepper (`−  value  +`) without heavy boxes.
+fn minimal_stepper(
     t: &mut Tree,
     st: &Styles,
     value_text: &str,
@@ -1178,38 +1187,228 @@ fn numeric_stepper(
     value_w: i32,
     height: i32,
 ) -> NodeId {
-    let step = |t: &mut Tree, label: &str, action: ActionId| {
-        let (border_w, border_col, bg_col, fg_col, _) = chip_style(false);
-        let text = t.label(label, st.font_xs().bold().gray(fg_col));
-        let center = t.align(0.5, 0.5, text);
+    let step_btn_w = 48;
+    let step_btn = |t: &mut Tree, label: &str, act: ActionId| {
+        let txt = t.label(label, st.font_sm().bold().gray(INK));
+        let center = t.align(0.5, 0.5, txt);
         t.add(
             Node::new(Kind::Fixed {
-                w: Some(SMALL_CHIP_W),
+                w: Some(step_btn_w),
                 h: Some(height),
             })
-            .bg(bg_col)
-            .border(border_w, border_col, 16)
-            .action(action)
+            .action(act)
             .feedback(Feedback::Invert),
             [center],
         )
     };
-    let number = t.label(value_text, st.font_xs().bold().gray(INK));
-    let number = t.align(0.5, 0.5, number);
-    let value = t.add(
+    let val = t.label(value_text, st.font_xs().bold().gray(INK));
+    let val_center = t.align(0.5, 0.5, val);
+    let val_box = t.fixed(Some(value_w), Some(height), Some(val_center));
+    let down = step_btn(t, "−", down_action);
+    let up = step_btn(t, "+", up_action);
+    let total_w = 2 * step_btn_w + value_w;
+    let row = t.add(Node::row(0).cross(Cross::Center), [down, val_box, up]);
+    t.add(
         Node::new(Kind::Fixed {
-            w: Some(value_w),
+            w: Some(total_w),
             h: Some(height),
         })
         .bg(PAPER)
-        .border(2, INK, 16),
-        [number],
-    );
-    let down = step(t, "−", down_action);
-    let up = step(t, "+", up_action);
-    let row = t.add(Node::row(STEP_GAP).cross(Cross::Center), [down, value, up]);
-    let total_w = 2 * SMALL_CHIP_W + value_w + 2 * STEP_GAP;
-    t.fixed(Some(total_w), Some(height), Some(row))
+        .border(1, INK_2, 10),
+        [row],
+    )
+}
+
+/// Builds a compact pill toggle switch using `on_action` / `off_action`.
+fn toggle_switch(
+    t: &mut Tree,
+    st: &Styles,
+    on: bool,
+    on_action: ActionId,
+    off_action: ActionId,
+    height: i32,
+) -> NodeId {
+    let pill_h = height.min(44);
+    let pill_w = 108;
+    let (bg, fg, label, act) = if on {
+        (INK, PAPER, format!("{} ●", tr(Msg::TypesetOn)), off_action)
+    } else {
+        (
+            PAPER,
+            INK_2,
+            format!("○ {}", tr(Msg::TypesetOff)),
+            on_action,
+        )
+    };
+    let txt = t.label(&label, st.font_xs().bold().gray(fg));
+    let center = t.align(0.5, 0.5, txt);
+    t.add(
+        Node::new(Kind::Fixed {
+            w: Some(pill_w),
+            h: Some(pill_h),
+        })
+        .bg(bg)
+        .border(2, INK, pill_h / 2)
+        .action(act)
+        .feedback(Feedback::Invert),
+        [center],
+    )
+}
+
+/// Builds lightweight segmented choices inside a single subtle 1px container.
+fn segmented_pills(
+    t: &mut Tree,
+    st: &Styles,
+    names: &[&str],
+    active_idx: usize,
+    base_action: ActionId,
+    weights: &[u16],
+    height: i32,
+) -> NodeId {
+    let inner_h = (height - 4).max(32);
+    let buttons: Vec<NodeId> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let active = i == active_idx;
+            let (bg, fg, style) = if active {
+                (INK, PAPER, st.font_xs().bold())
+            } else {
+                (PAPER, INK, st.font_xs())
+            };
+            let txt = t.label(name, style.gray(fg));
+            let center = t.align(0.5, 0.5, txt);
+            t.add(
+                Node::new(Kind::Fixed {
+                    w: None,
+                    h: Some(inner_h),
+                })
+                .flex(weights.get(i).copied().unwrap_or(1).max(1))
+                .bg(bg)
+                .border(0, bg, 8)
+                .action(base_action + i as ActionId)
+                .feedback(Feedback::Invert),
+                [center],
+            )
+        })
+        .collect();
+    let row = t.add(Node::row(4).cross(Cross::Center), buttons);
+    let pad = t.pad(Insets::vh(2, 2), row);
+    t.add(
+        Node::new(Kind::Fixed {
+            w: None,
+            h: Some(height),
+        })
+        .flex(1)
+        .bg(PAPER)
+        .border(1, INK_2, 10),
+        [pad],
+    )
+}
+
+/// Builds a compact 1-row font selector with inline `‹ 1/N ›` pagination.
+#[allow(clippy::too_many_arguments)]
+fn compact_font_row(
+    t: &mut Tree,
+    st: &Styles,
+    label_text: &str,
+    label_w: i32,
+    fonts: &[FontOption],
+    selected: usize,
+    page: usize,
+    per_page: usize,
+    localize: bool,
+    font_base_action: ActionId,
+    prev_action: ActionId,
+    next_action: ActionId,
+    height: i32,
+) -> NodeId {
+    let lbl = t.label(label_text, st.font_xs().gray(INK_2));
+    let lbl_align = t.align(0.0, 0.5, lbl);
+    let lbl_box = t.fixed(Some(label_w), Some(height), Some(lbl_align));
+
+    let per_page = per_page.max(1);
+    let total_pages = fonts.len().max(1).div_ceil(per_page);
+    let page = page.min(total_pages - 1);
+    let start = page * per_page;
+    let end = (start + per_page).min(fonts.len());
+    let multi = fonts.len() > per_page;
+    let has_prev = multi && page > 0;
+    let has_next = multi && end < fonts.len();
+
+    let mut strip_children = Vec::new();
+    if multi {
+        let fg = if has_prev { INK } else { INK_2 };
+        let prev_txt = t.label("‹", st.font_sm().bold().gray(fg));
+        let prev_center = t.align(0.5, 0.5, prev_txt);
+        let mut prev_node = Node::new(Kind::Fixed {
+            w: Some(40),
+            h: Some(height),
+        });
+        if has_prev {
+            prev_node = prev_node.action(prev_action).feedback(Feedback::Invert);
+        }
+        strip_children.push(t.add(prev_node, [prev_center]));
+    }
+
+    for (i, font) in fonts.iter().enumerate().skip(start).take(end - start) {
+        let active = i == selected;
+        let raw_name = if localize {
+            display_font_name(&font.name)
+        } else {
+            font.name.as_str()
+        };
+        let (bg, border_w, border_col, fg, style) = if active {
+            (INK, 0, INK, PAPER, st.font_xs().bold())
+        } else {
+            (PAPER, 1, INK_2, INK, st.font_xs())
+        };
+        let txt = t.label(raw_name, style.gray(fg));
+        let center = t.align(0.5, 0.5, txt);
+        let pad = t.pad(Insets::vh(0, 8), center);
+        strip_children.push(
+            t.add(
+                Node::new(Kind::Fixed {
+                    w: None,
+                    h: Some(height),
+                })
+                .flex(1)
+                .bg(bg)
+                .border(border_w, border_col, 10)
+                .action(font_base_action + i as ActionId)
+                .feedback(Feedback::Invert),
+                [pad],
+            ),
+        );
+    }
+
+    for _ in (end - start)..per_page {
+        strip_children.push(t.spacer(1));
+    }
+
+    if multi {
+        let pager = t.label(
+            &format!("{}/{}", page + 1, total_pages),
+            st.font_xs().gray(INK_2),
+        );
+        let pager_align = t.align(0.5, 0.5, pager);
+        strip_children.push(t.fixed(Some(44), Some(height), Some(pager_align)));
+
+        let fg = if has_next { INK } else { INK_2 };
+        let next_txt = t.label("›", st.font_sm().bold().gray(fg));
+        let next_center = t.align(0.5, 0.5, next_txt);
+        let mut next_node = Node::new(Kind::Fixed {
+            w: Some(40),
+            h: Some(height),
+        });
+        if has_next {
+            next_node = next_node.action(next_action).feedback(Feedback::Invert);
+        }
+        strip_children.push(t.add(next_node, [next_center]));
+    }
+
+    let strip = t.add(Node::row(8).cross(Cross::Center).flex(1), strip_children);
+    t.add(Node::row(12).cross(Cross::Center), [lbl_box, strip])
 }
 
 /// Builds the typeset screen tree according to `ReaderTypeset.dc.html`.
@@ -1274,16 +1473,6 @@ pub fn build_typeset_screen_for_size(
         } else {
             regular.max(needed + LABEL_MIN_PAD).min(content_width)
         }
-    };
-    // The width a chip needs for its label, and the width it would like to
-    // have: the text, and the text with room around it.
-    let chip_widths = |m: &mut Measure, label: &str, active: bool| -> (i32, i32) {
-        let mut style = st.font_xs();
-        if active {
-            style = style.bold();
-        }
-        let w = m.width(label, &style);
-        (w + CHIP_MIN_PAD, w + CHIP_GUTTER)
     };
 
     // 1. Top header (height 96, padding 0 88)
@@ -1373,1276 +1562,412 @@ pub fn build_typeset_screen_for_size(
         )
     };
 
-    // 3. Bottom sheet (排版设置)
-    // Sheet Header: "排版" (40px) + "收起" button (72px).
+    // 3. Bottom sheet (<= 1/3 screen height, 4 sub-menu tabs)
+    let reference_height = (size.h as f32 * 300.0 / dpi).round() as i32;
+    let max_sheet_h = (reference_height / 3).max(240);
+    let landscape = size.w > size.h;
+    let tight = compact || landscape || reference_height <= 1520;
 
-    let collapse_text = tr(Msg::TypesetCollapse);
-    let hb = spec.header_button_h;
-    let collapse_btn = chip_button(t, st, collapse_text, action::COLLAPSE, false, None, hb, 1);
-    let collapse_pad = t.pad(Insets::vh(0, 0), collapse_btn);
-    let collapse_w = 140.max((chip_widths(&mut m, collapse_text, false).1 * 6 + 4) / 5);
-    let collapse_fixed = t.fixed(Some(collapse_w), Some(hb), Some(collapse_pad));
+    let top_pad = if landscape {
+        6
+    } else if tight {
+        10
+    } else {
+        14
+    };
+    let bottom_pad = if landscape {
+        8
+    } else if tight {
+        12
+    } else {
+        16
+    };
+    let tab_bar_h = if landscape {
+        44
+    } else if tight {
+        54
+    } else {
+        58
+    };
+    let row_h = if landscape {
+        42
+    } else if tight {
+        50
+    } else {
+        58
+    };
+    let row_gap_px = if landscape {
+        6
+    } else if tight {
+        10
+    } else {
+        14
+    };
+    let stepper_value_w = if compact { 92 } else { 112 };
+    let col_gap = if compact { 16 } else { 28 };
+    let tab = active_tab();
 
-    let header_spacer = t.spacer(1);
-    let add_font_text = tr(Msg::ReaderFontAdd);
-    let add_font = chip_button(t, st, add_font_text, action::ADD_FONT, false, None, hb, 1);
-    let add_font_w = 240.max((chip_widths(&mut m, add_font_text, false).1 * 6 + 4) / 5);
-    let add_font = t.fixed(Some(add_font_w), Some(hb), Some(add_font));
-    // Fine typesetting shapes the whole book rather than one kind of text,
-    // so its switch sits in the header with the sheet's own buttons.
-    let fine_text = tr(Msg::TypesetFine);
-    let fine_label = t.label(fine_text, st.font_xs().gray(INK_2));
-    let fine_label_gap = t.gap(12, 1);
-    let fine_on_text = tr(Msg::TypesetOn);
-    let fine_off_text = tr(Msg::TypesetOff);
-    let fine_on_w = SMALL_CHIP_W.max(chip_widths(&mut m, fine_on_text, true).1);
-    let fine_off_w = SMALL_CHIP_W.max(chip_widths(&mut m, fine_off_text, false).1);
-    let fine_on = chip_button(
-        t,
-        st,
-        fine_on_text,
-        action::FINE_BASE,
-        v.fine_typesetting,
-        None,
-        hb,
-        1,
-    );
-    let fine_on = t.fixed(Some(fine_on_w), Some(hb), Some(fine_on));
-    let fine_chip_gap = t.gap(CHIP_GAP, 1);
-    let fine_off = chip_button(
-        t,
-        st,
-        fine_off_text,
-        action::FINE_BASE + 1,
-        !v.fine_typesetting,
-        None,
-        hb,
-        1,
-    );
-    let fine_off = t.fixed(Some(fine_off_w), Some(hb), Some(fine_off));
-    let header_gap = t.gap(16, 1);
-    let header_gap_2 = t.gap(16, 1);
-    // The header holds the sheet's title, the fine-typesetting switch and
-    // the two buttons. Its labels are measured before the tree is built: the
-    // title is the part that goes when they no longer share the line, so the
-    // controls keep their width on a narrow panel.
-    let title_style = st.font_base().bold();
-    let title_w = m.width(tr(Msg::TypesetTitle), &title_style);
-    let header_needs = title_w
-        + m.width(fine_text, &st.font_xs())
-        + fine_on_w
-        + fine_off_w
-        + add_font_w
-        + collapse_w
-        + FINE_LABEL_GAP
-        + CHIP_GAP
-        + 2 * HEADER_GAP;
-    let sheet_title = (header_needs + HEADER_MIN_GAP <= content_width)
-        .then(|| t.label(tr(Msg::TypesetTitle), title_style));
-    let mut header_children = Vec::new();
-    header_children.extend(sheet_title);
-    header_children.extend([
-        header_spacer,
-        fine_label,
-        fine_label_gap,
-        fine_on,
-        fine_chip_gap,
-        fine_off,
-        header_gap,
-        add_font,
-        header_gap_2,
-        collapse_fixed,
-    ]);
-    let sheet_header_row = t.add(Node::row(0).cross(Cross::Center), header_children);
-    // The space between two rows is measured in reference pixels like every
-    // other dimension of the sheet. A native-pixel gap would take a larger
-    // share of the height on a narrow panel, and the six-inch one has none to
-    // spare (VERT-101).
-    let compact_vert = compact
-        || size.w > size.h
-        || (size.h <= 1500 && !aristotle_i18n::language().starts_with("zh"));
-    let sheet_row_gap = if compact_vert {
-        spec.row_gap.min(8)
-    } else {
-        spec.row_gap
-    };
-    let row_h = if compact_vert {
-        spec.row_h.min(68)
-    } else {
-        spec.row_h
-    };
-    let font_card_h = if compact_vert {
-        spec.font_card_h.min(88)
-    } else {
-        spec.font_card_h
-    };
-    let font_header_h = if compact_vert {
-        spec.font_header_h.min(36)
-    } else {
-        spec.font_header_h
-    };
-    let row_gap = |t: &mut Tree| t.gap(1, sheet_row_gap);
+    let (tab_bar, collapse_btn) = build_tab_bar(t, st, tab, tab_bar_h);
 
-    // Helper: make row label (width 160px)
-    let make_label = |t: &mut Tree, text: &str, width: i32| {
-        let l = t.label(text, st.font_xs());
+    let make_row_label = |t: &mut Tree, text: &str, width: i32| {
+        let l = t.label(text, st.font_xs().gray(INK_2));
         let a = t.align(0.0, 0.5, l);
         t.fixed(Some(width), Some(row_h), Some(a))
     };
 
-    // A compact row label above its chips: one text line tall instead of
-    // the 72-pixel box a label beside the chips uses.
-    let make_stacked_label = |t: &mut Tree, text: &str| {
-        let l = t.label(text, st.font_xs());
-        let a = t.align(0.0, 0.5, l);
-        t.fixed(None, Some(font_header_h), Some(a))
-    };
-
-    let make_page_btn =
-        |t: &mut Tree, st: &Styles, label: &str, action: Option<ActionId>, height: i32| {
-            let fg = if action.is_some() { INK } else { INK_2 };
-            let border_col = if action.is_some() { INK } else { INK_2 };
-            let style = st.font_sm().bold().gray(fg);
-            let text = t.label(label, style);
-            let center = t.align(0.5, 0.5, text);
-            let mut node = Node::new(Kind::Fixed {
-                w: Some(56),
-                h: Some(height),
-            })
-            .bg(PAPER)
-            .border(2, border_col, 16);
-            if let Some(act) = action {
-                node = node.action(act).feedback(Feedback::Invert);
-            }
-            t.add(node, [center])
-        };
-
-    // Row 0: 方向 (横排 / 竖排) + 书内字体 (开 / 关). They share the top row
-    // when both fit, and stack on narrow panels so no label clips.
-    let writing_text = tr(Msg::TypesetWritingMode);
-    let writing_label_w = label_width(&mut m, writing_text, 0);
-    let writing_names = [tr(Msg::TypesetHorizontal), tr(Msg::TypesetVertical)];
-    let writing = writing_mode_index(v.writing_mode);
-    let (writing_hard, writing_pref) = chip_group_widths(&mut m, st, &writing_names, writing);
-
-    let embed_text = tr(Msg::TypesetEmbeddedFonts);
-    let embed_label_w = label_width(&mut m, embed_text, 0);
-    let embed_names = [tr(Msg::TypesetOn), tr(Msg::TypesetOff)];
-    let embed_idx = if v.embedded_fonts { 0 } else { 1 };
-    let (embed_hard, embed_pref) = chip_group_widths(&mut m, st, &embed_names, embed_idx);
-
-    let row0_gap = if compact { 8 } else { 28 };
-    let row0_label_gap = if compact { 6 } else { 10 };
-    let row0_chip_gap = if compact { 8 } else { CHIP_GAP };
-    let row0_avail = content_width - row0_gap;
-    let writing_min =
-        writing_label_w + row0_label_gap + writing_hard.iter().sum::<i32>() + row0_chip_gap;
-    let embed_min = embed_label_w + row0_label_gap + embed_hard.iter().sum::<i32>() + row0_chip_gap;
-    let (writing_col_w, embed_col_w, w_flex, e_flex) = if !compact {
-        let w = (row0_avail * 13) / 20;
-        (w, row0_avail - w, 13u16, 7u16)
-    } else if writing_min + embed_min <= row0_avail {
-        let extra = row0_avail - writing_min - embed_min;
-        let w = writing_min + (extra * 4) / 5;
-        let e = row0_avail - w;
-        (
-            w,
-            e,
-            w.clamp(1, u16::MAX as i32) as u16,
-            e.clamp(1, u16::MAX as i32) as u16,
-        )
-    } else {
-        let total = (writing_min + embed_min).max(1);
-        let w = ((row0_avail * writing_min) / total + 8)
-            .min(row0_avail - embed_min.min(row0_avail / 2));
-        let e = row0_avail - w;
-        (
-            w,
-            e,
-            w.clamp(1, u16::MAX as i32) as u16,
-            e.clamp(1, u16::MAX as i32) as u16,
-        )
-    };
-    let writing_share_free = writing_col_w - writing_label_w - row0_label_gap - row0_chip_gap;
-    let embed_share_free = embed_col_w - embed_label_w - row0_label_gap - row0_chip_gap;
-    let writing_fit = chip_weights(
-        &writing_hard,
-        &writing_pref,
-        writing_share_free,
-        2,
-        !compact,
-    )
-    .or_else(|| {
-        let hard_sum: i32 = writing_hard.iter().sum();
-        (hard_sum <= writing_share_free).then(|| {
-            writing_hard
-                .iter()
-                .map(|&w| w.clamp(1, u16::MAX as i32) as u16)
-                .collect()
-        })
-    });
-    let embed_fit =
-        chip_weights(&embed_hard, &embed_pref, embed_share_free, 2, !compact).or_else(|| {
-            let hard_sum: i32 = embed_hard.iter().sum();
-            (hard_sum <= embed_share_free).then(|| {
-                embed_hard
-                    .iter()
-                    .map(|&w| w.clamp(1, u16::MAX as i32) as u16)
-                    .collect()
-            })
-        });
-    let row0_one_line = writing_fit.is_some() && embed_fit.is_some();
-
-    let (writing_weights, embed_weights) = match (writing_fit, embed_fit) {
-        (Some(w), Some(e)) => (w, e),
-        _ => {
-            let w_free = content_width - writing_label_w - 20 - CHIP_GAP;
-            let e_free = content_width - embed_label_w - 20 - CHIP_GAP;
-            (
-                chip_weights(&writing_hard, &writing_pref, w_free, 2, !compact)
-                    .unwrap_or_else(|| vec![1; 2]),
-                chip_weights(&embed_hard, &embed_pref, e_free, 2, !compact)
-                    .unwrap_or_else(|| vec![1; 2]),
-            )
-        }
-    };
-    let writing_buttons: Vec<NodeId> = writing_names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            chip_button(
-                t,
-                st,
-                name,
-                action::WRITING_MODE_BASE + i as ActionId,
-                i == writing,
-                None,
-                row_h,
-                writing_weights[i],
-            )
-        })
-        .collect();
-    let writing_chips = t.add(Node::row(row0_chip_gap).flex(1), writing_buttons);
-
-    let embed_buttons: Vec<NodeId> = embed_names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            chip_button(
-                t,
-                st,
-                name,
-                action::EMBEDDED_FONTS_BASE + i as ActionId,
-                i == embed_idx,
-                None,
-                row_h,
-                embed_weights[i],
-            )
-        })
-        .collect();
-    let embed_chips = t.add(Node::row(row0_chip_gap).flex(1), embed_buttons);
-
-    let writing_row = if row0_one_line {
-        let w_label = make_label(t, writing_text, writing_label_w);
-        let e_label = make_label(t, embed_text, embed_label_w);
-        let col_w = t.add(
-            Node::row(row0_label_gap).cross(Cross::Center).flex(w_flex),
-            [w_label, writing_chips],
-        );
-        let col_e = t.add(
-            Node::row(row0_label_gap).cross(Cross::Center).flex(e_flex),
-            [e_label, embed_chips],
-        );
-        t.add(Node::row(row0_gap).cross(Cross::Center), [col_w, col_e])
-    } else {
-        let writing_stacked = chip_weights(
-            &writing_hard,
-            &writing_pref,
-            content_width - writing_label_w - 20 - CHIP_GAP,
-            2,
-            true,
-        )
-        .is_none();
-        let w_line = if writing_stacked {
-            let label = make_stacked_label(t, writing_text);
-            t.add(
-                Node::column(8).cross(Cross::Stretch),
-                [label, writing_chips],
-            )
-        } else {
-            let label = make_label(t, writing_text, writing_label_w);
-            t.add(Node::row(20).cross(Cross::Center), [label, writing_chips])
-        };
-        let embed_stacked = chip_weights(
-            &embed_hard,
-            &embed_pref,
-            content_width - embed_label_w - 20 - CHIP_GAP,
-            2,
-            true,
-        )
-        .is_none();
-        let e_line = if embed_stacked {
-            let label = make_stacked_label(t, embed_text);
-            t.add(Node::column(8).cross(Cross::Stretch), [label, embed_chips])
-        } else {
-            let label = make_label(t, embed_text, embed_label_w);
-            t.add(Node::row(20).cross(Cross::Center), [label, embed_chips])
-        };
-        t.add(
-            Node::column(STACK_GAP).cross(Cross::Stretch),
-            [w_line, e_line],
-        )
-    };
-
-    // 恢复 0.3.5 行为：即使开启精排和书内嵌字体，字体选择与行距等排版控件也始终开放给用户自由修改。
-    let _ = (v.fine_locks_fonts, v.fine_locks_spacing);
-    let fonts_locked_by_fine = false;
-    let spacing_locked_by_fine = false;
-
-    // The width the font chips need for their name and their sample.
-    let font_chip_widths = |m: &mut Measure,
-                            fonts: &[FontOption],
-                            sample: &str,
-                            selected: usize,
-                            start: usize,
-                            localize: bool|
-     -> (Vec<i32>, Vec<i32>) {
-        let mut hard = Vec::new();
-        let mut pref = Vec::new();
-        for (i, font) in fonts.iter().enumerate() {
-            let mut name_style = st.font_xs();
-            if start + i == selected {
-                name_style = name_style.bold();
-            }
-            let mut sample_style = st.font_xs();
-            sample_style.family = font.sample_font;
-            let shown_name = if localize {
-                display_font_name(&font.name)
-            } else {
-                &font.name
-            };
-            let w = m
-                .width(shown_name, &name_style)
-                .max(m.width(sample, &sample_style));
-            hard.push(w);
-            pref.push(w + FONT_CHIP_PADDING);
-        }
-        (hard, pref)
-    };
-
-    // Row 1: 中文字体 (full-width scrollable strip with left/right arrows when > 1 page,
-    // or "精排内置，不可修改" when locked by publisher embedded fonts).
-    let cjk_label_text = tr(Msg::MenuFontCjk);
-    let cjk_row = if fonts_locked_by_fine {
-        let label_w = label_width(&mut m, cjk_label_text, 160);
-        let label = make_label(t, cjk_label_text, label_w);
-        let badge = fine_locked_badge(t, st, 72);
-        t.add(Node::row(20).cross(Cross::Center), [label, badge])
-    } else {
-        let cjk_sample = tr(Msg::TypesetSampleCjk);
-        let total_pages = v.cjk_fonts.len().max(1).div_ceil(fonts_per_page);
-        let cjk_page = v.cjk_page.min(total_pages - 1);
-        let cjk_start = cjk_page * fonts_per_page;
-        let cjk_end = (cjk_start + fonts_per_page).min(v.cjk_fonts.len());
-        let shown_cjk = cjk_end.saturating_sub(cjk_start);
-        let cjk_multi = v.cjk_fonts.len() > fonts_per_page;
-        let cjk_has_prev = cjk_multi && cjk_page > 0;
-        let cjk_has_next = cjk_multi && cjk_end < v.cjk_fonts.len();
-        let (cjk_hard, cjk_pref) = font_chip_widths(
-            &mut m,
-            &v.cjk_fonts[cjk_start.min(v.cjk_fonts.len())..cjk_end.min(v.cjk_fonts.len())],
-            cjk_sample,
-            v.selected_cjk_font,
-            cjk_start,
-            true,
-        );
-        let arrow_w = if cjk_multi { 2 * 56 } else { 0 };
-        let gaps = 14 * (fonts_per_page as i32 + if cjk_multi { 2 } else { 0 } - 1);
-        let free = (content_width - arrow_w - gaps).max(1);
-        let cjk_weights = chip_weights(&cjk_hard, &cjk_pref, free, fonts_per_page as i32, true)
-            .unwrap_or_else(|| vec![1; shown_cjk]);
-        let mut cjk_row_children = Vec::new();
-        if cjk_multi {
-            cjk_row_children.push(make_page_btn(
-                t,
-                st,
-                "‹",
-                cjk_has_prev.then_some(action::PREV_CJK_PAGE),
-                font_card_h,
-            ));
-        }
-        for (slot, (i, font)) in v
-            .cjk_fonts
-            .iter()
-            .enumerate()
-            .skip(cjk_start)
-            .take(shown_cjk)
-            .enumerate()
-        {
-            let active = i == v.selected_cjk_font;
-            cjk_row_children.push(font_chip_button(
-                t,
-                st,
-                display_font_name(&font.name),
-                cjk_sample,
-                font.sample_font,
-                action::CJK_FONT_BASE + i as ActionId,
-                active,
-                font_card_h,
-                cjk_weights[slot],
-            ));
-        }
-        for _ in shown_cjk..fonts_per_page {
-            cjk_row_children.push(t.spacer(1));
-        }
-        if cjk_multi {
-            cjk_row_children.push(make_page_btn(
-                t,
-                st,
-                "›",
-                cjk_has_next.then_some(action::NEXT_CJK_PAGE),
-                font_card_h,
-            ));
-        }
-        let header = if cjk_multi {
-            let lbl = t.label(cjk_label_text, st.font_xs());
+    let stepper_row_item =
+        |t: &mut Tree, m: &mut Measure, label: &str, value: &str, down: ActionId, up: ActionId| {
+            let lw = label_width(m, label, 88);
+            let lbl = make_row_label(t, label, lw);
             let sp = t.spacer(1);
-            let pager = t.label(
-                &format!("{} / {}", cjk_page + 1, total_pages),
-                st.font_xs().gray(INK_2),
-            );
-            let row = t.add(Node::row(8).cross(Cross::Center), [lbl, sp, pager]);
-            t.fixed(None, Some(font_header_h), Some(row))
-        } else {
-            make_stacked_label(t, cjk_label_text)
+            let val_w = stepper_value_w.max(m.width(value, &st.font_xs().bold()) + 20);
+            let stp = minimal_stepper(t, st, value, down, up, val_w, row_h);
+            t.add(Node::row(8).cross(Cross::Center).flex(1), [lbl, sp, stp])
         };
-        let strip = t.add(Node::row(14).cross(Cross::Center), cjk_row_children);
-        t.add(Node::column(6).cross(Cross::Stretch), [header, strip])
-    };
 
-    // Row 2: 西文字体 (same full-width scrollable strip with left/right arrows).
-    let latin_label_text = tr(Msg::MenuFontLatin);
-    let latin_row = if fonts_locked_by_fine {
-        let label_w = label_width(&mut m, latin_label_text, 160);
-        let label = make_label(t, latin_label_text, label_w);
-        let badge = fine_locked_badge(t, st, 72);
-        t.add(Node::row(20).cross(Cross::Center), [label, badge])
-    } else {
-        let latin_sample = tr(Msg::TypesetSampleLatin);
-        let total_pages = v.latin_fonts.len().max(1).div_ceil(fonts_per_page);
-        let latin_page = v.latin_page.min(total_pages - 1);
-        let latin_start = latin_page * fonts_per_page;
-        let latin_end = (latin_start + fonts_per_page).min(v.latin_fonts.len());
-        let shown_latin = latin_end.saturating_sub(latin_start);
-        let latin_multi = v.latin_fonts.len() > fonts_per_page;
-        let latin_has_prev = latin_multi && latin_page > 0;
-        let latin_has_next = latin_multi && latin_end < v.latin_fonts.len();
-        let (latin_hard, latin_pref) = font_chip_widths(
-            &mut m,
-            &v.latin_fonts
-                [latin_start.min(v.latin_fonts.len())..latin_end.min(v.latin_fonts.len())],
-            latin_sample,
-            v.selected_latin_font,
-            latin_start,
-            false,
-        );
-        let arrow_w = if latin_multi { 2 * 56 } else { 0 };
-        let gaps = 14 * (fonts_per_page as i32 + if latin_multi { 2 } else { 0 } - 1);
-        let free = (content_width - arrow_w - gaps).max(1);
-        let latin_weights =
-            chip_weights(&latin_hard, &latin_pref, free, fonts_per_page as i32, true)
-                .unwrap_or_else(|| vec![1; shown_latin]);
-        let mut latin_row_children = Vec::new();
-        if latin_multi {
-            latin_row_children.push(make_page_btn(
+    let tab_rows: Vec<NodeId> = match tab {
+        0 => {
+            // Tab 0: 字体 (中/西文字体 + 字号/字重步进 + 书内字体开关 + 添加字体 + 精排提示)
+            let cjk_lbl = tr(Msg::MenuFontCjk);
+            let latin_lbl = tr(Msg::MenuFontLatin);
+            let font_lw = label_width(&mut m, cjk_lbl, 88).max(label_width(&mut m, latin_lbl, 88));
+            let per_page = fonts_per_page.clamp(2, 3);
+            let cjk_row = compact_font_row(
                 t,
                 st,
-                "‹",
-                latin_has_prev.then_some(action::PREV_LATIN_PAGE),
-                font_card_h,
-            ));
-        }
-        for (slot, (i, font)) in v
-            .latin_fonts
-            .iter()
-            .enumerate()
-            .skip(latin_start)
-            .take(shown_latin)
-            .enumerate()
-        {
-            let active = i == v.selected_latin_font;
-            latin_row_children.push(font_chip_button(
+                cjk_lbl,
+                font_lw,
+                &v.cjk_fonts,
+                v.selected_cjk_font,
+                v.cjk_page,
+                per_page,
+                true,
+                action::CJK_FONT_BASE,
+                action::PREV_CJK_PAGE,
+                action::NEXT_CJK_PAGE,
+                row_h,
+            );
+            let latin_row = compact_font_row(
                 t,
                 st,
-                &font.name,
-                latin_sample,
-                font.sample_font,
-                action::LATIN_FONT_BASE + i as ActionId,
-                active,
-                font_card_h,
-                latin_weights[slot],
-            ));
-        }
-        for _ in shown_latin..fonts_per_page {
-            latin_row_children.push(t.spacer(1));
-        }
-        if latin_multi {
-            latin_row_children.push(make_page_btn(
+                latin_lbl,
+                font_lw,
+                &v.latin_fonts,
+                v.selected_latin_font,
+                v.latin_page,
+                per_page,
+                false,
+                action::LATIN_FONT_BASE,
+                action::PREV_LATIN_PAGE,
+                action::NEXT_LATIN_PAGE,
+                row_h,
+            );
+            let size_item = stepper_row_item(
                 t,
-                st,
-                "›",
-                latin_has_next.then_some(action::NEXT_LATIN_PAGE),
-                font_card_h,
-            ));
-        }
-        let header = if latin_multi {
-            let lbl = t.label(latin_label_text, st.font_xs());
-            let sp = t.spacer(1);
-            let pager = t.label(
-                &format!("{} / {}", latin_page + 1, total_pages),
-                st.font_xs().gray(INK_2),
+                &mut m,
+                tr(Msg::MenuSize),
+                &format_font_size_half_pt(v.font_size_half_pt),
+                action::SIZE_DOWN,
+                action::SIZE_UP,
             );
-            let row = t.add(Node::row(8).cross(Cross::Center), [lbl, sp, pager]);
-            t.fixed(None, Some(font_header_h), Some(row))
-        } else {
-            make_stacked_label(t, latin_label_text)
-        };
-        let strip = t.add(Node::row(14).cross(Cross::Center), latin_row_children);
-        t.add(Node::column(6).cross(Cross::Stretch), [header, strip])
-    };
-
-    // Shared two-column grid metrics: short controls share two equal columns
-    // separated by `col_gap`; long controls span both columns.
-    let col_gap = if compact { 16 } else { 28 };
-    let half_w = (content_width - col_gap) / 2;
-    let stepper_w = 2 * SMALL_CHIP_W + STEP_VALUE_W + 2 * STEP_GAP;
-
-    // Helper: pair two numeric stepper controls into a 1:1 two-column row when
-    // both fit, stacking cleanly into two full-width rows on narrow/verbose locales.
-    let pair_two_cols = |t: &mut Tree,
-                         l_label: NodeId,
-                         l_ctrl: NodeId,
-                         l_min_w: i32,
-                         r_label: NodeId,
-                         r_ctrl: NodeId,
-                         r_min_w: i32|
-     -> NodeId {
-        let one_line = l_min_w + col_gap + r_min_w + BUDGET_SLACK <= content_width;
-        if one_line {
-            let (l_flex, r_flex) =
-                if l_min_w + BUDGET_SLACK <= half_w && r_min_w + BUDGET_SLACK <= half_w {
-                    (1u16, 1u16)
-                } else {
-                    (
-                        l_min_w.clamp(1, u16::MAX as i32) as u16,
-                        r_min_w.clamp(1, u16::MAX as i32) as u16,
-                    )
-                };
-            let sp_l = t.spacer(1);
-            let sp_r = t.spacer(1);
-            let left_col = t.add(
-                Node::row(0).cross(Cross::Center).flex(l_flex),
-                [l_label, sp_l, l_ctrl],
+            let weight_item = stepper_row_item(
+                t,
+                &mut m,
+                tr(Msg::TypesetWeight),
+                &weight_clamped(v.font_weight).to_string(),
+                action::WEIGHT_DOWN,
+                action::WEIGHT_UP,
             );
-            let right_col = t.add(
-                Node::row(0).cross(Cross::Center).flex(r_flex),
-                [r_label, sp_r, r_ctrl],
-            );
-            t.add(
+            let size_weight_row = t.add(
                 Node::row(col_gap).cross(Cross::Center),
-                [left_col, right_col],
-            )
-        } else {
-            let sp_l = t.spacer(1);
-            let sp_r = t.spacer(1);
-            let left_line = t.add(Node::row(0).cross(Cross::Center), [l_label, sp_l, l_ctrl]);
-            let right_line = t.add(Node::row(0).cross(Cross::Center), [r_label, sp_r, r_ctrl]);
-            t.add(
-                Node::column(STACK_GAP).cross(Cross::Stretch),
-                [left_line, right_line],
-            )
+                [size_item, weight_item],
+            );
+
+            let embed_lbl_text = tr(Msg::TypesetEmbeddedFonts);
+            let embed_lw = label_width(&mut m, embed_lbl_text, 100);
+            let embed_lbl = make_row_label(t, embed_lbl_text, embed_lw);
+            let embed_switch = toggle_switch(
+                t,
+                st,
+                v.embedded_fonts,
+                action::EMBEDDED_FONTS_BASE,
+                action::EMBEDDED_FONTS_BASE + 1,
+                row_h,
+            );
+            let add_font_h = if landscape { row_h } else { row_h.max(64) };
+            let add_font_text = tr(Msg::ReaderFontAdd);
+            let add_font_w = 160.max(m.width(add_font_text, &st.font_xs().bold()) + 32);
+            let add_lbl = t.label(add_font_text, st.font_xs().bold().gray(INK));
+            let add_center = t.align(0.5, 0.5, add_lbl);
+            let add_btn = t.add(
+                Node::new(Kind::Fixed {
+                    w: Some(add_font_w),
+                    h: Some(add_font_h),
+                })
+                .bg(PAPER)
+                .border(1, INK_2, 10)
+                .action(action::ADD_FONT)
+                .feedback(Feedback::Invert),
+                [add_center],
+            );
+            let embed_sp = t.spacer(1);
+            let embed_row = t.add(
+                Node::row(12).cross(Cross::Center),
+                [embed_lbl, embed_switch, embed_sp, add_btn],
+            );
+
+            let mut rows = vec![cjk_row, latin_row, size_weight_row, embed_row];
+            if v.fine_typesetting && v.embedded_fonts {
+                let hint_text = match aristotle_i18n::language() {
+                    lang if lang.starts_with("zh") => "已使用书内字体，关闭可自定义",
+                    _ => "Using book embedded fonts; turn off to customize",
+                };
+                let hint = t.label(hint_text, st.font_xs().gray(INK_2));
+                rows.push(hint);
+            }
+            rows
+        }
+        1 => {
+            // Tab 1: 间距 (行距 + 页边距 + 首行缩进 + 段间距 + 字距)
+            let spacing_item = stepper_row_item(
+                t,
+                &mut m,
+                tr(Msg::MenuSpacing),
+                &format_spacing_pct(v.spacing_pct),
+                action::SPACING_DOWN,
+                action::SPACING_UP,
+            );
+            let margin_item = stepper_row_item(
+                t,
+                &mut m,
+                tr(Msg::MenuMargins),
+                &format_margin_ref_px(v.margin_ref_px),
+                action::MARGIN_DOWN,
+                action::MARGIN_UP,
+            );
+            let row1 = t.add(
+                Node::row(col_gap).cross(Cross::Center),
+                [spacing_item, margin_item],
+            );
+
+            let indent_item = stepper_row_item(
+                t,
+                &mut m,
+                tr(Msg::TypesetIndent),
+                &format_indent_tenths(v.indent_tenths),
+                action::INDENT_DOWN,
+                action::INDENT_UP,
+            );
+            let gap_item = stepper_row_item(
+                t,
+                &mut m,
+                tr(Msg::TypesetGap),
+                &format_gap_tenths(v.gap_tenths),
+                action::GAP_DOWN,
+                action::GAP_UP,
+            );
+            let row2 = t.add(
+                Node::row(col_gap).cross(Cross::Center),
+                [indent_item, gap_item],
+            );
+
+            let letter_text = match aristotle_i18n::language() {
+                lang if lang.starts_with("zh") => "字距",
+                lang if lang.starts_with("pl") => "Odstęp",
+                _ => "Tracking",
+            };
+            let letter_item = stepper_row_item(
+                t,
+                &mut m,
+                letter_text,
+                &format_letter_spacing_hundredths(active_letter_spacing_hundredths()),
+                action::LETTER_SPACING_DOWN,
+                action::LETTER_SPACING_UP,
+            );
+            let empty_col = t.spacer(1);
+            let row3 = t.add(
+                Node::row(col_gap).cross(Cross::Center),
+                [letter_item, empty_col],
+            );
+            vec![row1, row2, row3]
+        }
+        2 => {
+            // Tab 2: 版式 (精排开关 + 黑白模式开关 + 排版方向 + 简繁转换 + 屏幕方向)
+            let fine_lbl_text = tr(Msg::TypesetFine);
+            let fine_lw = label_width(&mut m, fine_lbl_text, 88);
+            let fine_lbl = make_row_label(t, fine_lbl_text, fine_lw);
+            let fine_sw = toggle_switch(
+                t,
+                st,
+                v.fine_typesetting,
+                action::FINE_BASE,
+                action::FINE_BASE + 1,
+                row_h,
+            );
+            let fine_sp = t.spacer(1);
+            let fine_col = t.add(
+                Node::row(8).cross(Cross::Center).flex(1),
+                [fine_lbl, fine_sp, fine_sw],
+            );
+
+            let bw_lbl_text = tr(Msg::TypesetBwEnhance);
+            let bw_lw = label_width(&mut m, bw_lbl_text, 88);
+            let bw_lbl = make_row_label(t, bw_lbl_text, bw_lw);
+            let bw_sw = toggle_switch(
+                t,
+                st,
+                v.bw_enhance,
+                action::BW_BASE,
+                action::BW_BASE + 1,
+                row_h,
+            );
+            let bw_sp = t.spacer(1);
+            let bw_col = t.add(
+                Node::row(8).cross(Cross::Center).flex(1),
+                [bw_lbl, bw_sp, bw_sw],
+            );
+            let row1 = t.add(Node::row(col_gap).cross(Cross::Center), [fine_col, bw_col]);
+
+            let writing_text = tr(Msg::TypesetWritingMode);
+            let writing_lw = label_width(&mut m, writing_text, 88);
+            let writing_lbl = make_row_label(t, writing_text, writing_lw);
+            let writing_names = [tr(Msg::TypesetHorizontal), tr(Msg::TypesetVertical)];
+            let writing_seg = segmented_pills(
+                t,
+                st,
+                &writing_names,
+                writing_mode_index(v.writing_mode),
+                action::WRITING_MODE_BASE,
+                &[1, 1],
+                row_h,
+            );
+            let writing_col = t.add(
+                Node::row(10).cross(Cross::Center).flex(1),
+                [writing_lbl, writing_seg],
+            );
+
+            let script_text = tr(Msg::TypesetScript);
+            let script_lw = label_width(&mut m, script_text, 88);
+            let script_lbl = make_row_label(t, script_text, script_lw);
+            let script_names = [
+                tr(Msg::TypesetScriptSimplified),
+                tr(Msg::TypesetScriptTraditional),
+            ];
+            let script_seg = segmented_pills(
+                t,
+                st,
+                &script_names,
+                v.script_index.min(1),
+                action::SCRIPT_BASE,
+                &[1, 1],
+                row_h,
+            );
+            let script_col = t.add(
+                Node::row(10).cross(Cross::Center).flex(1),
+                [script_lbl, script_seg],
+            );
+            let row2 = t.add(
+                Node::row(col_gap).cross(Cross::Center),
+                [writing_col, script_col],
+            );
+
+            let orient_text = tr(Msg::DeviceSettingsHwOrientation);
+            let orient_lw = label_width(&mut m, orient_text, 108);
+            let orient_lbl = make_row_label(t, orient_text, orient_lw);
+            let orient_names = if aristotle_i18n::language().starts_with("zh") {
+                ["竖 0°", "倒 180°", "横 90°", "横 270°"]
+            } else {
+                ["0°", "180°", "90°", "270°"]
+            };
+            let orient_idx = v.orientation.min(orient_names.len() - 1);
+            let orient_seg = segmented_pills(
+                t,
+                st,
+                &orient_names,
+                orient_idx,
+                action::ORIENTATION_BASE,
+                &[1, 1, 1, 1],
+                row_h,
+            );
+            let row3 = t.add(Node::row(12).cross(Cross::Center), [orient_lbl, orient_seg]);
+            vec![row1, row2, row3]
+        }
+        _ => {
+            // Tab 3: 辅助 (文字下划线样式/范围 + 添加字体入口)
+            let underline_text = tr(Msg::TypesetUnderline);
+            let underline_lw = label_width(&mut m, underline_text, 120);
+            let underline_lbl = make_row_label(t, underline_text, underline_lw);
+            let underline_names = [
+                tr(Msg::TypesetUnderlineOff),
+                tr(Msg::TypesetUnderlineSolid),
+                tr(Msg::TypesetUnderlineDotted),
+            ];
+            let underline_seg = segmented_pills(
+                t,
+                st,
+                &underline_names,
+                underline_index(v.underline_index),
+                action::UNDERLINE_BASE,
+                &[1, 1, 1],
+                row_h,
+            );
+            let row1 = t.add(
+                Node::row(12).cross(Cross::Center),
+                [underline_lbl, underline_seg],
+            );
+
+            let scope_text = tr(Msg::TypesetUnderlineScope);
+            let scope_lw = label_width(&mut m, scope_text, 120);
+            let scope_lbl = make_row_label(t, scope_text, scope_lw);
+            let scope_names = [tr(Msg::TypesetScopeText), tr(Msg::TypesetScopeFull)];
+            let scope_seg = segmented_pills(
+                t,
+                st,
+                &scope_names,
+                underline_scope_index(v.underline_scope),
+                action::UNDERLINE_SCOPE_BASE,
+                &[1, 1],
+                row_h,
+            );
+            let row2 = t.add(Node::row(12).cross(Cross::Center), [scope_lbl, scope_seg]);
+
+            let add_font_h = if landscape { row_h } else { row_h.max(64) };
+            let add_font_text = tr(Msg::ReaderFontAdd);
+            let add_lbl = t.label(add_font_text, st.font_xs().bold().gray(INK));
+            let add_arrow = t.label("›", st.font_sm().bold().gray(INK_2));
+            let add_sp = t.spacer(1);
+            let add_inner = t.add(
+                Node::row(8).cross(Cross::Center),
+                [add_lbl, add_sp, add_arrow],
+            );
+            let add_pad = t.pad(Insets::vh(0, 16), add_inner);
+            let row3 = t.add(
+                Node::new(Kind::Fixed {
+                    w: None,
+                    h: Some(add_font_h),
+                })
+                .bg(PAPER)
+                .border(1, INK_2, 10)
+                .action(action::ADD_FONT)
+                .feedback(Feedback::Invert),
+                [add_pad],
+            );
+            vec![row1, row2, row3]
         }
     };
 
-    // Row 3 (full-width, right under fonts): 字重 (细 / 正常 / 粗 + ±25 stepper).
-    let weight_text = tr(Msg::TypesetWeight);
-    let weight_label_w = label_width(&mut m, weight_text, 120);
-    let weight_names = [
-        tr(Msg::TypesetWeightLight),
-        tr(Msg::TypesetWeightNormal),
-        tr(Msg::TypesetWeightBold),
-    ];
-    let weight = weight_clamped(v.font_weight);
-    let weight_active = (0..weight_names.len())
-        .find(|&i| weight_preset_active(weight, i))
-        .unwrap_or(usize::MAX);
-    let (weight_hard, weight_pref) = chip_group_widths(&mut m, st, &weight_names, weight_active);
-    let weight_group_gap = if compact { 16 } else { WEIGHT_GROUP_GAP };
-    let weight_value_w = if compact { 88 } else { STEP_VALUE_W };
-    let weight_stepper_w = 2 * SMALL_CHIP_W + weight_value_w + 2 * STEP_GAP;
-    let weight_beside =
-        content_width - weight_label_w - 16 - weight_stepper_w - weight_group_gap - 2 * CHIP_GAP;
-    let weight_stacked = chip_weights(&weight_hard, &weight_pref, weight_beside, 3, true).is_none();
-    let weight_free = if weight_stacked {
-        content_width - weight_stepper_w - weight_group_gap - 2 * CHIP_GAP
-    } else {
-        weight_beside
-    };
-    let weight_weights = chip_weights(&weight_hard, &weight_pref, weight_free, 3, true)
-        .unwrap_or_else(|| vec![1; 3]);
-    let weight_buttons: Vec<NodeId> = weight_names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            chip_button(
-                t,
-                st,
-                name,
-                action::WEIGHT_BASE + i as ActionId,
-                weight_preset_active(weight, i),
-                None,
-                row_h,
-                weight_weights[i],
-            )
-        })
-        .collect();
-    let weight_chips = t.add(Node::row(CHIP_GAP).flex(1), weight_buttons);
-    let weight_stepper = numeric_stepper(
-        t,
-        st,
-        &weight.to_string(),
-        action::WEIGHT_DOWN,
-        action::WEIGHT_UP,
-        weight_value_w,
-        row_h,
-    );
-    let weight_row = if weight_stacked {
-        let weight_controls = t.add(
-            Node::row(weight_group_gap).cross(Cross::Center),
-            [weight_chips, weight_stepper],
-        );
-        let label = make_stacked_label(t, weight_text);
-        t.add(
-            Node::column(8).cross(Cross::Stretch),
-            [label, weight_controls],
-        )
-    } else {
-        let weight_controls = t.add(
-            Node::row(weight_group_gap).cross(Cross::Center).flex(1),
-            [weight_chips, weight_stepper],
-        );
-        let label = make_label(t, weight_text, weight_label_w);
-        t.add(Node::row(16).cross(Cross::Center), [label, weight_controls])
-    };
-
-    // Row 4 (2 columns): 字号 (0.5pt stepper) | 行距 (5% stepper).
-    let size_text = tr(Msg::MenuSize);
-    let size_label_w = label_width(&mut m, size_text, 120);
-    let size_label = make_label(t, size_text, size_label_w);
-    let size_value_str = format_font_size_half_pt(v.font_size_half_pt);
-    let size_stepper = numeric_stepper(
-        t,
-        st,
-        &size_value_str,
-        action::SIZE_DOWN,
-        action::SIZE_UP,
-        STEP_VALUE_W,
-        row_h,
-    );
-
-    let spacing_text = tr(Msg::MenuSpacing);
-    let spacing_label_w = label_width(&mut m, spacing_text, 120);
-    let spacing_label = make_label(t, spacing_text, spacing_label_w);
-    let spacing_ctrl_min_w = if spacing_locked_by_fine {
-        m.width(tr(Msg::TypesetFineLocked), &st.font_xs()) + 32
-    } else {
-        stepper_w
-    };
-    let spacing_ctrl = if spacing_locked_by_fine {
-        fine_locked_badge(t, st, row_h)
-    } else {
-        let spacing_str = format_spacing_pct(v.spacing_pct);
-        numeric_stepper(
-            t,
-            st,
-            &spacing_str,
-            action::SPACING_DOWN,
-            action::SPACING_UP,
-            STEP_VALUE_W,
-            row_h,
-        )
-    };
-    let size_row = pair_two_cols(
-        t,
-        size_label,
-        size_stepper,
-        size_label_w + stepper_w,
-        spacing_label,
-        spacing_ctrl,
-        spacing_label_w + spacing_ctrl_min_w,
-    );
-
-    // Row 5 (2 columns): 页边距 (5px stepper) | 段间距 (0.1em stepper).
-    let margin_text = tr(Msg::MenuMargins);
-    let margin_label_w = label_width(&mut m, margin_text, 120);
-    let margin_label = make_label(t, margin_text, margin_label_w);
-    let margin_str = format_margin_ref_px(v.margin_ref_px);
-    let margin_stepper = numeric_stepper(
-        t,
-        st,
-        &margin_str,
-        action::MARGIN_DOWN,
-        action::MARGIN_UP,
-        STEP_VALUE_W,
-        row_h,
-    );
-
-    let gap_text = tr(Msg::TypesetGap);
-    let gap_label_w = label_width(&mut m, gap_text, 120);
-    let gap_label = make_label(t, gap_text, gap_label_w);
-    let gap_str = format_gap_tenths(v.gap_tenths);
-    let gap_stepper = numeric_stepper(
-        t,
-        st,
-        &gap_str,
-        action::GAP_DOWN,
-        action::GAP_UP,
-        STEP_VALUE_W,
-        row_h,
-    );
-
-    let margin_gap_row = pair_two_cols(
-        t,
-        margin_label,
-        margin_stepper,
-        margin_label_w + stepper_w,
-        gap_label,
-        gap_stepper,
-        gap_label_w + stepper_w,
-    );
-
-    // Row 6 (2 columns when both fit): 首行缩进 (0.5em stepper) | 下划线 (无 / 实线 / 虚线).
-    // C.4: 繁简转换、标点挤压、翻页动画都不做（Human 2026-11-09），
-    // 界面不显示；旧 reader.json 里的字段仍照常读取。
-    let indent_text = tr(Msg::TypesetIndent);
-    let indent_label_w = label_width(&mut m, indent_text, 140);
-    let indent_label = make_label(t, indent_text, indent_label_w);
-    let indent_str = format_indent_tenths(v.indent_tenths);
-    let indent_stepper = numeric_stepper(
-        t,
-        st,
-        &indent_str,
-        action::INDENT_DOWN,
-        action::INDENT_UP,
-        STEP_VALUE_W,
-        row_h,
-    );
-
-    let underline_text = tr(Msg::TypesetUnderline);
-    let underline_names = [
-        tr(Msg::TypesetUnderlineOff),
-        tr(Msg::TypesetUnderlineSolid),
-        tr(Msg::TypesetUnderlineDotted),
-    ];
-    let (underline_hard, underline_pref) =
-        chip_group_widths(&mut m, st, &underline_names, v.underline_index);
-    let underline_compact_label_w = label_width(&mut m, underline_text, 108);
-    let underline_chip_gap = if compact { 8 } else { CHIP_GAP };
-    let underline_col_free = half_w - underline_compact_label_w - 10 - 2 * underline_chip_gap;
-    let underline_half_weights = chip_weights(
-        &underline_hard,
-        &underline_pref,
-        underline_col_free,
-        3,
-        !compact,
-    );
-    let indent_fits_half = indent_label_w + stepper_w + BUDGET_SLACK <= half_w;
-    let indent_underline_one_line = indent_fits_half && underline_half_weights.is_some();
-
-    let indent_underline_row = if let Some(u_weights) = indent_underline_one_line
-        .then_some(underline_half_weights)
-        .flatten()
-    {
-        let underline_buttons: Vec<NodeId> = underline_names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                chip_button(
-                    t,
-                    st,
-                    name,
-                    action::UNDERLINE_BASE + i as ActionId,
-                    i == v.underline_index,
-                    None,
-                    row_h,
-                    u_weights[i],
-                )
-            })
-            .collect();
-        let underline_chips = t.add(Node::row(underline_chip_gap).flex(1), underline_buttons);
-        let underline_label = make_label(t, underline_text, underline_compact_label_w);
-        let sp_l = t.spacer(1);
-        let col_indent = t.add(
-            Node::row(0).cross(Cross::Center).flex(1),
-            [indent_label, sp_l, indent_stepper],
-        );
-        let col_underline = t.add(
-            Node::row(10).cross(Cross::Center).flex(1),
-            [underline_label, underline_chips],
-        );
-        t.add(
-            Node::row(col_gap).cross(Cross::Center),
-            [col_indent, col_underline],
-        )
-    } else {
-        let underline_label_w = label_width(&mut m, underline_text, 224);
-        let underline_label = make_label(t, underline_text, underline_label_w);
-        let underline_free = content_width - underline_label_w - 14 - 20;
-        let u_weights = chip_weights(
-            &underline_hard,
-            &underline_pref,
-            underline_free,
-            3,
-            !compact,
-        )
-        .unwrap_or_else(|| {
-            let free = content_width - 2 * 20;
-            chip_weights(&underline_hard, &underline_pref, free, 3, !compact)
-                .unwrap_or_else(|| vec![1; 3])
-        });
-        let underline_buttons: Vec<NodeId> = underline_names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                chip_button(
-                    t,
-                    st,
-                    name,
-                    action::UNDERLINE_BASE + i as ActionId,
-                    i == v.underline_index,
-                    None,
-                    row_h,
-                    u_weights[i],
-                )
-            })
-            .collect();
-        let underline_chips = t.add(Node::row(10).flex(1), underline_buttons);
-        let sp_l = t.spacer(1);
-        let indent_line = t.add(
-            Node::row(0).cross(Cross::Center),
-            [indent_label, sp_l, indent_stepper],
-        );
-        let underline_line = t.add(
-            Node::row(14).cross(Cross::Center),
-            [underline_label, underline_chips],
-        );
-        t.add(
-            Node::column(STACK_GAP).cross(Cross::Stretch),
-            [indent_line, underline_line],
-        )
-    };
-
-    // Row 7: 划线范围 (文字划线 / 整行划线) | 繁简转换 (简体 / 繁体).
-    // Paired into one row when both fit, stacking cleanly on narrow/verbose locales.
-    let scope_text = tr(Msg::TypesetUnderlineScope);
-    let scope_names = [tr(Msg::TypesetScopeText), tr(Msg::TypesetScopeFull)];
-    let scope = underline_scope_index(v.underline_scope);
-    let (scope_hard, scope_pref) = chip_group_widths(&mut m, st, &scope_names, scope);
-
-    let script_text = tr(Msg::TypesetScript);
-    let script_names = [
-        tr(Msg::TypesetScriptSimplified),
-        tr(Msg::TypesetScriptTraditional),
-    ];
-    let script_idx = v.script_index.min(1);
-    let (script_hard, script_pref) = chip_group_widths(&mut m, st, &script_names, script_idx);
-
-    let scope_pair_gap = if compact { 10 } else { 20 };
-    let scope_lbl_gap = if compact { 8 } else { 12 };
-    let scope_cg = if compact { 8 } else { CHIP_GAP };
-    let scope_compact_lw = label_width(&mut m, scope_text, 0);
-    let script_compact_lw = label_width(&mut m, script_text, 0);
-    let scope_min = scope_compact_lw + scope_lbl_gap + scope_hard.iter().sum::<i32>() + scope_cg;
-    let script_min = script_compact_lw + scope_lbl_gap + script_hard.iter().sum::<i32>() + scope_cg;
-    let scope_pair_avail = content_width - scope_pair_gap;
-    let (s_col_w, sc_col_w, s_flex, sc_flex) = if scope_min + script_min <= scope_pair_avail {
-        let extra = scope_pair_avail - scope_min - script_min;
-        let sw = scope_min + (extra * 3) / 5;
-        let scw = scope_pair_avail - sw;
-        (
-            sw,
-            scw,
-            sw.clamp(1, u16::MAX as i32) as u16,
-            scw.clamp(1, u16::MAX as i32) as u16,
-        )
-    } else {
-        (half_w, scope_pair_avail - half_w, 1u16, 1u16)
-    };
-    let scope_share_free = s_col_w - scope_compact_lw - scope_lbl_gap - scope_cg;
-    let script_share_free = sc_col_w - script_compact_lw - scope_lbl_gap - scope_cg;
-    let scope_fit =
-        chip_weights(&scope_hard, &scope_pref, scope_share_free, 2, !compact).or_else(|| {
-            let sum: i32 = scope_hard.iter().sum();
-            (sum <= scope_share_free).then(|| {
-                scope_hard
-                    .iter()
-                    .map(|&w| w.clamp(1, u16::MAX as i32) as u16)
-                    .collect()
-            })
-        });
-    let script_fit = chip_weights(&script_hard, &script_pref, script_share_free, 2, !compact)
-        .or_else(|| {
-            let sum: i32 = script_hard.iter().sum();
-            (sum <= script_share_free).then(|| {
-                script_hard
-                    .iter()
-                    .map(|&w| w.clamp(1, u16::MAX as i32) as u16)
-                    .collect()
-            })
-        });
-
-    let scope_row = if let (Some(swts), Some(scwts)) = (scope_fit, script_fit) {
-        let scope_buttons: Vec<NodeId> = scope_names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                chip_button(
-                    t,
-                    st,
-                    name,
-                    action::UNDERLINE_SCOPE_BASE + i as ActionId,
-                    i == scope,
-                    None,
-                    row_h,
-                    swts[i],
-                )
-            })
-            .collect();
-        let scope_chips = t.add(Node::row(scope_cg).flex(1), scope_buttons);
-        let scope_lbl = make_label(t, scope_text, scope_compact_lw);
-        let col_scope = t.add(
-            Node::row(scope_lbl_gap).cross(Cross::Center).flex(s_flex),
-            [scope_lbl, scope_chips],
-        );
-
-        let script_buttons: Vec<NodeId> = script_names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                chip_button(
-                    t,
-                    st,
-                    name,
-                    action::SCRIPT_BASE + i as ActionId,
-                    i == script_idx,
-                    None,
-                    row_h,
-                    scwts[i],
-                )
-            })
-            .collect();
-        let script_chips = t.add(Node::row(scope_cg).flex(1), script_buttons);
-        let script_lbl = make_label(t, script_text, script_compact_lw);
-        let col_script = t.add(
-            Node::row(scope_lbl_gap).cross(Cross::Center).flex(sc_flex),
-            [script_lbl, script_chips],
-        );
-        t.add(
-            Node::row(scope_pair_gap).cross(Cross::Center),
-            [col_scope, col_script],
-        )
-    } else {
-        let scope_label_w = label_width(&mut m, scope_text, 224);
-        let scope_beside = content_width - scope_label_w - 20 - CHIP_GAP;
-        let scope_stacked = chip_weights(&scope_hard, &scope_pref, scope_beside, 2, true).is_none();
-        let scope_weights = chip_weights(
-            &scope_hard,
-            &scope_pref,
-            if scope_stacked {
-                content_width - CHIP_GAP
-            } else {
-                scope_beside
-            },
-            2,
-            true,
-        )
-        .unwrap_or_else(|| vec![1; 2]);
-        let scope_buttons: Vec<NodeId> = scope_names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                chip_button(
-                    t,
-                    st,
-                    name,
-                    action::UNDERLINE_SCOPE_BASE + i as ActionId,
-                    i == scope,
-                    None,
-                    row_h,
-                    scope_weights[i],
-                )
-            })
-            .collect();
-        let scope_chips = t.add(Node::row(CHIP_GAP).flex(1), scope_buttons);
-        let scope_line = if scope_stacked {
-            let label = make_stacked_label(t, scope_text);
-            t.add(Node::column(8).cross(Cross::Stretch), [label, scope_chips])
-        } else {
-            let label = make_label(t, scope_text, scope_label_w);
-            t.add(Node::row(20).cross(Cross::Center), [label, scope_chips])
-        };
-
-        let script_label_w = label_width(&mut m, script_text, 224);
-        let script_beside = content_width - script_label_w - 20 - CHIP_GAP;
-        let script_stacked =
-            chip_weights(&script_hard, &script_pref, script_beside, 2, true).is_none();
-        let script_weights = chip_weights(
-            &script_hard,
-            &script_pref,
-            if script_stacked {
-                content_width - CHIP_GAP
-            } else {
-                script_beside
-            },
-            2,
-            true,
-        )
-        .unwrap_or_else(|| vec![1; 2]);
-        let script_buttons: Vec<NodeId> = script_names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                chip_button(
-                    t,
-                    st,
-                    name,
-                    action::SCRIPT_BASE + i as ActionId,
-                    i == script_idx,
-                    None,
-                    row_h,
-                    script_weights[i],
-                )
-            })
-            .collect();
-        let script_chips = t.add(Node::row(CHIP_GAP).flex(1), script_buttons);
-        let script_line = if script_stacked {
-            let label = make_stacked_label(t, script_text);
-            t.add(Node::column(8).cross(Cross::Stretch), [label, script_chips])
-        } else {
-            let label = make_label(t, script_text, script_label_w);
-            t.add(Node::row(20).cross(Cross::Center), [label, script_chips])
-        };
-        t.add(
-            Node::column(STACK_GAP).cross(Cross::Stretch),
-            [scope_line, script_line],
-        )
-    };
-
-    // Row 8: 字距 (-0.10em..=+0.50em stepper) | 黑白模式 (开 / 关).
-    // Paired into one row when both fit, stacking cleanly on narrow/verbose locales.
-    let letter_text = match aristotle_i18n::language() {
-        lang if lang.starts_with("zh") => "字距",
-        lang if lang.starts_with("pl") => "Odstęp",
-        _ => "Tracking",
-    };
-    let letter_label_w = label_width(&mut m, letter_text, 120);
-    let letter_label = make_label(t, letter_text, letter_label_w);
-    let letter_str = format_letter_spacing_hundredths(active_letter_spacing_hundredths());
-    let letter_stepper = numeric_stepper(
-        t,
-        st,
-        &letter_str,
-        action::LETTER_SPACING_DOWN,
-        action::LETTER_SPACING_UP,
-        STEP_VALUE_W,
-        row_h,
-    );
-
-    let bw_text = tr(Msg::TypesetBwEnhance);
-    let bw_names = [tr(Msg::TypesetOn), tr(Msg::TypesetOff)];
-    let bw_idx = if v.bw_enhance { 0 } else { 1 };
-    let (bw_hard, bw_pref) = chip_group_widths(&mut m, st, &bw_names, bw_idx);
-    let bw_compact_lw = label_width(&mut m, bw_text, 0);
-    let bw_cg = if compact { 8 } else { CHIP_GAP };
-    let letter_col_min = letter_label_w + stepper_w;
-    let bw_pair_avail = content_width - col_gap;
-    let bw_min = bw_compact_lw + 10 + bw_hard.iter().sum::<i32>() + bw_cg;
-    let (l_col_w, bw_col_w, l_flex, bw_flex) =
-        if letter_col_min + bw_min + BUDGET_SLACK <= bw_pair_avail {
-            let extra = bw_pair_avail - letter_col_min - bw_min;
-            let lw = letter_col_min + extra / 2;
-            let bww = bw_pair_avail - lw;
-            (
-                lw,
-                bww,
-                lw.clamp(1, u16::MAX as i32) as u16,
-                bww.clamp(1, u16::MAX as i32) as u16,
-            )
-        } else {
-            (half_w, bw_pair_avail - half_w, 1u16, 1u16)
-        };
-    let bw_col_free = bw_col_w - bw_compact_lw - 10 - bw_cg;
-    let bw_half_weights =
-        chip_weights(&bw_hard, &bw_pref, bw_col_free, 2, !compact).or_else(|| {
-            let sum: i32 = bw_hard.iter().sum();
-            (sum <= bw_col_free).then(|| {
-                bw_hard
-                    .iter()
-                    .map(|&w| w.clamp(1, u16::MAX as i32) as u16)
-                    .collect()
-            })
-        });
-    let letter_fits = letter_col_min + BUDGET_SLACK <= l_col_w;
-
-    let bw_row = if let Some(bw_wts) = letter_fits.then_some(bw_half_weights).flatten() {
-        let bw_buttons: Vec<NodeId> = bw_names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                chip_button(
-                    t,
-                    st,
-                    name,
-                    action::BW_BASE + i as ActionId,
-                    i == bw_idx,
-                    None,
-                    row_h,
-                    bw_wts[i],
-                )
-            })
-            .collect();
-        let bw_chips = t.add(Node::row(bw_cg).flex(1), bw_buttons);
-        let bw_label = make_label(t, bw_text, bw_compact_lw);
-        let sp_l = t.spacer(1);
-        let col_letter = t.add(
-            Node::row(0).cross(Cross::Center).flex(l_flex),
-            [letter_label, sp_l, letter_stepper],
-        );
-        let col_bw = t.add(
-            Node::row(10).cross(Cross::Center).flex(bw_flex),
-            [bw_label, bw_chips],
-        );
-        t.add(
-            Node::row(col_gap).cross(Cross::Center),
-            [col_letter, col_bw],
-        )
-    } else {
-        let bw_label_w = label_width(&mut m, bw_text, 224);
-        let bw_free = content_width - bw_label_w - 20 - CHIP_GAP;
-        let bw_weights = chip_weights(&bw_hard, &bw_pref, bw_free, 2, true).unwrap_or_else(|| {
-            let free = content_width - 2 * 20;
-            chip_weights(&bw_hard, &bw_pref, free, 2, true).unwrap_or_else(|| vec![1; 2])
-        });
-        let bw_buttons: Vec<NodeId> = bw_names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                chip_button(
-                    t,
-                    st,
-                    name,
-                    action::BW_BASE + i as ActionId,
-                    i == bw_idx,
-                    None,
-                    row_h,
-                    bw_weights[i],
-                )
-            })
-            .collect();
-        let bw_chips = t.add(Node::row(CHIP_GAP).flex(1), bw_buttons);
-        let bw_label = make_label(t, bw_text, bw_label_w);
-        let sp_l = t.spacer(1);
-        let letter_line = t.add(
-            Node::row(0).cross(Cross::Center),
-            [letter_label, sp_l, letter_stepper],
-        );
-        let bw_line = t.add(Node::row(20).cross(Cross::Center), [bw_label, bw_chips]);
-        t.add(
-            Node::column(STACK_GAP).cross(Cross::Stretch),
-            [letter_line, bw_line],
-        )
-    };
-
-    // Screen orientation row: Portrait / Inverted / LandscapeLeft / LandscapeRight.
-    let orient_text = tr(Msg::DeviceSettingsHwOrientation);
-    let orient_label_w = label_width(&mut m, orient_text, 160);
-    let orient_names = if aristotle_i18n::language().starts_with("zh") {
-        ["竖 0°", "倒 180°", "横 90°", "横 270°"]
-    } else {
-        ["0°", "180°", "90°", "270°"]
-    };
-    let orient_idx = v.orientation.min(orient_names.len() - 1);
-    let (orient_hard, orient_pref) = chip_group_widths(&mut m, st, &orient_names, orient_idx);
-    let orient_free = content_width - orient_label_w - 20 - 3 * CHIP_GAP;
-    let orient_weights = chip_weights(&orient_hard, &orient_pref, orient_free, 4, !compact)
-        .unwrap_or_else(|| vec![1; 4]);
-    let orient_buttons: Vec<NodeId> = orient_names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            chip_button(
-                t,
-                st,
-                name,
-                action::ORIENTATION_BASE + i as ActionId,
-                i == orient_idx,
-                None,
-                row_h,
-                orient_weights[i],
-            )
-        })
-        .collect();
-    let orient_chips = t.add(Node::row(CHIP_GAP).flex(1), orient_buttons);
-    let orient_label = make_label(t, orient_text, orient_label_w);
-    let orientation_row = t.add(
-        Node::row(20).cross(Cross::Center),
-        [orient_label, orient_chips],
-    );
-
-    // Assemble the bottom sheet:
-    // Full-width rows for long controls (header, fonts, weight, scope, orientation)
-    // and balanced 2-column rows for short controls (writing/embedded, size/spacing,
-    // margin/gap, indent/underline).
-    let g_sheet_0 = row_gap(t);
-    let g_sheet_1 = row_gap(t);
-    let g_sheet_2 = row_gap(t);
-    let g_sheet_3 = row_gap(t);
-    let g_sheet_4 = row_gap(t);
-    let g_sheet_5 = row_gap(t);
-    let g_sheet_6 = row_gap(t);
-    let g_sheet_7 = row_gap(t);
-    let g_sheet_8 = row_gap(t);
-    let g_sheet_9 = row_gap(t);
-    let sheet_content = t.add(
-        Node::column(0).cross(Cross::Stretch),
-        [
-            sheet_header_row,
-            g_sheet_0,
-            writing_row,
-            g_sheet_1,
-            cjk_row,
-            g_sheet_2,
-            latin_row,
-            g_sheet_3,
-            weight_row,
-            g_sheet_4,
-            size_row,
-            g_sheet_5,
-            margin_gap_row,
-            g_sheet_6,
-            indent_underline_row,
-            g_sheet_7,
-            scope_row,
-            g_sheet_8,
-            bw_row,
-            g_sheet_9,
-            orientation_row,
-        ],
-    );
+    let mut sheet_children = Vec::with_capacity(tab_rows.len() * 2 + 1);
+    sheet_children.push(tab_bar);
+    for row in tab_rows {
+        sheet_children.push(t.gap(1, row_gap_px));
+        sheet_children.push(row);
+    }
+    let sheet_content = t.add(Node::column(0).cross(Cross::Stretch), sheet_children);
     let sheet_pad = t.pad(
-        Insets::new(spec.top_pad, pad_x, spec.bottom_pad, pad_x),
+        Insets::new(top_pad, pad_x, bottom_pad, pad_x),
         sheet_content,
     );
+    let _ = max_sheet_h;
     let sheet_node = t.add(
         Node::column(0).bg(CARD).top_border(0, CARD, 32),
         [sheet_pad],
@@ -3266,10 +2591,8 @@ mod tests {
         let sheet_rect = t.rect(t.node(root).children[2]);
 
         assert_eq!(top_rect.h, 96);
-        // The live preview keeps a fifth of the tallest panel even in the
-        // language with the most stacked rows (VERT-101).
         assert!(preview_rect.h > 300);
-        assert!(sheet_rect.h > 500);
+        assert!(sheet_rect.h > 0 && sheet_rect.h <= 1680 / 3);
         assert_eq!(top_rect.h + preview_rect.h + sheet_rect.h, 1680);
     }
 
@@ -3321,5 +2644,53 @@ mod tests {
                 "Private Foundry Face"
             );
         });
+    }
+
+    #[test]
+    fn test_tab_state_and_action_mapping() {
+        let prev = active_tab();
+        set_active_tab(0);
+        assert_eq!(active_tab(), 0);
+        set_active_tab(2);
+        assert_eq!(active_tab(), 2);
+        set_active_tab(99);
+        assert_eq!(active_tab(), TAB_COUNT - 1);
+
+        assert_eq!(tab_from_action(TAB_BASE), Some(0));
+        assert_eq!(tab_from_action(TAB_BASE + 1), Some(1));
+        assert_eq!(tab_from_action(TAB_BASE + 2), Some(2));
+        assert_eq!(tab_from_action(TAB_BASE + 3), Some(3));
+        assert_eq!(tab_from_action(TAB_BASE - 1), None);
+        assert_eq!(tab_from_action(TAB_BASE + TAB_COUNT as ActionId), None);
+        set_active_tab(prev);
+    }
+
+    #[test]
+    fn test_reflowable_sheet_height_within_one_third_screen() {
+        let prev = active_tab();
+        let screens = [(1072_i32, 1448_i32, 300_u16), (1264, 1680, 300)];
+        let view = TypesetView::default();
+        for (w, h, dpi) in screens {
+            let screen = crate::geom::Screen::new(w as u32, h as u32, dpi).unwrap();
+            let st = Styles::new(FamilyId(0)).with_density(screen.density);
+            for tab in 0..TAB_COUNT {
+                set_active_tab(tab);
+                let mut t = Tree::new();
+                let mut text = crate::text::TextEngine::new(crate::text::Fonts::embedded());
+                let (root, _) =
+                    build_typeset_screen_for_size(&mut t, &mut text, &st, &view, Size::new(w, h));
+                t.set_root(root);
+                let mut layout_text = crate::text::TextEngine::new(crate::text::Fonts::embedded());
+                t.layout(Rect::new(0, 0, w, h), &mut layout_text);
+                let sheet_rect = t.rect(t.node(root).children[2]);
+                assert!(
+                    sheet_rect.h > 0 && sheet_rect.h <= h / 3,
+                    "screen {w}x{h} tab {tab}: sheet height {} exceeds 1/3 ({})",
+                    sheet_rect.h,
+                    h / 3
+                );
+            }
+        }
+        set_active_tab(prev);
     }
 }

@@ -380,6 +380,12 @@ struct Canvas<'a> {
     buffer: &'a mut GrayBuffer,
     clip: Rect,
     stride: usize,
+    /// Black-and-white text mode: every ink is painted pure black.
+    ///
+    /// Only stroke ink goes through [`Canvas::ink`]. Backgrounds, pictures
+    /// and the glyph mask's own coverage keep their values, so anti-aliased
+    /// edges stay a smooth ramp instead of being snapped to black or white.
+    force_bw: bool,
 }
 
 impl<'a> Canvas<'a> {
@@ -389,6 +395,21 @@ impl<'a> Canvas<'a> {
             stride: buffer.width() as usize,
             buffer,
             clip,
+            force_bw: false,
+        }
+    }
+
+    /// The ink a glyph or a border stroke is painted with.
+    ///
+    /// In black-and-white text mode a pale or coloured ink is drawn with pure
+    /// black so it stays legible on e-ink. Only the ink changes: the coverage
+    /// the rasterizer hands over is left alone, which is what keeps the glyph
+    /// edges smooth.
+    fn ink(&self, gray: u8) -> u8 {
+        if self.force_bw {
+            0
+        } else {
+            gray
         }
     }
 
@@ -605,7 +626,7 @@ impl<'a> Canvas<'a> {
                             gray = shape.border_gray[i];
                         }
                     }
-                    self.blend(x, y, gray, (edge * 255.0).round() as u8);
+                    self.blend(x, y, self.ink(gray), (edge * 255.0).round() as u8);
                 }
             }
         }
@@ -738,6 +759,7 @@ pub(crate) fn paint(
         }
     }
     let mut canvas = Canvas::new(buffer);
+    canvas.force_bw = config.settings.force_bw_text;
     for shape in &page.boxes {
         let picture = shape
             .picture
@@ -937,7 +959,10 @@ pub(crate) fn paint(
                 weight,
                 vertical,
             } => {
-                let effective_gray = if force_bw { 0 } else { *gray };
+                // Black-and-white text mode: a pale or coloured glyph is inked
+                // pure black, but the rasterized mask still blends its coverage
+                // into the page, so the glyph edges keep their anti-aliasing.
+                let effective_gray = canvas.ink(*gray);
                 let font_index = face.map(|index| index as usize);
                 let Some(font) = font_index
                     .and_then(|index| faces.get(index))

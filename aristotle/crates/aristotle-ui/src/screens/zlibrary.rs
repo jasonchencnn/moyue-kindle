@@ -498,11 +498,12 @@ pub enum RowButton {
 }
 
 /// One visible book row on the logged-in Z-Library screen.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ZLibraryRow {
     pub title: String,
     pub subtitle: String,
     pub button: Option<RowButton>,
+    pub cover: Option<crate::widgets::GrayImage>,
 }
 
 /// One row of the entry picker.
@@ -1267,6 +1268,10 @@ fn build_login(
 }
 
 fn book_row(t: &mut Tree, s: &Styles, row: &ZLibraryRow, slot: ActionId) -> NodeId {
+    let cover = crate::widgets::Cover::new(&row.title, "", s.family)
+        .with_image(row.cover.clone());
+    let cover_node = t.custom(cover);
+    let cover_box = t.fixed(Some(64), Some(86), Some(cover_node));
     let title = single_line(t, &row.title, s.font_sm().bold().line_height(1.25));
     let subtitle = single_line(
         t,
@@ -1277,7 +1282,7 @@ fn book_row(t: &mut Tree, s: &Styles, row: &ZLibraryRow, slot: ActionId) -> Node
         Node::column(2).flex(3).cross(Cross::Start),
         [title, subtitle],
     );
-    let mut children = vec![text_col];
+    let mut children = vec![cover_box, text_col];
     if let Some(button) = row.button {
         let (label, action_id, primary) = match button {
             RowButton::Download => (tr(Msg::ZlibraryDownload), action::DOWNLOAD + slot, false),
@@ -1827,6 +1832,7 @@ mod tests {
                     title: "Public-domain test book".into(),
                     subtitle: "Author · EPUB".into(),
                     button: Some(RowButton::Download),
+                    cover: None,
                 })
                 .collect();
             let search = ZLibrarySearchInput::new("test", false);
@@ -1958,6 +1964,7 @@ mod tests {
                             } else {
                                 RowButton::Download
                             }),
+                            cover: None,
                         })
                         .collect();
                     let browse = ZLibraryBrowse {
@@ -2145,16 +2152,19 @@ mod tests {
                     title: "三体".into(),
                     subtitle: "刘慈欣 · 2008 · EPUB · 1.45 MB".into(),
                     button: Some(RowButton::Open),
+                    cover: None,
                 },
                 ZLibraryRow {
                     title: "Dune".into(),
                     subtitle: "Frank Herbert · 1965 · EPUB · 2.10 MB".into(),
                     button: Some(RowButton::Download),
+                    cover: None,
                 },
                 ZLibraryRow {
                     title: "Project Hail Mary".into(),
                     subtitle: "Andy Weir · 2021 · EPUB · 1.80 MB".into(),
                     button: Some(RowButton::Download),
+                    cover: None,
                 },
             ];
             let browse = ZLibraryBrowse {

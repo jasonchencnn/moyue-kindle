@@ -35,6 +35,15 @@ pub fn long_press_label(act: KeyLongPressAction) -> &'static str {
     }
 }
 
+/// Localized label for physical page-turn button direction (orientation-aware).
+pub fn page_key_direction_label(invert_page_keys: bool) -> &'static str {
+    if invert_page_keys {
+        super::moyue::text("上键上一页 / 下键下一页", "Top: Prev / Bottom: Next")
+    } else {
+        super::moyue::text("上键下一页 / 下键上一页", "Top: Next / Bottom: Prev")
+    }
+}
+
 /// Localized label for a [`TouchZoneLayout`].
 pub fn touch_zone_label(layout: TouchZoneLayout) -> &'static str {
     match layout {
@@ -79,8 +88,13 @@ impl KeySettingsUi {
                 .feedback(Feedback::Invert),
             [glyph],
         );
+        let title_text = if v.has_page_keys {
+            tr(Msg::DeviceSettingsKeysTitle)
+        } else {
+            tr(Msg::DeviceSettingsKeysTouchZone)
+        };
         let title = t.label(
-            tr(Msg::DeviceSettingsKeysTitle),
+            title_text,
             s.font_lg().bold().line_height(1.2).tracking(4.0),
         );
         let header = t.add(Node::row(20).cross(Cross::Center), [back, title]);
@@ -90,11 +104,11 @@ impl KeySettingsUi {
         let mut blocks = Vec::new();
         if v.has_page_keys {
             let heading = t.label(tr(Msg::DeviceSettingsKeysSectionHw), s.font_sm().bold());
-            let c_inv = toggle_card(
+            let c_inv = value_card(
                 &mut t,
                 s,
-                tr(Msg::DeviceSettingsKeysInvert),
-                v.invert_page_keys,
+                super::moyue::text("翻页按键方向（跟随旋转）", "Button direction (follows rotation)"),
+                page_key_direction_label(v.invert_page_keys),
                 action::INVERT_KEYS,
             );
             let c_lp = value_card(
@@ -230,7 +244,7 @@ fn value_card(t: &mut Tree, s: &Styles, label: &str, value: &str, act: ActionId)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::{FamilyId, Fonts};
+    use crate::text::{FamilyId, FontData, Fonts};
     use crate::ui::Ui;
 
     #[test]
@@ -284,5 +298,101 @@ mod tests {
             ui.render();
             assert!(ui.tree.page(ids.list).1 >= 1);
         }
+    }
+
+    fn save_png(c: &crate::canvas::Canvas, path: &std::path::Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut q = c.clone();
+        q.quantize16();
+        let f = std::fs::File::create(path).unwrap();
+        let mut e = png::Encoder::new(std::io::BufWriter::new(f), q.width, q.height);
+        e.set_color(png::ColorType::Grayscale);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header()
+            .and_then(|mut w| w.write_image_data(&q.packed()))
+            .unwrap();
+    }
+
+    #[test]
+    fn render_key_settings_screenshots() {
+        for lang in ["zh", "en"] {
+            aristotle_i18n::with_language(lang, || {
+                let normal = page_key_direction_label(false);
+                let inverted = page_key_direction_label(true);
+                assert!(
+                    !normal.is_empty(),
+                    "{lang}: default direction label is empty"
+                );
+                assert!(
+                    !inverted.is_empty(),
+                    "{lang}: inverted direction label is empty"
+                );
+                assert_ne!(normal, inverted, "{lang}: direction labels must differ");
+            });
+        }
+
+        let make_fonts = || {
+            let mut fonts = Fonts::embedded();
+            if let Ok(face) = fonts.add_face(FontData::Static(include_bytes!(
+                "../../assets/test-fonts/CjkFixture-Regular.ttf"
+            ))) {
+                if let Some(cjk) = fonts.add_family("Noto Sans SC", [Some(face), None, None, None])
+                {
+                    fonts.add_fallback(cjk);
+                }
+            }
+            fonts
+        };
+        let shots_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs/tasks/FIX-20261215-MODAL-KEYS-BT/screenshots");
+        let shoot = |name: &str,
+                     (w, h, dpi): (u32, u32, u16),
+                     has_page_keys: bool,
+                     invert_page_keys: bool| {
+            let screen = aristotle_screen::Screen::new(w, h, dpi).unwrap();
+            let styles = Styles::new(FamilyId(0)).with_density(screen.density);
+            let mut text = TextEngine::new(make_fonts());
+            let view = KeySettingsView {
+                status: StatusLine {
+                    clock: "21:38",
+                    battery: Some(0.80),
+                    charging: false,
+                },
+                has_page_keys,
+                invert_page_keys,
+                long_press: KeyLongPressAction::RepeatTurn,
+                disable_touch_turn: false,
+                touch_zone: TouchZoneLayout::Default30_70,
+            };
+            let (tree, ids) = KeySettingsUi::build(&mut text, &styles, &view);
+            let mut ui = Ui::with_screen(tree, text, screen);
+            ui.layout();
+            ids.sync_pager(&mut ui.tree);
+            ui.render();
+            save_png(ui.screen(), &shots_dir.join(name));
+        };
+
+        aristotle_i18n::with_language("zh", || {
+            shoot(
+                "ko2_key_settings_default.png",
+                (1264, 1680, 300),
+                true,
+                false,
+            );
+            shoot(
+                "ko2_key_settings_inverted.png",
+                (1264, 1680, 300),
+                true,
+                true,
+            );
+            shoot(
+                "pw4_touch_only_key_settings.png",
+                (1072, 1448, 300),
+                false,
+                false,
+            );
+        });
     }
 }

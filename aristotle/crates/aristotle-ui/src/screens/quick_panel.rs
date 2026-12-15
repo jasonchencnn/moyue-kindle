@@ -76,6 +76,8 @@ pub struct QuickPanelState {
     pub airplane_mode: bool,
     /// Whether Bluetooth is enabled.
     pub bluetooth_on: bool,
+    /// Hide Bluetooth controls on hardware without a Bluetooth radio.
+    pub hide_bluetooth: bool,
     /// Current screen orientation.
     pub orientation: Orientation,
     /// Power prompt to show, if any.
@@ -107,7 +109,7 @@ pub enum PowerCommand {
 impl QuickPanelState {
     /// Whether holding this control should open Bluetooth settings.
     pub fn opens_bluetooth_settings_on_hold(&self, id: ActionId) -> bool {
-        self.confirmation.is_none() && id == action::BLUETOOTH
+        !self.hide_bluetooth && self.confirmation.is_none() && id == action::BLUETOOTH
     }
 
     /// Process a power or dismissal action. Rebuild the card if confirmation
@@ -281,6 +283,7 @@ impl QuickPanelView {
         slider.value = f32::from(brightness) / f32::from(MAX_BRIGHTNESS_STEP);
         t.invalidate(self.slider, crate::tree::Refresh::Auto);
         t.set_text(self.orientation, orientation_label(state.orientation));
+        t.set_hidden(self.toggles[4], state.hide_bluetooth);
         for (node, active) in self.toggles.into_iter().zip([
             state.frontlight_on,
             state.auto_brightness,
@@ -387,6 +390,9 @@ impl ThemedPanel {
 
         self.rendered.update(t, vars);
         for &(id, node) in &self.rendered.slots {
+            if id == BLUETOOTH {
+                t.set_hidden(node, state.hide_bluetooth);
+            }
             let active = match id {
                 FRONTLIGHT => state.frontlight_on,
                 AUTO_BRIGHTNESS => state.auto_brightness,
@@ -719,6 +725,20 @@ mod tests {
             [UiEvent::LongAction { id, .. }] if state.opens_bluetooth_settings_on_hold(*id)
         ));
         assert!(ui.handle_touch(lift(2_700_000)).is_empty());
+
+        let hidden_state = QuickPanelState {
+            hide_bluetooth: true,
+            ..QuickPanelState::default()
+        };
+        assert!(!hidden_state.opens_bluetooth_settings_on_hold(action::BLUETOOTH));
+        let hidden_ui = layout(1264, 1680, 300, hidden_state);
+        assert!(
+            !(0..hidden_ui.tree.len() as u32)
+                .map(NodeId)
+                .any(|node| hidden_ui.tree.action(node) == Some(action::BLUETOOTH)
+                    && hidden_ui.tree.is_visible(node)),
+            "Bluetooth tile must be hidden on hardware without Bluetooth"
+        );
     }
 
     #[test]
@@ -763,6 +783,97 @@ mod tests {
         assert_eq!(step_brightness(12, true), 13);
         assert_eq!(step_brightness(u8::MAX, true), 24);
         assert_eq!(step_brightness(u8::MAX, false), 23);
+    }
+
+    fn save_png(c: &crate::canvas::Canvas, path: &std::path::Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut q = c.clone();
+        q.quantize16();
+        let f = std::fs::File::create(path).unwrap();
+        let mut e = png::Encoder::new(std::io::BufWriter::new(f), q.width, q.height);
+        e.set_color(png::ColorType::Grayscale);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header()
+            .and_then(|mut w| w.write_image_data(&q.packed()))
+            .unwrap();
+    }
+
+    #[test]
+    fn render_quick_panel_bluetooth_adaptation_screenshots() {
+        let shots_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs/tasks/FIX-20261215-MODAL-KEYS-BT/screenshots");
+
+        aristotle_i18n::with_language("zh", || {
+            let ko2 = layout(
+                1264,
+                1680,
+                300,
+                QuickPanelState {
+                    hide_bluetooth: false,
+                    wifi_on: true,
+                    bluetooth_on: true,
+                    ..QuickPanelState::default()
+                },
+            );
+            save_png(ko2.screen(), &shots_dir.join("ko2_quick_panel_with_bt.png"));
+
+            let pw3 = layout(
+                1072,
+                1448,
+                300,
+                QuickPanelState {
+                    hide_bluetooth: true,
+                    wifi_on: true,
+                    ..QuickPanelState::default()
+                },
+            );
+            save_png(pw3.screen(), &shots_dir.join("pw3_quick_panel_no_bt.png"));
+
+            let (tree, screen) = (&pw3.tree, pw3.bounds());
+            let min = min_target(pw3.profile().density);
+            let tile_rect = |action_id: ActionId| {
+                let nodes: Vec<NodeId> = (0..tree.len() as u32)
+                    .map(NodeId)
+                    .filter(|&node| {
+                        tree.action(node) == Some(action_id)
+                            && tree.is_visible(node)
+                            && !tree.rect(node).is_empty()
+                    })
+                    .collect();
+                assert_eq!(
+                    nodes.len(),
+                    1,
+                    "expected one visible tile for action {action_id}"
+                );
+                let rect = tree.rect(nodes[0]);
+                assert!(
+                    screen.contains_rect(&rect),
+                    "action {action_id} lies outside the screen: {rect:?}"
+                );
+                assert!(rect.w > 0, "action {action_id} has no width: {rect:?}");
+                assert!(
+                    rect.h >= min,
+                    "action {action_id} is shorter than {min}: {rect:?}"
+                );
+                rect
+            };
+
+            let wifi = tile_rect(action::WIFI);
+            let airplane = tile_rect(action::AIRPLANE);
+            assert!(
+                !wifi.intersects(&airplane),
+                "Wi-Fi {wifi:?} overlaps Airplane {airplane:?}"
+            );
+            assert!(
+                !(0..tree.len() as u32)
+                    .map(NodeId)
+                    .any(|node| tree.action(node) == Some(action::BLUETOOTH)
+                        && tree.is_visible(node)),
+                "Bluetooth tile must be hidden when hide_bluetooth is true"
+            );
+        });
     }
 
     #[test]

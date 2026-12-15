@@ -22,7 +22,7 @@ use crate::input::Direction;
 use crate::text::{Align, Paragraph};
 use crate::theme::{home_margin, Styles, CARD, INK, INK_2, INK_3, INK_MID, PAPER, RULE};
 use crate::tree::{ActionId, Cross, Feedback, Kind, Node, NodeId, Tree};
-use crate::widgets::Cover;
+use crate::widgets::{Cover, GrayImage};
 use aristotle_i18n::{tf, tr, Msg};
 
 pub mod action {
@@ -119,6 +119,8 @@ pub struct WereadBook {
     pub secret: bool,
     /// Download state shown on the card and its right-hand control.
     pub download: WereadDownloadState,
+    /// Local cover thumbnail, when the book is downloaded.
+    pub cover: Option<GrayImage>,
 }
 
 /// Everything the WeRead shelf shows.
@@ -278,7 +280,8 @@ fn download_control(t: &mut Tree, s: &Styles, book: &WereadBook, row: usize) -> 
 
 fn book_row(t: &mut Tree, s: &Styles, book: &WereadBook, card_index: usize) -> (NodeId, NodeId) {
     let cover = Cover::new(&book.title, &book.format, s.family)
-        .with_source_tag(super::library::BookSource::WeRead.label());
+        .with_source_tag(super::library::BookSource::WeRead.label())
+        .with_image(book.cover.clone());
     let cover_node = t.custom(cover);
     let cover_box = t.fixed(Some(108), Some(144), Some(cover_node));
 
@@ -743,6 +746,7 @@ mod tests {
             archive,
             secret: false,
             download: WereadDownloadState::NotDownloaded,
+            cover: None,
         }
     }
 

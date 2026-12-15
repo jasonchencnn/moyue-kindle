@@ -305,7 +305,7 @@ impl App {
         r.gestures.set_vertical(r.session.is_rtl_turns());
         r.gestures.set_touch_prefs(
             aristotle_screen::TouchZoneLayout::from_index(self.prefs.touch_zone_layout),
-            self.prefs.disable_touch_turn,
+            self.device_caps.has_page_keys && self.prefs.disable_touch_turn,
         );
         let settings = r.settings;
         self.page_changed();
@@ -354,6 +354,15 @@ impl App {
 
     /// [`App::rebuild_reader`]'s one pass; `fit` caps the popup's height.
     fn build_reader(&mut self, refresh: Refresh, fit: Option<i32>) -> Result<(), Error> {
+        // Every build (a turn, closing the menu, the minute tick, wake) draws
+        // the page from the session's status. Refresh it first so the clock
+        // and the battery can never be stale; `set_bar_status` drops the
+        // cached page bitmaps when the status changed, so `session.page`
+        // below renders the new time.
+        let bar_status = self.device_bar_status();
+        if let Screen::Reader(r) = &mut self.screen {
+            r.session.set_bar_status(bar_status);
+        }
         let styles = self.styles.clone();
         let dicts: Vec<String> = self
             .dict
@@ -1710,7 +1719,9 @@ impl App {
         let orientation_idx = if is_fixed {
             self.prefs.orientation_for_book(&book_id)
         } else {
-            self.prefs.orientation.min(3)
+            // `Orientation::Auto` (4) is a real choice on accelerometer
+            // hardware: keep it so the sheet shows the setting in force.
+            self.orientation_index()
         };
         aristotle_ui::screens::typeset::set_active_letter_spacing_hundredths(
             self.prefs.letter_spacing_hundredths(),
@@ -1744,7 +1755,8 @@ impl App {
             underline_scope: self.prefs.underline_scope.min(1),
             fine_typesetting: self.prefs.fine_typesetting,
             embedded_fonts: self.prefs.embedded_fonts,
-            fine_locks_fonts: false,
+            // The font pickers are locked while book CSS keeps its own fonts.
+            fine_locks_fonts: self.prefs.fine_typesetting && self.prefs.embedded_fonts,
             fine_locks_spacing: false,
             bw_enhance: self.prefs.bw_enhance,
             preview_image: None,
@@ -1782,6 +1794,11 @@ impl App {
         }
         if id == a::ADD_FONT {
             return self.show_wifi_transfer(Refresh::Full, crate::SoonBack::Reader);
+        }
+        if let Some(tab) = typeset::tab_from_action(id) {
+            typeset::set_active_tab(tab);
+            self.rebuild_reader(Refresh::Auto)?;
+            return self.present_clean();
         }
 
         let current_book = self.reading().map(|r| r.session.id.clone());
@@ -2054,6 +2071,7 @@ impl App {
                 };
                 if on != view.fine_typesetting {
                     view.fine_typesetting = on;
+                    view.fine_locks_fonts = view.fine_typesetting && view.embedded_fonts;
                     self.prefs.fine_typesetting = on;
                     prefs_changed = true;
                 }
@@ -2068,6 +2086,7 @@ impl App {
                 };
                 if on != view.embedded_fonts {
                     view.embedded_fonts = on;
+                    view.fine_locks_fonts = view.fine_typesetting && view.embedded_fonts;
                     self.prefs.embedded_fonts = on;
                     prefs_changed = true;
                 }
@@ -2289,7 +2308,7 @@ impl App {
                 r.gestures.set_vertical(rtl);
                 r.gestures.set_touch_prefs(
                     aristotle_screen::TouchZoneLayout::from_index(self.prefs.touch_zone_layout),
-                    self.prefs.disable_touch_turn,
+                    self.device_caps.has_page_keys && self.prefs.disable_touch_turn,
                 );
             }
             self.page_changed();

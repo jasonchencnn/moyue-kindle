@@ -2032,10 +2032,15 @@ impl Book {
         if !(fixed && self.style.fixed_layout.fullscreen) {
             chrome.draw(&mut page, &folio);
         }
-        // High-contrast black-and-white text enhancement: the book's faint or
-        // coloured glyphs and grey backgrounds snap to pure black and white.
-        // Fixed-layout pages keep their artwork untouched.
-        if self.style.bw_enhance && !fixed {
+        // High-contrast black-and-white text enhancement for the engines that
+        // only know the book's CSS colours: their faint or coloured glyphs and
+        // grey backgrounds snap to pure black and white here. The Rust engine
+        // receives `force_bw_text` and paints non-black text with black ink
+        // while the rasterizer's coverage is blended normally, so snapping the
+        // finished page would crush exactly the anti-aliasing ramp that keeps
+        // the glyph edges smooth. Fixed-layout pages keep their artwork
+        // untouched either way.
+        if self.style.bw_enhance && !fixed && self.engine != Engine::Moyue {
             page.apply_bw_enhance();
         }
         Ok(page)

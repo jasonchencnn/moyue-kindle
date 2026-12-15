@@ -640,6 +640,7 @@ fn weread_book(title: &str, format: &str, progress: f64) -> weread_screen::Werea
         archive: false,
         secret: false,
         download: weread_screen::WereadDownloadState::NotDownloaded,
+        cover: None,
     }
 }
 

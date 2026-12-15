@@ -23,7 +23,7 @@ use crate::input::Direction;
 use crate::text::{Align, Paragraph};
 use crate::theme::{home_margin, Styles, CARD, INK, INK_2, INK_3, INK_MID, PAPER, RULE};
 use crate::tree::{pages, ActionId, Cross, Feedback, Kind, Node, NodeId, Tree};
-use crate::widgets::Cover;
+use crate::widgets::{Cover, GrayImage};
 use aristotle_i18n::{fmt_bytes, tf, tr, Msg};
 
 pub mod action {
@@ -163,6 +163,8 @@ pub struct JianguoyunEntry {
     pub download: JianguoyunDownloadState,
     /// Reading status synchronized from the local library or cloud sync record.
     pub reading: Option<JianguoyunReadingStatus>,
+    /// Local cover thumbnail, when the book is downloaded.
+    pub cover: Option<GrayImage>,
 }
 
 impl JianguoyunEntry {
@@ -176,6 +178,7 @@ impl JianguoyunEntry {
             format: String::new(),
             download: JianguoyunDownloadState::NotDownloaded,
             reading: None,
+            cover: None,
         }
     }
 
@@ -189,6 +192,7 @@ impl JianguoyunEntry {
             format: format.to_string(),
             download: JianguoyunDownloadState::NotDownloaded,
             reading: None,
+            cover: None,
         }
     }
 }
@@ -474,7 +478,8 @@ fn download_control(t: &mut Tree, s: &Styles, entry: &JianguoyunEntry, row: usiz
 /// The row of a book: its cover, its name and its download control.
 fn book_row(t: &mut Tree, s: &Styles, entry: &JianguoyunEntry, row: usize) -> (NodeId, NodeId) {
     let cover = Cover::new(&entry.name, &entry.format, s.family)
-        .with_source_tag(super::library::BookSource::Jianguoyun.label());
+        .with_source_tag(super::library::BookSource::Jianguoyun.label())
+        .with_image(entry.cover.clone());
     let cover_node = t.custom(cover);
     let cover_box = t.fixed(Some(108), Some(144), Some(cover_node));
 

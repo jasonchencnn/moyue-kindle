@@ -777,16 +777,14 @@ impl App {
         if self.cloud.downloading.as_deref() != Some(hash) {
             return;
         }
-        self.cancel_cloud_on_leave();
-    }
-
-    /// Leaving the cloud shelf stops its download: the reader asked to go
-    /// somewhere else.
-    pub(crate) fn cancel_cloud_on_leave(&self) {
         if let Some(cancel) = &self.cloud.cancel {
             cancel.store(true, Ordering::SeqCst);
         }
     }
+
+    /// Retained as a no-op: downloads are managed by the unified App-level
+    /// downloader and continue running across page/channel switches.
+    pub(crate) fn cancel_cloud_on_leave(&self) {}
 
     /// Download the cloud book `hash`, or open it if it is local.
     pub(crate) fn start_cloud_download(
@@ -845,6 +843,14 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cloud.cancel = Some(cancel.clone());
         let ui_book = book.clone();
+        self.downloads.start(
+            crate::downloader::DownloadChannel::Readest,
+            hash.clone(),
+            book.title.clone(),
+            Some(cancel.clone()),
+            Some(crate::downloader::RetryPayload::Readest { hash: hash.clone() }),
+        );
+        let _ = self.sync_download_status_bar(false);
 
         self.net.spawn("cloud-download", move |tx| {
             let client = SyncClient::with_session_store(
@@ -888,7 +894,11 @@ impl App {
                 result,
             }
         });
-        self.show_cloud(Refresh::Auto, self.list_page())
+        if matches!(self.screen, Screen::Cloud(_)) {
+            self.show_cloud(Refresh::Auto, self.list_page())
+        } else {
+            Ok(())
+        }
     }
 
     /// Progress of a cloud download, as a percentage of the whole.
@@ -906,6 +916,15 @@ impl App {
         }
         let prev = self.cloud.download_progress;
         self.cloud.download_progress = Some((bytes, total));
+        self.downloads.update_progress(
+            crate::downloader::DownloadChannel::Readest,
+            &hash,
+            crate::downloader::DownloadProgress::Bytes {
+                received: bytes,
+                total,
+            },
+        );
+        let _ = self.sync_download_status_bar(true);
         let should_redraw = match (prev, total) {
             (None, _) => true,
             (Some((prev_bytes, Some(prev_total))), Some(cur_total))
@@ -919,7 +938,7 @@ impl App {
         };
         if should_redraw && matches!(self.screen, Screen::Cloud(_)) {
             let page = self.list_page();
-            self.show_cloud(Refresh::Auto, page)?;
+            self.show_cloud(Refresh::Transient, page)?;
         }
         Ok(())
     }
@@ -963,6 +982,8 @@ impl App {
                 // walk refreshes known books and admits this path alone
                 // (UX-112).
                 self.cloud.record_download(self.lib.data_dir(), &hash);
+                self.downloads
+                    .set_admitting(crate::downloader::DownloadChannel::Readest, &hash);
                 self.admit_explicit_file(&path);
                 self.cloud.failed = None;
                 self.cloud.message = Some(downloaded_ready(&title));
@@ -973,12 +994,20 @@ impl App {
                 // A cancel is the reader's own choice: the row goes back to
                 // "download", it is not marked as a failure.
                 if matches!(e, DownloadError::Http(HttpError::Cancelled)) {
+                    self.downloads
+                        .mark_cancelled(crate::downloader::DownloadChannel::Readest, &hash);
                     self.cloud.failed = None;
                 } else {
+                    self.downloads.mark_failed(
+                        crate::downloader::DownloadChannel::Readest,
+                        &hash,
+                        message.clone(),
+                    );
                     self.cloud.failed = Some((hash, message));
                 }
             }
         }
+        let _ = self.sync_download_status_bar(false);
         if matches!(self.screen, Screen::Cloud(_)) {
             self.show_cloud(Refresh::Auto, page)?;
         }

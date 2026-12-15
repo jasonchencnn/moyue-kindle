@@ -167,23 +167,20 @@ pub fn build_alpha_button(
         s.font_xs().bold().gray(INK)
     };
     let label = t.label(&label_text, style);
-    let centered = t.align(0.5, 0.5, label);
-    let pad = t.pad(Insets::vh(0, 16), centered);
-    let box_node = if active {
-        Node::column(0)
-            .bg(INK)
-            .border(2, INK, 18)
-            .action(act)
-            .feedback(Feedback::Invert)
-    } else {
-        Node::column(0)
-            .bg(PAPER)
-            .border(2, INK, 18)
-            .action(act)
-            .feedback(Feedback::Invert)
-    };
-    let btn = t.add(box_node, [pad]);
-    t.fixed(Some(MIN_TARGET), Some(MIN_TARGET), Some(btn))
+    let pad = t.pad(Insets::vh(0, 14), label);
+    let center = t.add(Node::row(0).cross(Cross::Center), [pad]);
+    let bg = if active { INK } else { PAPER };
+    t.add(
+        Node::new(Kind::Fixed {
+            w: None,
+            h: Some(52),
+        })
+        .bg(bg)
+        .border(2, INK, 12)
+        .action(act)
+        .feedback(Feedback::Invert),
+        [center],
+    )
 }
 
 /// Builds a high-contrast e-ink bottom-sheet overlay containing all 27 A–Z / `#`

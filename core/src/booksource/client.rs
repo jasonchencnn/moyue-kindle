@@ -11,7 +11,7 @@ use crate::booksource::model::{
     is_epub_response, validate_device_id, ApiErrorResponse, BookSourceConfig, BookSourceError,
     BookTocRequest, BookTocResponse, BuildEpubRequest, BuildEpubTask, CheckUpdateBook,
     CheckUpdatesRequest, CheckUpdatesResponse, RegisterDeviceRequest, RegisterDeviceResponse,
-    SearchResponse, SourcesResponse, USER_AGENT,
+    SearchResponse, SourceRuleResponse, SourcesResponse, USER_AGENT,
 };
 use crate::sync::transport::{HttpRequest, HttpResponse, HttpTransport};
 
@@ -106,6 +106,15 @@ impl<T: HttpTransport> BookSourceClient<T> {
         let req = self.authed_get(&url)?;
         let response = self.transport.send(req)?;
         parse_json_response(&response, &[200])
+    }
+
+    /// 2b. `GET /api/v1/source-rule` — fetch the full Legado rule JSON for one book source.
+    pub fn get_source_rule(&self, source_url: &str) -> Result<serde_json::Value, BookSourceError> {
+        let url = self.config.source_rule_url(source_url)?;
+        let req = self.authed_get(&url)?;
+        let response = self.transport.send(req)?;
+        let parsed: SourceRuleResponse = parse_json_response(&response, &[200])?;
+        Ok(parsed.source)
     }
 
     /// 3. `GET /api/v1/search` — aggregated search across all enabled sources or one `source_url`.
@@ -935,5 +944,55 @@ mod tests {
             client.list_sources(),
             Err(BookSourceError::Network(_))
         ));
+    }
+
+    #[test]
+    fn get_source_rule_fetches_and_parses_legado_rule_object() {
+        let rule_body = r#"{
+            "ok": true,
+            "source": {
+                "bookSourceUrl": "https://example.com",
+                "bookSourceName": "示例书源",
+                "searchUrl": "/search?q={{key}}",
+                "ruleToc": {
+                    "chapterList": "ul.toc@li",
+                    "chapterName": "a@text",
+                    "chapterUrl": "a@href"
+                },
+                "ruleContent": {
+                    "content": "div.content@html"
+                }
+            }
+        }"#;
+        let client = BookSourceClient::new(
+            authed_config(),
+            MockTransport::new(vec![
+                Ok(HttpResponse::new(200, rule_body.as_bytes())),
+                Ok(HttpResponse::new(
+                    404,
+                    br#"{"ok":false,"code":"NOT_FOUND","message":"not found"}"#.as_slice(),
+                )),
+            ]),
+        );
+
+        assert!(matches!(
+            client.get_source_rule("   "),
+            Err(BookSourceError::BadRequest(_))
+        ));
+        let rule = client.get_source_rule("https://example.com").unwrap();
+        assert_eq!(rule["bookSourceName"], "示例书源");
+        assert_eq!(rule["ruleContent"]["content"], "div.content@html");
+
+        assert!(matches!(
+            client.get_source_rule("https://missing.example"),
+            Err(BookSourceError::NotFound(_))
+        ));
+
+        let reqs = client.transport().recorded();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0].url,
+            "https://me.chen-cn.top:8443/moyue/sources/api/v1/source-rule?source_url=https%3A%2F%2Fexample.com"
+        );
     }
 }

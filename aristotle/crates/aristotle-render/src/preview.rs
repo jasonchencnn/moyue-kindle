@@ -18,7 +18,6 @@ use std::sync::OnceLock;
 use plato_core::anyhow::{format_err, Error};
 
 use crate::crengine::PagedDoc;
-use crate::page::apply_bw_enhance_slice;
 use crate::style::Style;
 
 /// A rendered preview, row-major 8-bit grayscale.
@@ -134,10 +133,7 @@ pub fn render(style: &Style, width: u32, height: u32) -> Result<PreviewImage, Er
 
     let path = sample_epub()?;
     let mut doc = PagedDoc::open_moyue(path, &preview, None, 0.0, false)?;
-    let mut buffer = doc.render_page(0)?;
-    if preview.bw_enhance {
-        apply_bw_enhance_slice(buffer.pixels_mut());
-    }
+    let buffer = doc.render_page(0)?;
     Ok(PreviewImage {
         width: buffer.width(),
         height: buffer.height(),

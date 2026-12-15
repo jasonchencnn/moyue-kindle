@@ -64,6 +64,7 @@ mod custom_quotes;
 mod device;
 mod device_settings;
 mod dict;
+mod downloader;
 mod fonts;
 mod jianguoyun;
 mod launcher;
@@ -112,6 +113,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use aristotle_hal::accelerometer;
 use aristotle_hal::bluetooth;
 use aristotle_hal::input::{monotonic_us, Input, Key, Phase as HalPhase};
 use aristotle_hal::platform::Platform;
@@ -808,6 +810,7 @@ fn build_app(
         moyue: moyue::State::default(),
         booksource,
         zlibrary: zlibrary::State::default(),
+        downloads: downloader::DownloadManager::default(),
         typeset_preview: None,
         jianguoyun: jianguoyun::JianguoyunState::default(),
         weread: weread::WereadState::new(),
@@ -816,6 +819,10 @@ fn build_app(
         dict_search_dirs: dict_dirs(args),
         font_faces: HashMap::new(),
         device_caps: device_settings::DeviceCaps::detect(),
+        auto_orientation: None,
+        gravity: accelerometer::Sensors::new(),
+        gravity_debounce: accelerometer::Debounce::new(),
+        gravity_poll_at: Instant::now(),
         reboot_armed: false,
         cache_status: None,
         font_picker_return: None,
@@ -1297,6 +1304,11 @@ enum Screen {
         #[allow(dead_code)]
         view: ui_ota::OtaUi,
     },
+    /// Unified Download Manager screen across all channels.
+    Downloads {
+        back: SoonBack,
+        view: aristotle_ui::screens::downloads::DownloadsUi,
+    },
 }
 
 /// Where the page of a feature that is not built yet leads back to.
@@ -1717,6 +1729,17 @@ struct App {
     quotes: QuotePool,
     /// Probed hardware capabilities (keys, warmth, ALS, accelerometer).
     device_caps: device_settings::DeviceCaps,
+    /// Physical gravity orientation last adopted while [`Orientation::Auto`]
+    /// is active (`None` on locked orientations and before the first reading).
+    ///
+    /// [`Orientation::Auto`]: aristotle_screen::Orientation::Auto
+    auto_orientation: Option<aristotle_screen::Orientation>,
+    /// The gravity sources the device exposes (see `aristotle_hal::accelerometer`).
+    gravity: accelerometer::Sensors,
+    /// Debounces gravity readings so a wobble does not turn the screen.
+    gravity_debounce: accelerometer::Debounce,
+    /// When the gravity sources are next polled.
+    gravity_poll_at: Instant,
     /// Two-tap confirmation state for device reboot.
     reboot_armed: bool,
     /// Short feedback line after clearing layout caches.
@@ -1786,6 +1809,7 @@ struct App {
     jianguoyun: jianguoyun::JianguoyunState,
     booksource: booksource::State,
     zlibrary: zlibrary::State,
+    downloads: downloader::DownloadManager,
     /// Cached engine-rendered typesetting preview: the settings it was drawn
     /// for, then the picture.
     typeset_preview: Option<(String, aristotle_ui::widgets::GrayImage)>,
@@ -2364,6 +2388,11 @@ fn in_range(id: u32, first: u32, n: usize) -> Option<usize> {
 const LAYOUT_POLL: Duration = Duration::from_millis(200);
 const IDLE_PAGINATION_DELAY: Duration = Duration::from_millis(400);
 
+/// How often the gravity sensor is read while the orientation follows it
+/// (`Orientation::Auto`). The reading is debounced in the HAL, so this only
+/// has to notice a turn in time.
+const GRAVITY_POLL: Duration = Duration::from_secs(1);
+
 /// How many covers the background fill applies before the index is written
 /// (covers.rs). The thumbnails are on disk already; this only bounds how
 /// much of that work a power cut can throw away.
@@ -2546,6 +2575,7 @@ impl App {
             Screen::KeySettings { ids, .. } => Some(ids.loading),
             Screen::Network(ns) => ns.frame.as_ref().map(|f| f.loading),
             Screen::WifiTransfer { view, .. } => Some(view.loading),
+            Screen::Downloads { view, .. } => Some(view.loading),
             Screen::Marks { loading, .. } => Some(*loading),
             _ => None,
         }
@@ -4800,6 +4830,24 @@ impl App {
                         self.covers_fill = None;
                         self.covers_fill_started = false;
                         self.jianguoyun.indexing.clear();
+                        self.downloads.finish_admitting_for(
+                            downloader::DownloadChannel::Readest,
+                            |hash| self.lib.book(hash).map(|r| r.id.clone()),
+                        );
+                        self.downloads.finish_admitting_for(
+                            downloader::DownloadChannel::Moyue,
+                            |hash| self.lib.book(hash).map(|r| r.id.clone()),
+                        );
+                        self.downloads.finish_admitting_for(
+                            downloader::DownloadChannel::Jianguoyun,
+                            |rel| {
+                                self.jianguoyun
+                                    .hash_of(rel)
+                                    .and_then(|h| self.lib.book(h))
+                                    .map(|r| r.id.clone())
+                            },
+                        );
+                        let _ = self.sync_download_status_bar(false);
                         if matches!(self.screen, Screen::Cloud(_)) {
                             let page = self.list_page();
                             self.show_cloud(Refresh::Auto, page)?;
@@ -4808,6 +4856,14 @@ impl App {
                         } else if matches!(self.screen, Screen::JianguoyunShelf(_)) {
                             let page = self.list_page();
                             self.show_jianguoyun_shelf(Refresh::Auto, page)?;
+                        } else if matches!(self.screen, Screen::Library { .. }) {
+                            let page = self.list_page();
+                            self.show_library_at(Refresh::Auto, page)?;
+                        } else if matches!(self.screen, Screen::Home { .. }) {
+                            let page = self.home_page_now();
+                            self.show_home_at(Refresh::Auto, page)?;
+                        } else if matches!(self.screen, Screen::Downloads { .. }) {
+                            self.repaint_downloads(Refresh::Auto)?;
                         }
                     }
                     _ => {
@@ -5005,9 +5061,9 @@ impl App {
         }
         if finished {
             self.covers_fill = None;
-            if changed {
-                self.repaint_covers()?;
-            }
+        }
+        if changed {
+            self.repaint_covers()?;
         }
         Ok(())
     }
@@ -5019,6 +5075,34 @@ impl App {
             Screen::Cloud(_) => {
                 let page = self.list_page();
                 self.show_cloud(Refresh::Auto, page)
+            }
+            Screen::MoyueCloud(_) => {
+                let page = self.list_page();
+                self.render_moyue_cloud(Refresh::Auto, page)
+            }
+            Screen::WereadShelf(_) => {
+                let page = self.list_page();
+                self.show_weread_shelf(Refresh::Auto, page)
+            }
+            Screen::JianguoyunShelf(_) => {
+                let page = self.list_page();
+                self.show_jianguoyun_shelf(Refresh::Auto, page)
+            }
+            Screen::Search { .. } => self.repaint_search(Refresh::Auto),
+            Screen::BookSource => self.show_booksource(Refresh::Auto),
+            Screen::ZLibrary => self.show_zlibrary(Refresh::Auto),
+            Screen::ShelfBooksManage { .. } => {
+                let page = self.list_page();
+                if let Screen::ShelfBooksManage { choices, .. } = &mut self.screen {
+                    for choice in choices.iter_mut() {
+                        if choice.cover.is_none() {
+                            if let Some(rec) = self.lib.book(&choice.id) {
+                                choice.cover = self.covers.get(&self.lib, rec);
+                            }
+                        }
+                    }
+                }
+                self.repaint_shelf_books_manager(Refresh::Auto, page)
             }
             _ => Ok(()),
         }
@@ -5367,12 +5451,13 @@ impl App {
             underline_scope: self.prefs.underline_scope.min(1),
             fine_typesetting: self.prefs.fine_typesetting,
             embedded_fonts: self.prefs.embedded_fonts,
-            fine_locks_fonts: false,
+            // The font pickers are locked while book CSS keeps its own fonts.
+            fine_locks_fonts: self.prefs.fine_typesetting && self.prefs.embedded_fonts,
             fine_locks_spacing: false,
             bw_enhance: self.prefs.bw_enhance,
             font_weight: self.prefs.font_weight,
             writing_mode: self.prefs.writing_mode.min(1),
-            orientation: self.prefs.orientation.min(3),
+            orientation: self.orientation_index(),
             trim_index: 0,
             anim_enabled: false,
             anim_speed: 1,
@@ -5526,6 +5611,12 @@ impl App {
                 .show_settings(Refresh::Full, page)
                 .map(|_| Flow::Continue);
         }
+        if let Some(tab) = ui_typeset::tab_from_action(id) {
+            ui_typeset::set_active_tab(tab);
+            return self
+                .show_typeset(Refresh::Auto, view, page)
+                .map(|_| Flow::Continue);
+        }
         let mut prefs_changed = false;
         match id {
             a::PREV_CJK_PAGE => view.cjk_page = view.cjk_page.saturating_sub(1),
@@ -5647,11 +5738,13 @@ impl App {
             }
             i if (a::FINE_BASE..a::FINE_BASE + 2).contains(&i) => {
                 view.fine_typesetting = i == a::FINE_BASE;
+                view.fine_locks_fonts = view.fine_typesetting && view.embedded_fonts;
                 self.prefs.fine_typesetting = view.fine_typesetting;
                 prefs_changed = true;
             }
             i if (a::EMBEDDED_FONTS_BASE..a::EMBEDDED_FONTS_BASE + 2).contains(&i) => {
                 view.embedded_fonts = i == a::EMBEDDED_FONTS_BASE;
+                view.fine_locks_fonts = view.fine_typesetting && view.embedded_fonts;
                 self.prefs.embedded_fonts = view.embedded_fonts;
                 prefs_changed = true;
             }
@@ -5737,10 +5830,14 @@ impl App {
         } else {
             tr(Msg::DeviceSettingsWifiDisconnected).to_string()
         };
-        let bt_summary = if bluetooth::status_fast().powered {
-            tr(Msg::DeviceSettingsBtOn).to_string()
+        let bt_summary = if self.device_caps.has_bluetooth {
+            if bluetooth::status_fast().powered {
+                tr(Msg::DeviceSettingsBtOn).to_string()
+            } else {
+                tr(Msg::DeviceSettingsBtOff).to_string()
+            }
         } else {
-            tr(Msg::DeviceSettingsBtOff).to_string()
+            String::new()
         };
         let time_now = system::local_time()
             .map(|lt| aristotle_screen::format_clock_hm(lt.hour, lt.minute, system::clock_24h()))
@@ -5753,9 +5850,13 @@ impl App {
             .map(time_ui::timezone_label)
             .unwrap_or("UTC");
         let time_summary = format!("{time_now} · {tz_short}");
-        let key_summary = keys_ui::touch_zone_label(aristotle_screen::TouchZoneLayout::from_index(
-            self.prefs.touch_zone_layout,
-        ));
+        let key_summary = if self.device_caps.has_page_keys {
+            keys_ui::page_key_direction_label(self.prefs.invert_page_keys)
+        } else {
+            keys_ui::touch_zone_label(aristotle_screen::TouchZoneLayout::from_index(
+                self.prefs.touch_zone_layout,
+            ))
+        };
         let orient_summary = device_settings::orientation_label(
             aristotle_screen::Orientation::from_index(self.prefs.orientation),
         );
@@ -5845,11 +5946,12 @@ impl App {
                     self.prefs.reader_bars.to_config().preset,
                 )),
                 wifi_settings: Some(&wifi_summary),
-                bluetooth_settings: Some(&bt_summary),
-                tts_settings: Some(&tts_summary),
+                bluetooth_settings: self.device_caps.has_bluetooth.then_some(bt_summary.as_str()),
+                tts_settings: self.device_caps.has_bluetooth.then_some(&tts_summary),
                 proxy_settings: Some(proxy_summary),
                 time_settings: Some(&time_summary),
                 key_settings: Some(key_summary),
+                key_settings_has_hw: self.device_caps.has_page_keys,
                 warmth: self
                     .device_caps
                     .has_warm_light
@@ -8644,6 +8746,9 @@ impl App {
                     .map(|_| Flow::Continue);
             }
             a::BLUETOOTH_SETTINGS => {
+                if !self.device_caps.has_bluetooth {
+                    return Ok(Flow::Continue);
+                }
                 return self.open_bluetooth_settings(page).map(|_| Flow::Continue);
             }
             a::TTS_SETTINGS => {
@@ -9260,10 +9365,24 @@ impl App {
     /// the screen come back.
     fn wake(&mut self, by_powerd: bool) -> Result<(), Error> {
         self.sleep_watch = None;
+        // Read the gravity orientation *before* forcing fb0's rotation back:
+        // powerd may have turned the framebuffer while the device slept, and
+        // that drift is the physical orientation. Reading it first lets the
+        // screen follow the device without ever desynchronizing the
+        // touchscreen transform locked at startup.
+        let wake_orientation = if self.auto_orientation_active() {
+            self.read_gravity_orientation()
+        } else {
+            None
+        };
         // Never allow the Kindle's native accelerometer/powerd to flip fb0's
         // rotation on wakeup behind our back, which would desync display from
         // the touchscreen transform locked at startup.
         let rotate_drifted = self.panel.enforce_fb_rotate().unwrap_or(false);
+        let auto_rotated = wake_orientation.is_some_and(|orientation| {
+            self.auto_orientation != Some(orientation)
+                && self.adopt_gravity_orientation(orientation)
+        });
         self.startup_watch = Some(StartupWatch {
             until: Instant::now() + Duration::from_secs(3),
             repairs: 6,
@@ -9318,19 +9437,47 @@ impl App {
                 Some(Box::new(prev)),
             );
         }
-        let refresh =
-            if !rotate_drifted && self.prefs.sleep_screen == prefs::SleepScreen::LastScreen {
-                Refresh::Auto
-            } else {
-                Refresh::Full
-            };
+        if auto_rotated && matches!(self.screen, Screen::Reader(_)) {
+            // The book was laid out for the old page geometry: reflow it for
+            // the new orientation instead of repainting the old page into a
+            // turned canvas.
+            if let Screen::Reader(r) = &mut self.screen {
+                r.menu_open = false;
+                r.overlay = Overlay::None;
+                r.gestures.reset();
+            }
+            self.home_clock = clock_minute();
+            self.relayout_reader_for_orientation()?;
+            self.stats_page_shown();
+            return self.render_ui();
+        }
+        let refresh = if auto_rotated
+            || rotate_drifted
+            || self.prefs.sleep_screen != prefs::SleepScreen::LastScreen
+        {
+            Refresh::Full
+        } else {
+            Refresh::Auto
+        };
         self.repaint_screen(refresh)
     }
 
     /// Apply a screen orientation change immediately via software rotation,
     /// resizing the logical UI canvas and clearing stale prewarmed pages.
     fn apply_orientation(&mut self, orientation: aristotle_screen::Orientation) {
-        let rot = panel::soft_rotate_for(orientation);
+        use aristotle_screen::Orientation;
+        // Auto keeps the last gravity-resolved step until the next reading;
+        // every locked orientation applies its own at once and stops polling.
+        if orientation == Orientation::Auto {
+            self.auto_orientation = None;
+            self.gravity_debounce.reset(None);
+            self.gravity_poll_at = Instant::now();
+        } else {
+            self.auto_orientation = Some(orientation);
+            self.gravity_debounce.reset(Some(orientation));
+            self.gravity_poll_at = Instant::now() + GRAVITY_POLL;
+        }
+        let rot = panel::soft_rotate_for(orientation).unwrap_or_else(|| self.panel.soft_rotate());
         let old_size = self.panel.size();
         self.panel.set_soft_rotate(rot);
         let (lw, lh) = self.panel.size();
@@ -9339,6 +9486,100 @@ impl App {
             self.prewarm.cancel();
         }
         self.ui.reset_gestures();
+    }
+
+    /// The orientation index to hand the typesetting sheet.
+    ///
+    /// [`Orientation::Auto`] is a real choice on hardware with an
+    /// accelerometer and must survive the trip to the UI as index 4; without
+    /// one, the stored index is clamped to the four concrete orientations.
+    ///
+    /// [`Orientation::Auto`]: aristotle_screen::Orientation::Auto
+    fn orientation_index(&self) -> usize {
+        if self.device_caps.has_accelerometer {
+            self.prefs.orientation
+        } else {
+            self.prefs.orientation.min(3)
+        }
+    }
+
+    /// Whether the orientation setting follows the gravity sensor.
+    fn auto_orientation_active(&self) -> bool {
+        self.device_caps.has_accelerometer
+            && aristotle_screen::Orientation::from_index(self.prefs.orientation)
+                == aristotle_screen::Orientation::Auto
+    }
+
+    /// Read the physical orientation now.
+    ///
+    /// The kernel `fb0` rotation is read first, before
+    /// [`Panel::enforce_fb_rotate`] forces it back to the startup value: its
+    /// drift is exact evidence of the turn, and it never disturbs the
+    /// touchscreen transform. Without a drift, sysfs or `winmgr` may know.
+    fn read_gravity_orientation(&mut self) -> Option<aristotle_screen::Orientation> {
+        let startup = self.panel.rotate();
+        let drift = match self.panel.kernel_rotate() {
+            Ok(current) if current != startup => Some((startup, current)),
+            _ => None,
+        };
+        self.gravity.read(drift)
+    }
+
+    /// Adopt a gravity reading and apply its software rotation without
+    /// drawing. Returns whether the effective rotation changed.
+    ///
+    /// Used on wake, where waiting for the debounce would leave the old
+    /// rotation on the panel although the device has been turned.
+    fn adopt_gravity_orientation(&mut self, orientation: aristotle_screen::Orientation) -> bool {
+        self.auto_orientation = Some(orientation);
+        self.gravity_debounce.reset(Some(orientation));
+        self.gravity_poll_at = Instant::now() + GRAVITY_POLL;
+        let current = self.panel.soft_rotate();
+        let rot = panel::soft_rotate_for(orientation).unwrap_or(current);
+        if current == rot {
+            return false;
+        }
+        self.apply_orientation(orientation);
+        self.gravity_poll_at = Instant::now() + GRAVITY_POLL;
+        true
+    }
+
+    /// Poll the gravity sensor while [`Orientation::Auto`] is active, apply a
+    /// settled turn, and keep the kernel `fb0` rotation locked to startup.
+    ///
+    /// [`Orientation::Auto`]: aristotle_screen::Orientation::Auto
+    fn poll_auto_orientation(&mut self) -> Result<(), Error> {
+        if self.asleep.is_some()
+            || self.usb_mode == UsbMode::DriveMode
+            || !self.auto_orientation_active()
+        {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now < self.gravity_poll_at {
+            return Ok(());
+        }
+        self.gravity_poll_at = now + GRAVITY_POLL;
+        let sample = self.read_gravity_orientation();
+        // The kernel must never keep its own rotation: our software rotation
+        // is the only one applied, so the touchscreen transform stays aligned
+        // with the panel.
+        if self.panel.enforce_fb_rotate().unwrap_or(false) {
+            perf!("gravity: kernel fb0 rotate drifted; locked it back to startup");
+        }
+        let Some(orientation) = self.gravity_debounce.update(sample, now) else {
+            return Ok(());
+        };
+        if !self.adopt_gravity_orientation(orientation) {
+            return Ok(());
+        }
+        if matches!(self.screen, Screen::Reader(_)) {
+            self.relayout_reader_for_orientation()?;
+            self.render_ui()?;
+        } else {
+            self.repaint_screen(Refresh::Full)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9585,6 +9826,7 @@ impl App {
             Screen::Mine => self.show_mine(refresh),
             Screen::About => self.show_about(refresh),
             Screen::Ota { .. } => self.show_ota(refresh),
+            Screen::Downloads { .. } => self.repaint_downloads(refresh),
             Screen::ComingSoon { title, back } => {
                 let title = title.clone();
                 self.show_coming_soon(refresh, &title, *back)
@@ -9948,6 +10190,10 @@ impl App {
         if let Some(d) = self.clock_deadline() {
             timeout = timeout.min(d);
         }
+        // While the orientation follows gravity, read it on time.
+        if self.asleep.is_none() && self.auto_orientation_active() {
+            timeout = timeout.min(self.gravity_poll_at.saturating_duration_since(now));
+        }
         if self.asleep.is_none() {
             if let Some(d) = self.time_sync.deadline() {
                 timeout = timeout.min(d.saturating_duration_since(now));
@@ -9976,9 +10222,18 @@ impl App {
         let Screen::Reader(r) = &self.screen else {
             return false;
         };
-        let cfg = &r.session.style.bar_config;
-        (cfg.show_header && cfg.header_slots.contains(&aristotle_screen::BarItem::Clock))
-            || (cfg.show_footer && cfg.footer_slots.contains(&aristotle_screen::BarItem::Clock))
+        Self::reader_bars_show_clock(&r.session.style.bar_config)
+    }
+
+    /// Whether a reader bar configuration displays a live clock.
+    ///
+    /// The clock is either its own slot or part of [`BarItem::DeviceStatusGroup`],
+    /// which is the default top-right slot and draws Wi-Fi, battery and time
+    /// together. Both count, in a visible header or footer.
+    ///
+    /// [`BarItem::DeviceStatusGroup`]: aristotle_screen::BarItem::DeviceStatusGroup
+    fn reader_bars_show_clock(cfg: &aristotle_screen::ReaderBarConfig) -> bool {
+        cfg.shows_clock()
     }
 
     /// How long until the visible clock shows a new minute.
@@ -9999,7 +10254,13 @@ impl App {
             return None;
         }
         let t = system::local_time()?;
-        Some(Duration::from_secs((60 - t.second as u64).clamp(1, 60)))
+        // `local_time` only carries whole seconds, so the wake-up may land a
+        // fraction of a second before the minute actually turns. A 100 ms
+        // cushion makes sure `minute` has advanced when the loop wakes.
+        Some(
+            Duration::from_secs((60 - t.second as u64).clamp(1, 60))
+                + Duration::from_millis(100),
+        )
     }
 
     /// Refresh the visible clock across screens whenever the minute turns.
@@ -10057,16 +10318,24 @@ impl App {
                 let page = *page;
                 self.show_settings(Refresh::Auto, page)?;
             }
-            Screen::Reader(r)
-                if !r.menu_open && r.overlay.is_none() && self.reader_shows_clock() =>
-            {
-                self.home_clock = (t.hour, t.minute);
+            Screen::Reader(_) if self.reader_shows_clock() => {
+                // Always hand the new time to the session, even under a menu
+                // or a popup: the status change drops the cached pages, so
+                // the page drawn when they close already carries the right
+                // clock instead of a stale one.
                 let bar_status = self.device_bar_status();
-                if let Screen::Reader(r) = &mut self.screen {
-                    r.session.set_bar_status(bar_status);
+                let redraw = match &mut self.screen {
+                    Screen::Reader(r) => {
+                        r.session.set_bar_status(bar_status);
+                        !r.menu_open && r.overlay.is_none()
+                    }
+                    _ => false,
+                };
+                self.home_clock = (t.hour, t.minute);
+                if redraw {
+                    self.rebuild_reader(Refresh::Auto)?;
+                    self.render_ui()?;
                 }
-                self.rebuild_reader(Refresh::Auto)?;
-                self.render_ui()?;
             }
             _ => {
                 self.home_clock = (t.hour, t.minute);
@@ -10425,6 +10694,7 @@ impl App {
             | Screen::MoyueCloud(_)
             | Screen::WereadLogin
             | Screen::Ota { .. }
+            | Screen::Downloads { .. }
             | Screen::WereadShelf(_)
             | Screen::JianguoyunLogin
             | Screen::JianguoyunShelf(_)
@@ -10500,6 +10770,7 @@ impl App {
         self.poll_pending_loading()?;
         self.poll_time_sync()?;
         self.tick_clock()?;
+        self.poll_auto_orientation()?;
         // Snapshots ahead of time: only on the library screen (not the
         // settings), with no book opening and no screensaver.
         if self.prewarm_allowed() {
@@ -10756,8 +11027,9 @@ impl App {
         } else {
             self.wifi_status.clone()
         };
-        let bluetooth_on =
-            matches!(self.panel, Panel::Device(_)) && bluetooth::status_fast().powered;
+        let bluetooth_on = self.device_caps.has_bluetooth
+            && matches!(self.panel, Panel::Device(_))
+            && bluetooth::status_fast().powered;
         let state = QuickPanelState {
             frontlight_on: self.light_step() > 0,
             auto_brightness: self.prefs.auto_brightness,
@@ -10765,6 +11037,7 @@ impl App {
             wifi_on: wifi.enabled && !wifi.airplane_mode,
             airplane_mode: wifi.airplane_mode,
             bluetooth_on,
+            hide_bluetooth: !self.device_caps.has_bluetooth,
             orientation: Orientation::from_index(orientation),
             ..QuickPanelState::default()
         };
@@ -10865,12 +11138,12 @@ impl App {
                 return Err(std::io::Error::other("Bluetooth operation in progress"));
             }
             let wifi = aristotle_hal::wifi::status();
-            let bt = bluetooth::status_fast();
-            if bt.powered {
+            let bt_was_on = self.device_caps.has_bluetooth && bluetooth::status_fast().powered;
+            if bt_was_on {
                 self.set_bluetooth_power(false)?;
             }
             if let Err(error) = self.set_quick_wifi(false) {
-                if bt.powered {
+                if bt_was_on {
                     let _ = self.set_bluetooth_power(true);
                 }
                 return Err(error);
@@ -10960,6 +11233,9 @@ impl App {
                     }
                 }
                 BLUETOOTH => {
+                    if !self.device_caps.has_bluetooth {
+                        return Ok(Flow::Continue);
+                    }
                     if let Err(error) = self.set_quick_bluetooth(!state.bluetooth_on) {
                         eprintln!("aristotle: quick panel Bluetooth: {error}");
                         state.action_failed = true;
@@ -10979,7 +11255,8 @@ impl App {
                     state.airplane_mode = wifi.airplane_mode;
                     self.wifi_refresh_at = Instant::now();
                     if id == AIRPLANE {
-                        state.bluetooth_on = bluetooth::status_fast().powered;
+                        state.bluetooth_on =
+                            self.device_caps.has_bluetooth && bluetooth::status_fast().powered;
                         if matches!(self.screen, Screen::BluetoothSettings { .. }) {
                             self.repaint_screen(Refresh::Auto)?;
                         }
@@ -11200,6 +11477,30 @@ impl App {
         Ok(Flow::Continue)
     }
 
+    /// Map a physical page-turn key press to a logical page turn direction,
+    /// respecting both the user's button-direction preference (`invert_page_keys`)
+    /// and the current screen orientation (`soft_rotate` 0..=3).
+    ///
+    /// - `soft_rotate == 0` (Portrait 0°): top key = `PageForward`, bottom key = `PageBack`.
+    /// - `soft_rotate == 2` (Portrait 180°): physical top/bottom swapped -> flip.
+    /// - `soft_rotate == 1` (Landscape 90° CW): buttons horizontal with former top on left -> flip so right = forward.
+    /// - `soft_rotate == 3` (Landscape 270° CW): buttons horizontal with former top on right -> keep.
+    fn resolve_page_key_turn(key: Key, invert_page_keys: bool, soft_rotate: u8) -> Turn {
+        let dir = match key {
+            Key::PageForward => Turn::Forward,
+            Key::PageBack => Turn::Back,
+        };
+        let orientation_flipped = matches!(soft_rotate % 4, 1 | 2);
+        if invert_page_keys ^ orientation_flipped {
+            match dir {
+                Turn::Forward => Turn::Back,
+                Turn::Back => Turn::Forward,
+            }
+        } else {
+            dir
+        }
+    }
+
     /// A press of one of the page-turn buttons. They turn pages in the
     /// reader; the menu and an overlay keep them.
     fn on_key(&mut self, key: Key) -> Result<Flow, Error> {
@@ -11215,16 +11516,8 @@ impl App {
         if self.ui.quick_panel_state().is_some() {
             return Ok(Flow::Continue);
         }
-        let mut dir = match key {
-            Key::PageForward => Turn::Forward,
-            Key::PageBack => Turn::Back,
-        };
-        if self.prefs.invert_page_keys ^ (self.panel.soft_rotate() == 2) {
-            dir = match dir {
-                Turn::Forward => Turn::Back,
-                Turn::Back => Turn::Forward,
-            };
-        }
+        let dir =
+            Self::resolve_page_key_turn(key, self.prefs.invert_page_keys, self.panel.soft_rotate());
         if matches!(self.screen, Screen::BookSource) {
             self.turn_booksource_page(dir == Turn::Forward)?;
             return Ok(Flow::Continue);
@@ -11407,6 +11700,7 @@ impl App {
             Screen::BookStats { .. } => self.on_book_stats_event(ev),
             Screen::About => self.on_about_event(ev),
             Screen::Ota { .. } => self.on_ota_event(ev),
+            Screen::Downloads { .. } => self.on_downloads_event(ev),
             Screen::ComingSoon { .. } => self.on_coming_soon_event(ev),
             Screen::Library { .. } => self.on_library_event(ev),
             Screen::Search { .. } => self.on_search_event(ev),
@@ -11607,6 +11901,7 @@ impl App {
                 );
             }
             a::ABOUT => self.show_about(Refresh::Full)?,
+            a::ENTRY_DOWNLOADS => self.show_downloads(Refresh::Full, SoonBack::Mine)?,
             a::ENTRY_OTA => self.show_ota(Refresh::Full)?,
             // The features the prototype links to are not built yet: they
             // open the page that says so.
@@ -12693,6 +12988,10 @@ impl App {
                 a::SEARCH => {
                     self.show_search(Refresh::Full)?;
                 }
+                a::DOWNLOADS => {
+                    let page = self.ui.tree.page(view.list).0;
+                    self.show_downloads(Refresh::Full, SoonBack::Library { page })?;
+                }
                 a::WIFI_TRANSFER => {
                     let page = self.ui.tree.page(view.list).0;
                     self.show_wifi_transfer(Refresh::Full, SoonBack::Library { page })?;
@@ -12975,10 +13274,30 @@ impl App {
         let keyboard = KeyboardState::new();
         let index = ui_search::SearchIndex::build(&ui_books);
         let mut tree = Tree::new();
-        let cover_ids = match &source {
-            SearchSource::Local { book_ids } => Some(book_ids.clone()),
-            SearchSource::Readest { hashes } => Some(hashes.clone()),
-            _ => None,
+        let cover_ids: Option<Vec<Option<String>>> = match &source {
+            SearchSource::Local { book_ids } => {
+                Some(book_ids.iter().cloned().map(Some).collect())
+            }
+            SearchSource::Readest { hashes } => {
+                Some(hashes.iter().cloned().map(Some).collect())
+            }
+            SearchSource::WeRead { book_ids } => Some(
+                book_ids
+                    .iter()
+                    .map(|id| self.weread.downloads.hash_of(id))
+                    .collect(),
+            ),
+            SearchSource::Jianguoyun { entries } => Some(
+                entries
+                    .iter()
+                    .map(|(rel, is_dir)| {
+                        (!*is_dir)
+                            .then(|| self.jianguoyun.hash_of(rel).map(str::to_string))
+                            .flatten()
+                    })
+                    .collect(),
+            ),
+            SearchSource::BookSource { .. } => None,
         };
         let (_root, search_ui) = ui_search::build_search_screen_with_options(
             &mut tree,
@@ -12988,6 +13307,7 @@ impl App {
                 cover_ids
                     .as_ref()
                     .and_then(|ids| ids.get(i))
+                    .and_then(|id| id.as_deref())
                     .and_then(|id| self.lib.book(id))
                     .and_then(|rec| self.covers.get(&self.lib, rec))
             },
@@ -13024,10 +13344,30 @@ impl App {
         };
         let facts = Facts::status(&self.battery);
         let status = facts.status_line();
-        let cover_ids = match source {
-            SearchSource::Local { book_ids } => Some(book_ids.clone()),
-            SearchSource::Readest { hashes } => Some(hashes.clone()),
-            _ => None,
+        let cover_ids: Option<Vec<Option<String>>> = match source {
+            SearchSource::Local { book_ids } => {
+                Some(book_ids.iter().cloned().map(Some).collect())
+            }
+            SearchSource::Readest { hashes } => {
+                Some(hashes.iter().cloned().map(Some).collect())
+            }
+            SearchSource::WeRead { book_ids } => Some(
+                book_ids
+                    .iter()
+                    .map(|id| self.weread.downloads.hash_of(id))
+                    .collect(),
+            ),
+            SearchSource::Jianguoyun { entries } => Some(
+                entries
+                    .iter()
+                    .map(|(rel, is_dir)| {
+                        (!*is_dir)
+                            .then(|| self.jianguoyun.hash_of(rel).map(str::to_string))
+                            .flatten()
+                    })
+                    .collect(),
+            ),
+            SearchSource::BookSource { .. } => None,
         };
         let mut tree = Tree::new();
         let (_root, new_view) = ui_search::build_search_screen_with_options(
@@ -13038,6 +13378,7 @@ impl App {
                 cover_ids
                     .as_ref()
                     .and_then(|ids| ids.get(i))
+                    .and_then(|id| id.as_deref())
                     .and_then(|id| self.lib.book(id))
                     .and_then(|rec| self.covers.get(&self.lib, rec))
             },
@@ -13331,10 +13672,15 @@ impl App {
         };
         let shelf_name = shelf.name.clone();
         let member_ids: HashSet<String> = shelf.book_ids.iter().cloned().collect();
-        let sorted = self.lib.query(&aristotle_library::Query {
-            sort: aristotle_library::SortKey::Pinyin,
-            ..aristotle_library::Query::default()
-        });
+        let sorted: Vec<_> = self
+            .lib
+            .query(&aristotle_library::Query {
+                sort: aristotle_library::SortKey::Pinyin,
+                ..aristotle_library::Query::default()
+            })
+            .into_iter()
+            .cloned()
+            .collect();
         let choices: Vec<ui_lib::ShelfBookChoice> = sorted
             .into_iter()
             .map(|rec| {
@@ -13345,12 +13691,14 @@ impl App {
                     .map(|a| a.name.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
+                let cover = self.covers.get(&self.lib, &rec);
                 ui_lib::ShelfBookChoice {
                     id: rec.id.clone(),
                     title: rec.meta.title.clone(),
                     author,
                     format: rec.format.name().to_uppercase(),
                     selected: member_ids.contains(&rec.id),
+                    cover,
                 }
             })
             .collect();
@@ -14274,7 +14622,7 @@ impl App {
         gestures.set_vertical(session.is_rtl_turns());
         gestures.set_touch_prefs(
             aristotle_screen::TouchZoneLayout::from_index(self.prefs.touch_zone_layout),
-            self.prefs.disable_touch_turn,
+            self.device_caps.has_page_keys && self.prefs.disable_touch_turn,
         );
         let opened_locator = session.progress(0).locator;
         let (opened_annotations, opened_tombstones) = self
@@ -15892,6 +16240,40 @@ pub(crate) use tests::memory_app_profile;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_clock_detection_covers_device_status_group_and_explicit_clock() {
+        use aristotle_screen::{BarItem, ReaderBarConfig, ReaderBarPreset};
+
+        // The default reader bar draws Wi-Fi, battery and the clock together
+        // in its top-right DeviceStatusGroup: that is a live clock too.
+        let default = ReaderBarConfig::default();
+        assert_eq!(default.header_slots[2], BarItem::DeviceStatusGroup);
+        assert!(App::reader_bars_show_clock(&default));
+
+        // An explicit Clock slot counts in the header or the footer.
+        let mut explicit = default;
+        explicit.header_slots = [BarItem::Clock, BarItem::None, BarItem::None];
+        explicit.footer_slots = [BarItem::None; 3];
+        assert!(App::reader_bars_show_clock(&explicit));
+
+        // Hidden bands draw no clock.
+        let mut hidden = default;
+        hidden.show_header = false;
+        hidden.show_footer = false;
+        assert!(!App::reader_bars_show_clock(&hidden));
+
+        // Visible bands whose slots carry no clock.
+        let mut no_clock = default;
+        no_clock.header_slots = [BarItem::BookTitle, BarItem::None, BarItem::ProgressPercent];
+        no_clock.footer_slots = [BarItem::ChapterTitle, BarItem::None, BarItem::ChapterPages];
+        assert!(!App::reader_bars_show_clock(&no_clock));
+
+        // The immersive preset hides both bands.
+        assert!(!App::reader_bars_show_clock(&ReaderBarConfig::for_preset(
+            ReaderBarPreset::Immersive
+        )));
+    }
 
     #[test]
     fn a_disconnected_scan_worker_leaves_a_retryable_report() {
@@ -17691,6 +18073,7 @@ mod tests {
         let root = library.join("documents");
         std::fs::create_dir_all(&root).unwrap();
         let mut app = memory_app(&library, &root);
+        app.device_caps.has_bluetooth = true;
         app.show_settings(Refresh::Full, 0).unwrap();
         app.open_quick_panel().unwrap();
         let tile = (0..app.ui.tree.len() as u32)

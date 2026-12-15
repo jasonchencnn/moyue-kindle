@@ -250,6 +250,21 @@ impl BookSourceConfig {
         Ok(format!("{}/api/v1/sources", self.normalized_base_url()?))
     }
 
+    /// URL for `GET /api/v1/source-rule?source_url=<encoded>`.
+    pub fn source_rule_url(&self, source_url: &str) -> Result<String, BookSourceError> {
+        let trimmed = source_url.trim();
+        if trimmed.is_empty() {
+            return Err(BookSourceError::BadRequest(
+                "source_url must not be empty".to_string(),
+            ));
+        }
+        Ok(format!(
+            "{}/api/v1/source-rule?source_url={}",
+            self.normalized_base_url()?,
+            url_encode(trimmed)
+        ))
+    }
+
     /// URL for `GET /api/v1/search?q=<query>&source_url=<optional>&page=<1-based>`.
     pub fn search_url(
         &self,
@@ -494,6 +509,14 @@ pub struct SourcesResponse {
     pub enabled_count: usize,
     #[serde(default)]
     pub sources: Vec<SourceSummary>,
+}
+
+/// Response body for `GET /api/v1/source-rule`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRuleResponse {
+    #[serde(default)]
+    pub ok: bool,
+    pub source: serde_json::Value,
 }
 
 /// One book item returned by `GET /api/v1/search` or `GET /api/v1/explore`.
@@ -1082,5 +1105,18 @@ mod tests {
         .unwrap();
         assert!(task.status.is_terminal());
         assert_eq!(task.status, BuildTaskStatus::Ready);
+    }
+
+    #[test]
+    fn source_rule_url_encodes_and_rejects_empty() {
+        let cfg = sample_config();
+        assert!(matches!(
+            cfg.source_rule_url("   "),
+            Err(BookSourceError::BadRequest(_))
+        ));
+        assert_eq!(
+            cfg.source_rule_url("https://example.com/src?a=1").unwrap(),
+            "https://me.chen-cn.top:8443/moyue/sources/api/v1/source-rule?source_url=https%3A%2F%2Fexample.com%2Fsrc%3Fa%3D1"
+        );
     }
 }

@@ -133,6 +133,15 @@ impl Page {
 
     /// Apply high-contrast B&W text enhancement to the visible pixels of this
     /// page (used when [`Style::bw_enhance`] is enabled).
+    /// Apply high-contrast B&W text enhancement to the visible pixels of this
+    /// page (used when [`Style::bw_enhance`] is enabled).
+    ///
+    /// This is a full-page, post-raster snap: it also flattens the
+    /// anti-aliasing ramp of every glyph edge, which is why it is only meant
+    /// for the legacy engines that have no native black-and-white text mode.
+    /// The Rust engine takes [`Style::bw_enhance`] as
+    /// `inkread_engine::LayoutSettings::force_bw_text` and inks non-black text
+    /// with pure black itself, keeping the glyph coverage smooth.
     pub fn apply_bw_enhance(&mut self) {
         let w = (self.width as usize).min(self.stride);
         for y in 0..self.height as usize {

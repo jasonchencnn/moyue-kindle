@@ -929,6 +929,10 @@ impl App {
         self.refresh_reader_sync_status()
     }
 
+    pub(crate) fn retry_moyue_download(&mut self, hash: String) -> Result<(), Error> {
+        self.start_moyue_download(hash, NodeId(0))
+    }
+
     fn start_moyue_download(&mut self, hash: String, node: NodeId) -> Result<(), Error> {
         if self.lib.book(&hash).is_some() {
             return self.open_book(&hash, Some(node));
@@ -976,6 +980,14 @@ impl App {
         let title = book.title.clone();
         self.moyue.shelf.cancel = Some(cancel.clone());
         self.moyue.shelf.downloading = Some(hash.clone());
+        self.downloads.start(
+            crate::downloader::DownloadChannel::Moyue,
+            hash.clone(),
+            title.clone(),
+            Some(cancel.clone()),
+            Some(crate::downloader::RetryPayload::Moyue { hash: hash.clone() }),
+        );
+        let _ = self.sync_download_status_bar(false);
         self.moyue.shelf.failed = None;
         self.moyue.library_message = Some(format!(
             "{}《{}》…",
@@ -1012,10 +1024,12 @@ impl App {
                 result,
             })
         });
-        if on_library {
+        if matches!(self.screen, Screen::Library { .. }) {
             self.show_library_at(Refresh::Auto, self.list_page())
-        } else {
+        } else if matches!(self.screen, Screen::MoyueCloud(_)) {
             self.render_moyue_cloud(Refresh::Auto, self.list_page())
+        } else {
+            Ok(())
         }
     }
 
@@ -1247,6 +1261,8 @@ impl App {
                 match result {
                     Ok(path) => {
                         self.record_moyue_book_path(&hash, &path);
+                        self.downloads
+                            .set_admitting(crate::downloader::DownloadChannel::Moyue, &hash);
                         if self
                             .moyue
                             .pending_open
@@ -1266,6 +1282,8 @@ impl App {
                         self.admit_explicit_file(&path);
                     }
                     Err(DownloadError::Http(aristotle_net::http::Error::Cancelled)) => {
+                        self.downloads
+                            .mark_cancelled(crate::downloader::DownloadChannel::Moyue, &hash);
                         if self
                             .moyue
                             .pending_open
@@ -1278,6 +1296,11 @@ impl App {
                     }
                     Err(error) => {
                         let message = cloud::download_error_message(&error);
+                        self.downloads.mark_failed(
+                            crate::downloader::DownloadChannel::Moyue,
+                            &hash,
+                            message.clone(),
+                        );
                         if self
                             .moyue
                             .pending_open
@@ -1291,6 +1314,7 @@ impl App {
                         self.moyue.library_message = Some(message);
                     }
                 }
+                let _ = self.sync_download_status_bar(false);
             }
             Done::Uploaded {
                 manual, results, ..

@@ -36,6 +36,7 @@ const EXTH_PUBLISHED: u32 = 106;
 const EXTH_ASIN: u32 = 113;
 const EXTH_KF8_BOUNDARY: u32 = 121;
 const EXTH_COVER_OFFSET: u32 = 201;
+const EXTH_THUMB_OFFSET: u32 = 202;
 const EXTH_UPDATED_TITLE: u32 = 503;
 const EXTH_ASIN2: u32 = 504;
 const EXTH_LANGUAGE: u32 = 524;
@@ -294,6 +295,11 @@ pub fn extract(path: &Path, want_cover: bool) -> Result<Extracted> {
                 .iter()
                 .find(|(kind, _)| *kind == EXTH_COVER_OFFSET)
                 .and_then(|(_, value)| be32(value, 0)),
+            first(EXTH_THUMB_OFFSET).and_then(|(value, _)| be32(value, 0)),
+            legacy
+                .iter()
+                .find(|(kind, _)| *kind == EXTH_THUMB_OFFSET)
+                .and_then(|(_, value)| be32(value, 0)),
         ];
         'cover: for off in offsets.into_iter().flatten().filter(|&n| n != u32::MAX) {
             for start in bases.into_iter().flatten() {
@@ -304,6 +310,20 @@ pub fn extract(path: &Path, want_cover: bool) -> Result<Extracted> {
                     if crate::cover::sniff_image(&image).is_some() {
                         ex.cover = Some(image);
                         break 'cover;
+                    }
+                }
+            }
+        }
+        // Fallback for side-loaded MOBI/AZW3 books without EXTH cover/thumb
+        // offsets: scan the first few image records starting at FIRST_IMAGE.
+        if ex.cover.is_none() {
+            'fallback: for start in bases.into_iter().flatten() {
+                for delta in 0..8usize {
+                    if let Some(image) = start.checked_add(delta).and_then(|i| db.record(i).ok()) {
+                        if crate::cover::sniff_image(&image).is_some() {
+                            ex.cover = Some(image);
+                            break 'fallback;
+                        }
                     }
                 }
             }
@@ -465,5 +485,29 @@ mod tests {
         let ex = extract(&p, true).unwrap();
         assert_eq!(ex.meta.title, "Książę");
         assert!(ex.cover.is_none());
+    }
+
+    #[test]
+    fn cover_falls_back_to_exth_thumb_and_first_image_record() {
+        let dir = crate::testdir("mobi-cover-fallback");
+        let jpg: Vec<u8> = [&[0xFF, 0xD8, 0xFF, 0xE0][..], &[0x33u8; 64]].concat();
+
+        // EXTH 202 (thumb offset) fallback when EXTH 201 is absent.
+        let p_thumb = dir.join("thumb.mobi");
+        std::fs::write(
+            &p_thumb,
+            testutil::build("ThumbOnly", &[(202, &0u32.to_be_bytes())], &[&jpg], 6),
+        )
+        .unwrap();
+        assert_eq!(extract(&p_thumb, true).unwrap().cover.as_deref(), Some(&jpg[..]));
+
+        // First-image-record scan fallback when neither EXTH 201 nor 202 is present.
+        let p_scan = dir.join("scan.mobi");
+        std::fs::write(
+            &p_scan,
+            testutil::build("ScanFirstImg", &[], &[b"not-an-image", &jpg], 6),
+        )
+        .unwrap();
+        assert_eq!(extract(&p_scan, true).unwrap().cover.as_deref(), Some(&jpg[..]));
     }
 }

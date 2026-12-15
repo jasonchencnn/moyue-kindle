@@ -224,6 +224,7 @@ fn load_shelf_cache(
                 archive: row.archive,
                 secret: row.secret,
                 download,
+                cover: None,
             }
         })
         .collect();
@@ -1296,6 +1297,15 @@ impl App {
     pub(crate) fn show_weread_shelf(&mut self, refresh: Refresh, page: usize) -> Result<(), Error> {
         self.weread.ensure_loaded(&self.net.paths.state);
         self.sync_weread_shelf_progress();
+        let mut books = self.weread.books.clone();
+        for book in &mut books {
+            book.cover = self
+                .weread
+                .downloads
+                .hash_of(&book.id)
+                .and_then(|hash| self.lib.book(&hash).cloned())
+                .and_then(|rec| self.covers.get(&self.lib, &rec));
+        }
         let facts = Facts::status(&self.battery);
         let status = facts.status_line();
         let last_sync = self.weread.last_sync.map(crate::marks::local_time);
@@ -1309,14 +1319,14 @@ impl App {
         let view = ui_shelf::WereadShelfView {
             status,
             signed_in: self.weread.signed_in,
-            book_count: self.weread.books.len(),
+            book_count: books.len(),
             local_books_count: self.lib.books().len(),
             last_sync: last_sync.as_deref(),
             filter,
             loading: self.weread.loading,
             message,
             page,
-            books: &self.weread.books,
+            books: &books,
         };
         let width = self.ui.bounds().w;
         let channels = self.channel_visibility();
@@ -1680,6 +1690,7 @@ fn map_shelf_book(
         archive: archived(book.archive.as_ref()),
         secret: book.secret.unwrap_or(false),
         download: downloads.state(&book.book_id),
+        cover: None,
     }
 }
 

@@ -144,30 +144,50 @@ impl Covers {
         rec: &BookRecord,
         spec: Option<ThumbSpec>,
     ) -> Option<GrayImage> {
-        let key = match rec.cover.clone() {
+        let mut key = match rec.cover.clone() {
             Some(key) => key,
             // A record whose scan found no cover: read the book once and
             // cache the picture, so EPUB/MOBI/AZW3/CBZ and cloud downloads
             // show a cover without a rescan.
             None => lib.ensure_cover_key(rec)?,
         };
-        let cache_key = match spec {
-            Some(s) => format!("{key}-{}x{}", s.width, s.max_height),
-            None => key.clone(),
+        let cache_key = |k: &str| match spec {
+            Some(s) => format!("{k}-{}x{}", s.width, s.max_height),
+            None => k.to_string(),
         };
-        if let Some(cached) = self.loaded.get(&cache_key) {
+        if let Some(cached) = self.loaded.get(&cache_key(&key)) {
             return Some(cached.clone());
         }
-        let path = match spec {
-            Some(s) => lib.ensure_cover_path(rec, s)?,
-            None => lib.cover_path(rec).or_else(|| {
-                let base = aristotle_library::cover::base_key(&key);
-                lib.cover_path_for_key(&base, lib.cover_spec())
-            })?,
+        let resolve_path = |k: &str| -> Option<std::path::PathBuf> {
+            match spec {
+                Some(s) => lib.ensure_cover_path(rec, s),
+                None => lib.cover_path(rec).or_else(|| {
+                    let base = aristotle_library::cover::base_key(k);
+                    lib.cover_path_for_key(&base, lib.cover_spec())
+                }),
+            }
         };
-        let g = read_pgm(&path).ok()?;
+        // If `rec.cover` was recorded in the index but its `.pgm` thumbnail was
+        // purged or is missing/corrupt on disk, regenerate it from the book file
+        // instead of falling back to a default typographic cover.
+        let mut path = resolve_path(&key);
+        if path.is_none() {
+            if let Some(regenerated) = lib.ensure_cover_key(rec) {
+                key = regenerated;
+                path = resolve_path(&key);
+            }
+        }
+        let g = match path.as_deref().and_then(|p| read_pgm(p).ok()) {
+            Some(g) => g,
+            None => {
+                let regenerated = lib.ensure_cover_key(rec)?;
+                key = regenerated;
+                let p = resolve_path(&key)?;
+                read_pgm(&p).ok()?
+            }
+        };
         let image = GrayImage::new(g.width, g.height, g.pixels);
-        self.remember(cache_key, image.clone());
+        self.remember(cache_key(&key), image.clone());
         Some(image)
     }
 

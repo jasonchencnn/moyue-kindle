@@ -1291,6 +1291,7 @@ fn weread_book(
         archive,
         secret: false,
         download: weread_shelf_screen::WereadDownloadState::NotDownloaded,
+        cover: None,
     }
 }
 

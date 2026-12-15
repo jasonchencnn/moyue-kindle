@@ -405,6 +405,21 @@ impl Model {
                 | Model::ScribeColorSoft
         )
     }
+
+    /// Whether this model has built-in Bluetooth hardware.
+    ///
+    /// Paperwhite 1/2/3, Voyage, and Oasis 1 do not carry a Bluetooth radio;
+    /// Kindle Basic 2+ (KT3), Paperwhite 4+, Oasis 2/3, Scribe, and Colorsoft do.
+    pub const fn has_bluetooth(self) -> bool {
+        !matches!(
+            self,
+            Model::Paperwhite1
+                | Model::Paperwhite2
+                | Model::Paperwhite3
+                | Model::Voyage
+                | Model::Oasis1
+        )
+    }
 }
 
 /// The framebuffer rotation of a device held upside down.
@@ -730,6 +745,11 @@ impl KoboModel {
 
     /// Libra 2 carries an accelerometer; Clara HD does not.
     pub const fn has_accelerometer(self) -> bool {
+        matches!(self, KoboModel::Libra2)
+    }
+
+    /// Libra 2 carries a Bluetooth radio; Clara HD does not.
+    pub const fn has_bluetooth(self) -> bool {
         matches!(self, KoboModel::Libra2)
     }
 }
@@ -1233,6 +1253,51 @@ mod tests {
             if g.stride != 0 {
                 assert!(g.stride >= g.width, "{model:?}");
             }
+        }
+    }
+
+    #[test]
+    fn bluetooth_and_page_keys_match_hardware_specs() {
+        assert_eq!(Model::ALL.len(), 20, "every Kindle model must be checked");
+        for model in Model::ALL {
+            let (bluetooth, page_keys) = match model {
+                Model::Paperwhite1 | Model::Paperwhite2 | Model::Paperwhite3 => (false, false),
+                Model::Paperwhite4
+                | Model::Paperwhite5
+                | Model::Paperwhite5Se
+                | Model::Paperwhite6
+                | Model::KindleBasic2
+                | Model::KindleBasic3
+                | Model::KindleBasic4
+                | Model::KindleBasic5
+                | Model::KindleScribe
+                | Model::KindleScribe2
+                | Model::KindleScribe3
+                | Model::ColorSoft
+                | Model::ScribeColorSoft => (true, false),
+                Model::Voyage | Model::Oasis1 => (false, true),
+                Model::Oasis2 | Model::Oasis3 => (true, true),
+            };
+            assert_eq!(model.has_bluetooth(), bluetooth, "{model:?} bluetooth");
+            assert_eq!(
+                model.page_turn_keys().is_some(),
+                page_keys,
+                "{model:?} page-turn keys"
+            );
+        }
+
+        assert_eq!(KoboModel::ALL.len(), 2, "every Kobo model must be checked");
+        for model in KoboModel::ALL {
+            let (bluetooth, page_keys) = match model {
+                KoboModel::ClaraHd => (false, false),
+                KoboModel::Libra2 => (true, true),
+            };
+            assert_eq!(model.has_bluetooth(), bluetooth, "{model:?} bluetooth");
+            assert_eq!(
+                model.page_turn_keys().is_some(),
+                page_keys,
+                "{model:?} page-turn keys"
+            );
         }
     }
 

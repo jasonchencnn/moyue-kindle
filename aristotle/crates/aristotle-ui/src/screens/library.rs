@@ -482,6 +482,8 @@ pub mod action {
     pub const SHELF_BOOKS_PREV: ActionId = 57;
     /// Next page in the batch book manager.
     pub const SHELF_BOOKS_NEXT: ActionId = 58;
+    /// Open the unified Download Manager screen.
+    pub const DOWNLOADS: ActionId = 59;
     /// `ALPHA_BASE + i` selects `ALPHA_BUCKETS[i]` (`0..27`).
     pub const ALPHA_BASE: ActionId = 60;
 
@@ -759,14 +761,20 @@ pub fn segment_control_channels(
     channels: ChannelVisibility,
 ) -> NodeId {
     let mut cells: Vec<(Segment, String, Option<ActionId>)> = Vec::new();
-    if MOYUE_VISIBLE.get() || selected == Segment::Moyue {
+    let moyue_unified = MOYUE_VISIBLE.get();
+    if moyue_unified {
+        let is_selected = selected == Segment::Local || selected == Segment::Moyue;
         cells.push((
-            Segment::Moyue,
-            super::moyue::name().into(),
-            (selected != Segment::Moyue).then_some(action::MOYUE_LIBRARY),
+            Segment::Local,
+            super::moyue::text("墨阅书库", "Moyue Library").into(),
+            (!is_selected).then_some(local).flatten(),
         ));
+    } else {
+        if selected == Segment::Moyue {
+            cells.push((Segment::Moyue, super::moyue::name().into(), None));
+        }
+        cells.push((Segment::Local, String::new(), local));
     }
-    cells.push((Segment::Local, String::new(), local));
     if channels.readest {
         cells.push((
             Segment::Cloud,
@@ -811,65 +819,85 @@ pub fn segment_control_channels(
     let cells = cells
         .into_iter()
         .map(|(segment, label, id)| {
+            let chosen = if moyue_unified && segment == Segment::Local {
+                selected == Segment::Local || selected == Segment::Moyue
+            } else {
+                segment == selected
+            };
             let label = match segment {
-                Segment::Local => local_label.clone(),
+                Segment::Local if !moyue_unified => local_label.clone(),
                 Segment::Cloud if compact => BookSource::Readest.label().to_string(),
                 _ => label,
             };
-            (label, segment == selected, id)
+            (label, chosen, id)
         })
         .collect();
     segment_row(t, s, cells)
 }
 
-/// The segment of the unified shelf: its scope (`墨阅书库 / 已下载`), then
-/// the cloud channels Settings turns on.
+/// The segment of the unified shelf: `墨阅书库`, then the external channels
+/// Settings turns on.
 ///
 /// `墨阅书库` merges the local shelf and Moyue Cloud into one unified library
-/// (local books first, cloud-only books after), so signing out leaves no
-/// separate cloud tab or residual cloud entries.
+/// (local books first, cloud-only books after); the `已下载` filter lives in
+/// the shelf's filter chips row rather than the top source bar.
 pub fn segment_control_scope(
     t: &mut Tree,
     s: &Styles,
-    lens: LibraryLens,
+    _lens: LibraryLens,
     readest: Option<ActionId>,
     weread: Option<ActionId>,
     jianguoyun: Option<ActionId>,
     channels: ChannelVisibility,
 ) -> NodeId {
-    let mut cells: Vec<(String, bool, Option<ActionId>)> = Vec::new();
-    for (i, candidate) in LibraryLens::ALL.iter().enumerate() {
-        let chosen = *candidate == lens;
-        let id = (!chosen).then_some(action::LENS + i as ActionId);
-        cells.push((candidate.label().to_string(), chosen, id));
-    }
+    let mut cells: Vec<(Segment, String, Option<ActionId>)> = Vec::new();
+    cells.push((Segment::Moyue, LibraryLens::All.label().to_string(), None));
     if channels.readest {
-        cells.push((tr(Msg::LibrarySegmentCloud).to_string(), false, readest));
+        cells.push((
+            Segment::Cloud,
+            tr(Msg::LibrarySegmentCloud).to_string(),
+            readest,
+        ));
     }
     if channels.weread {
-        cells.push((tr(Msg::LibrarySegmentWeread).to_string(), false, weread));
+        cells.push((
+            Segment::Weread,
+            tr(Msg::LibrarySegmentWeread).to_string(),
+            weread,
+        ));
     }
     if channels.jianguoyun {
         cells.push((
+            Segment::Jianguoyun,
             tr(Msg::LibrarySegmentJianguoyun).to_string(),
-            false,
             jianguoyun,
         ));
     }
     if channels.booksource() {
         cells.push((
+            Segment::BookSource,
             tr(Msg::BooksourceChannel).to_string(),
-            false,
             Some(super::booksource_shelf::action::CHANNEL),
         ));
     }
     if channels.zlibrary() {
         cells.push((
+            Segment::ZLibrary,
             tr(Msg::ZlibraryTitle).to_string(),
-            false,
             Some(super::zlibrary::action::CHANNEL),
         ));
     }
+    let compact = cells.len() > 3;
+    let cells = cells
+        .into_iter()
+        .map(|(segment, label, id)| {
+            let label = match segment {
+                Segment::Cloud if compact => BookSource::Readest.label().to_string(),
+                _ => label,
+            };
+            (label, segment == Segment::Moyue, id)
+        })
+        .collect();
     segment_row(t, s, cells)
 }
 
@@ -1189,6 +1217,7 @@ impl Library {
                     LibraryLayout::Grid => Icon::List,
                 };
                 let search_btn = icon_button(&mut t, Icon::Search, 44, action::SEARCH);
+                let downloads_btn = icon_button(&mut t, Icon::Download, 44, action::DOWNLOADS);
                 let wifi_btn = icon_button(&mut t, Icon::Upload, 44, action::WIFI_TRANSFER);
                 let toggle = icon_button(&mut t, toggle_icon, 44, action::TOGGLE_LAYOUT);
                 // The cloud upload sits in the header on the unified shelf, so
@@ -1202,7 +1231,7 @@ impl Library {
                         action::MOYUE_SYNC_ALL,
                     ));
                 }
-                buttons_row.extend([search_btn, wifi_btn, toggle]);
+                buttons_row.extend([search_btn, downloads_btn, wifi_btn, toggle]);
                 let buttons = t.add(Node::row(8).cross(Cross::Center), buttons_row);
                 let fill = t.spacer(1);
                 let header = t.add(Node::row(0).cross(Cross::Center), [title, fill, buttons]);
@@ -1216,9 +1245,10 @@ impl Library {
                 column.push(header);
                 chrome.above += header_h;
 
-                // Segmented control: Local + enabled cloud sources (omitted when
-                // every cloud channel is turned off in Settings).
-                if channels.count() > 0 || MOYUE_VISIBLE.get() {
+                // Segmented control: unified Moyue Library (or Local) + enabled
+                // external sources (omitted when every external channel is
+                // turned off in Settings).
+                if channels.count() > 0 {
                     // The unified shelf's segment is its scope: 全部 / 墨阅云 /
                     // 已下载, then the enabled channels beside it.
                     let seg_box = if MOYUE_VISIBLE.get() {
@@ -1515,16 +1545,38 @@ impl Library {
                         action_id,
                     ));
                 }
+                if MOYUE_VISIBLE.get() {
+                    let on = options.lens == LibraryLens::Downloaded;
+                    let action_id = if on { action::LENS } else { action::LENS + 1 };
+                    let label = LibraryLens::Downloaded.label();
+                    let style = if on { s.ui_bold() } else { s.ui() };
+                    let chip_w = (text.measure(label, &style) * 300.0 / s.density.dpi() as f32)
+                        .ceil() as i32
+                        + 2 * crate::components::CHIP_PADDING_X;
+                    if !current_chips.is_empty() && used + chip_gap + chip_w > available {
+                        chip_rows.push(t.add(
+                            Node::row(chip_gap).cross(Cross::Center),
+                            std::mem::take(&mut current_chips),
+                        ));
+                        used = 0;
+                    }
+                    if !current_chips.is_empty() {
+                        used += chip_gap;
+                    }
+                    let _ = used + chip_w;
+                    current_chips.push(crate::components::chip(&mut t, s, label, on, action_id));
+                }
                 if !current_chips.is_empty() {
                     chip_rows.push(t.add(Node::row(chip_gap).cross(Cross::Center), current_chips));
                 }
+                let rows_count = chip_rows.len().max(1) as i32;
                 let chips_col = t.add(Node::column(12), chip_rows);
                 let chips_pad = t.pad(Insets::new(28, home_margin(), 0, home_margin()), chips_col);
                 let is_grid = layout == LibraryLayout::Grid;
                 let chips_row = t.add(Node::column(0).hidden(is_grid), [chips_pad]);
                 column.push(chips_row);
                 if !is_grid {
-                    chrome.above += 28 + chip_h(s);
+                    chrome.above += 28 + rows_count * chip_h(s) + (rows_count - 1) * 12;
                 }
                 Some(filter)
             }
@@ -1759,7 +1811,7 @@ impl Library {
                                 id,
                                 card_template,
                             );
-                            if shelf.covers == CoverMode::Photos {
+                            if shelf.covers != CoverMode::Cards {
                                 cover_nodes.push((i, cover));
                             }
                             cell
@@ -2167,7 +2219,7 @@ impl Library {
             .with_mark(b.mark())
             .with_source_tag(b.source.label())
             .with_sync(sync)
-            .with_image(b.cover.clone().filter(|_| covers == CoverMode::Photos));
+            .with_image(b.cover.clone().filter(|_| covers != CoverMode::Cards));
         let cover_node = t.custom(cover);
         let frame = themed.map_or(cover_node, |card| framed_cover(t, cover_node, card));
         // The 3-column shelf marks cloud state in the cover's top-left corner
@@ -2628,7 +2680,7 @@ fn right_aligned(t: &mut Tree, child: NodeId) -> NodeId {
     t.add(Node::row(0).cross(Cross::Center), [spacer, child])
 }
 
-const MOYUE_BUTTON_H: i32 = 50;
+const MOYUE_BUTTON_H: i32 = 52;
 
 /// The height of the segmented control, in reference pixels.
 const SEGMENT_H: i32 = 76;
@@ -2708,16 +2760,16 @@ fn lens_accepts(lens: LibraryLens, item: &Item) -> bool {
 }
 
 fn moyue_button(t: &mut Tree, s: &Styles, label: &str, action: ActionId) -> NodeId {
-    let label = t.label(label, s.font_xs().bold());
-    let label = t.pad(Insets::vh(0, 12), label);
-    let center = t.add(Node::row(0).cross(Cross::Center), [label]);
+    let label = t.label(label, s.font_xs().bold().gray(INK));
+    let pad = t.pad(Insets::vh(0, 14), label);
+    let center = t.add(Node::row(0).cross(Cross::Center), [pad]);
     t.add(
         Node::new(Kind::Fixed {
             w: None,
             h: Some(MOYUE_BUTTON_H),
         })
         .bg(PAPER)
-        .border(1, INK, 12)
+        .border(2, INK, 12)
         .action(action)
         .feedback(Feedback::Invert),
         [center],
@@ -2901,13 +2953,14 @@ pub fn build_shelf_name_screen(
 }
 
 /// One book row inside the batch shelf-membership manager screen.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShelfBookChoice {
     pub id: String,
     pub title: String,
     pub author: String,
     pub format: String,
     pub selected: bool,
+    pub cover: Option<GrayImage>,
 }
 
 /// Interactive handles for the batch shelf-membership manager screen.
@@ -3109,8 +3162,15 @@ pub fn build_shelf_books_screen(
         bmp.style.max_lines = Some(1);
         let bmeta = t.text(bmp);
 
+        let cover = Cover::new(&choice.title, &choice.author, s.family)
+            .with_image(choice.cover.clone());
+        let cover_node = t.custom(cover);
+        let cover_box = t.fixed(Some(72), Some(96), Some(cover_node));
         let info = t.add(Node::column(6).cross(Cross::Start).flex(1), [btitle, bmeta]);
-        let row_inner = t.add(Node::row(20).cross(Cross::Center), [check_box, info]);
+        let row_inner = t.add(
+            Node::row(18).cross(Cross::Center),
+            [check_box, cover_box, info],
+        );
         let row_pad = t.pad(Insets::new(16, 20, 16, 20), row_inner);
         let card = t.add(
             Node::column(0)
@@ -3441,7 +3501,11 @@ mod tests {
         };
         assert!(
             dark_grid(CoverMode::Photos) > dark_grid(CoverMode::Cards) + 30_000,
-            "the grid draws the photo only in the photos setting"
+            "the grid draws the photo in the photos setting"
+        );
+        assert!(
+            dark_grid(CoverMode::None) > dark_grid(CoverMode::Cards) + 30_000,
+            "the grid still shows real covers when covers mode is none"
         );
     }
 
@@ -3584,8 +3648,7 @@ mod tests {
     }
 
     /// The cloud book list and the local books are merged into one unified
-    /// `墨阅书库` scope, with `已下载` as the second scope cell (no separate
-    /// `全部` and `墨阅云` tabs).
+    /// `墨阅书库` scope, with `已下载` as a filter chip inside the shelf.
     #[test]
     fn the_cloud_lens_narrows_the_one_shelf() {
         let items = vec![
@@ -4066,6 +4129,7 @@ mod tests {
                 author: "曹雪芹".into(),
                 format: "EPUB".into(),
                 selected: true,
+                cover: None,
             },
             ShelfBookChoice {
                 id: "2".into(),
@@ -4073,6 +4137,7 @@ mod tests {
                 author: "Bolesław Prus".into(),
                 format: "EPUB".into(),
                 selected: false,
+                cover: None,
             },
         ];
         let (_root, books_ui) = build_shelf_books_screen(
@@ -4176,6 +4241,7 @@ mod tests {
                 author: "Author".into(),
                 format: "EPUB".into(),
                 selected: false,
+                cover: None,
             })
             .collect();
         let mut t = Tree::new();
@@ -4213,6 +4279,203 @@ mod tests {
         assert_eq!(
             books_ui.book_id_for_action(action::SHELF_BOOKS_TOGGLE_BASE + slot_129),
             Some("book-129")
+        );
+    }
+
+    #[test]
+    fn unified_source_menu_omits_downloaded_and_local_split() {
+        fn collect_texts(tree: &Tree, node: NodeId, out: &mut Vec<String>) {
+            if let Kind::Text { para, .. } = &tree.node(node).kind {
+                let s: String = para.spans.iter().map(|sp| sp.text.as_str()).collect();
+                out.push(s);
+            }
+            for &child in &tree.node(node).children {
+                collect_texts(tree, child, out);
+            }
+        }
+
+        aristotle_i18n::with_language("zh", || {
+            let screen = crate::geom::Screen::new(1264, 1680, 300).unwrap();
+            let styles = Styles::new(FamilyId(0)).with_density(screen.density);
+            let mut text = TextEngine::new(Fonts::embedded());
+            let mut all_channels = ChannelVisibility::readest_and_weread(true, true);
+            all_channels.jianguoyun = true;
+
+            with_booksource_channel(true, || {
+                with_zlibrary_channel(true, || {
+                    // 1. Main library with external channels: top bar has 墨阅书库 + external
+                    // sources, never 已下载 / 墨阅云 / 本地.
+                    let items = vec![
+                        Item::Book(Book::new("本地", "作者", 0.1)),
+                        Item::Book(Book::new("云端", "作者", 0.0).with_cloud_only()),
+                    ];
+                    let shelf = Shelf {
+                        place: Place::Home {
+                            view: View::Books,
+                            filter: Filter::All,
+                        },
+                        hero: None,
+                        items: &items,
+                        sort: "Recent",
+                        status: StatusLine {
+                            clock: "12:00",
+                            battery: Some(0.5),
+                            charging: false,
+                        },
+                        covers: CoverMode::Cards,
+                        layout: LibraryLayout::List,
+                        local_books_count: 1,
+                    };
+                    let (tree, _lib) = with_moyue_channel(|| {
+                        Library::build_shelf_with_options(
+                            &mut text,
+                            &styles,
+                            &shelf,
+                            Size::new(1264, 1680),
+                            all_channels,
+                            LibraryOptions {
+                                moyue_message: None,
+                                alpha_filter: None,
+                                lens: LibraryLens::All,
+                            },
+                        )
+                    });
+                    let mut ui = Ui::with_screen(tree, TextEngine::new(Fonts::embedded()), screen);
+                    ui.layout();
+
+                    // Check that the 已下载 chip is visible inside the filter bar (List layout).
+                    let downloaded_chip = (0..ui.tree.len())
+                        .map(|i| NodeId(i as u32))
+                        .find(|&n| ui.tree.node(n).action == Some(action::LENS + 1))
+                        .expect("已下载 filter chip must exist in Place::Home");
+                    assert!(!ui.tree.rect(downloaded_chip).is_empty());
+
+                    // Check segment_control_scope directly: no 已下载 in top bar.
+                    let mut seg_tree = Tree::new();
+                    let seg_root = with_moyue_channel(|| {
+                        segment_control_scope(
+                            &mut seg_tree,
+                            &styles,
+                            LibraryLens::Downloaded,
+                            Some(action::CLOUD_LIBRARY),
+                            Some(action::WEREAD_LIBRARY),
+                            Some(action::JIANGUOYUN_LIBRARY),
+                            all_channels,
+                        )
+                    });
+                    let mut labels = Vec::new();
+                    collect_texts(&seg_tree, seg_root, &mut labels);
+                    assert_eq!(labels.first().map(String::as_str), Some("墨阅书库"));
+                    assert!(!labels.iter().any(|l| l == "已下载"));
+                    assert!(!labels.iter().any(|l| l.contains("墨阅云")));
+                    assert!(!labels.iter().any(|l| l.contains("本地")));
+
+                    // 2. External source screens calling segment_control_channels under
+                    // with_moyue_channel: only 墨阅书库 + external sources, no 墨阅云 / 本地 split.
+                    const BACK_HOME: ActionId = 9999;
+                    for selected in [
+                        Segment::Cloud,
+                        Segment::Weread,
+                        Segment::Jianguoyun,
+                        Segment::BookSource,
+                        Segment::ZLibrary,
+                    ] {
+                        let mut ch_tree = Tree::new();
+                        let ch_root = with_moyue_channel(|| {
+                            segment_control_channels(
+                                &mut ch_tree,
+                                &styles,
+                                42,
+                                selected,
+                                Some(BACK_HOME),
+                                (selected != Segment::Cloud).then_some(action::CLOUD_LIBRARY),
+                                (selected != Segment::Weread).then_some(action::WEREAD_LIBRARY),
+                                (selected != Segment::Jianguoyun)
+                                    .then_some(action::JIANGUOYUN_LIBRARY),
+                                all_channels,
+                            )
+                        });
+                        let mut ch_labels = Vec::new();
+                        collect_texts(&ch_tree, ch_root, &mut ch_labels);
+                        assert_eq!(
+                            ch_labels.first().map(String::as_str),
+                            Some("墨阅书库"),
+                            "{selected:?}: {ch_labels:?}"
+                        );
+                        assert!(!ch_labels.iter().any(|l| l == "已下载"));
+                        assert!(!ch_labels.iter().any(|l| l.contains("墨阅云")));
+                        assert!(!ch_labels.iter().any(|l| l.contains("本地")));
+                        let back_node = (0..ch_tree.len())
+                            .map(|i| NodeId(i as u32))
+                            .find(|&n| ch_tree.node(n).action == Some(BACK_HOME));
+                        assert!(
+                            back_node.is_some(),
+                            "{selected:?}: 墨阅书库 cell must trigger local back action"
+                        );
+                    }
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn alpha_and_sync_header_buttons_have_identical_height() {
+        let screen = crate::geom::Screen::new(1264, 1680, 300).unwrap();
+        let styles = Styles::new(FamilyId(0)).with_density(screen.density);
+        let mut text = TextEngine::new(Fonts::embedded());
+        let items = vec![Item::Book(Book::new("书名", "作者", 0.25))];
+        let shelf = Shelf {
+            place: Place::Home {
+                view: View::Books,
+                filter: Filter::All,
+            },
+            hero: None,
+            items: &items,
+            sort: "Recent",
+            status: StatusLine {
+                clock: "12:00",
+                battery: Some(0.8),
+                charging: false,
+            },
+            covers: CoverMode::Cards,
+            layout: LibraryLayout::Grid,
+            local_books_count: 1,
+        };
+        let (tree, _) = with_moyue_channel(|| {
+            Library::build_shelf_with_theme(
+                &mut text,
+                &styles,
+                &shelf,
+                Size::new(1264, 1680),
+                ChannelVisibility::default(),
+                LibraryOptions {
+                    moyue_message: None,
+                    alpha_filter: None,
+                    lens: LibraryLens::All,
+                },
+                None,
+            )
+        });
+        let mut ui = Ui::with_screen(tree, TextEngine::new(Fonts::embedded()), screen);
+        ui.layout();
+
+        let alpha_node = (0..ui.tree.len())
+            .map(|i| NodeId(i as u32))
+            .find(|&n| ui.tree.node(n).action == Some(action::ALPHA_OPEN))
+            .expect("A-Z button must exist in library header");
+        let sync_node = (0..ui.tree.len())
+            .map(|i| NodeId(i as u32))
+            .find(|&n| ui.tree.node(n).action == Some(action::MOYUE_SYNC_ALL))
+            .expect("Sync button must exist in library header");
+
+        let alpha_rect = ui.tree.rect(alpha_node);
+        let sync_rect = ui.tree.rect(sync_node);
+        assert!(!alpha_rect.is_empty());
+        assert!(!sync_rect.is_empty());
+        assert_eq!(
+            alpha_rect.h, sync_rect.h,
+            "alpha button height ({}) must match sync button height ({})",
+            alpha_rect.h, sync_rect.h
         );
     }
 }

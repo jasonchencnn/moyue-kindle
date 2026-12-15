@@ -1801,7 +1801,16 @@ impl App {
         let loading = self.jianguoyun.loading;
         let book_count = self.jianguoyun.book_count();
         let message = self.jianguoyun.message.clone();
-        let entries = self.jianguoyun.entries.clone();
+        let mut entries = self.jianguoyun.entries.clone();
+        for entry in &mut entries {
+            if !entry.is_dir {
+                entry.cover = self
+                    .jianguoyun
+                    .hash_of(&entry.path)
+                    .and_then(|h| self.lib.book(h).cloned())
+                    .and_then(|rec| self.covers.get(&self.lib, &rec));
+            }
+        }
         let channels = ChannelVisibility {
             readest: self.prefs.enable_readest,
             weread: self.prefs.enable_weread,
@@ -2092,7 +2101,7 @@ impl App {
     }
 
     /// Stream the entry at `rel` into `<userstore>/jianguoyun/`.
-    fn start_jianguoyun_download(&mut self, rel: &str) -> Result<(), Error> {
+    pub(crate) fn start_jianguoyun_download(&mut self, rel: &str) -> Result<(), Error> {
         let Some(entry) = self.jianguoyun.remote(rel).cloned() else {
             return Ok(());
         };
@@ -2142,6 +2151,16 @@ impl App {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.jianguoyun.cancel = Some(cancel.clone());
+        self.downloads.start(
+            crate::downloader::DownloadChannel::Jianguoyun,
+            remote_path.clone(),
+            entry.name.clone(),
+            Some(cancel.clone()),
+            Some(crate::downloader::RetryPayload::Jianguoyun {
+                rel: remote_path.clone(),
+            }),
+        );
+        let _ = self.sync_download_status_bar(false);
 
         self.net.spawn("jianguoyun-download", move |tx| {
             let mut last = 0u64;
@@ -2164,7 +2183,11 @@ impl App {
                 result,
             }
         });
-        self.show_jianguoyun_shelf(Refresh::Auto, self.list_page())
+        if matches!(self.screen, Screen::JianguoyunShelf(_)) {
+            self.show_jianguoyun_shelf(Refresh::Auto, self.list_page())
+        } else {
+            Ok(())
+        }
     }
 
     /// Bytes of the download in flight.
@@ -2182,12 +2205,21 @@ impl App {
         }
         let previous = self.jianguoyun.percent();
         self.jianguoyun.download_progress = Some((bytes, total));
+        self.downloads.update_progress(
+            crate::downloader::DownloadChannel::Jianguoyun,
+            &remote_path,
+            crate::downloader::DownloadProgress::Bytes {
+                received: bytes,
+                total,
+            },
+        );
+        let _ = self.sync_download_status_bar(true);
         let percent = self.jianguoyun.percent();
         // One redraw per whole percent, as the cloud shelf does: the report
         // arrives every twentieth of the file.
         if percent != previous && matches!(self.screen, Screen::JianguoyunShelf(_)) {
             let page = self.list_page();
-            self.show_jianguoyun_shelf(Refresh::Auto, page)?;
+            self.show_jianguoyun_shelf(Refresh::Transient, page)?;
         }
         Ok(())
     }
@@ -2222,14 +2254,24 @@ impl App {
                 // discard the duplicate file so the library never ends up with
                 // two copies of the same book.
                 if let Some(existing) = self.lib.book(&book.book_hash) {
+                    let existing_id = existing.id.clone();
                     let existing_abs = self.lib.absolute_path(existing);
                     if existing_abs.as_deref() != Some(book.path.as_path()) {
                         let _ = fs::remove_file(&book.path);
                     }
+                    self.downloads.mark_completed(
+                        crate::downloader::DownloadChannel::Jianguoyun,
+                        &remote_path,
+                        Some(existing_id),
+                    );
                 } else {
                     // Mark as indexing immediately so the shelf shows
                     // "Downloaded" and refuses a duplicate download while the
                     // background scan admits the file.
+                    self.downloads.set_admitting(
+                        crate::downloader::DownloadChannel::Jianguoyun,
+                        &remote_path,
+                    );
                     self.jianguoyun.indexing.insert(remote_path);
                     self.admit_explicit_file(&book.path);
                 }
@@ -2244,12 +2286,22 @@ impl App {
                     DownloadError::Cancelled
                         | DownloadError::Http(aristotle_net::http::Error::Cancelled)
                 ) {
+                    self.downloads.mark_cancelled(
+                        crate::downloader::DownloadChannel::Jianguoyun,
+                        &remote_path,
+                    );
                     self.jianguoyun.failed = None;
                 } else {
+                    self.downloads.mark_failed(
+                        crate::downloader::DownloadChannel::Jianguoyun,
+                        &remote_path,
+                        message.clone(),
+                    );
                     self.jianguoyun.failed = Some((remote_path, message));
                 }
             }
         }
+        let _ = self.sync_download_status_bar(false);
         match &self.screen {
             Screen::JianguoyunShelf(_) => {
                 let page = self.list_page();
@@ -2264,15 +2316,14 @@ impl App {
         if self.jianguoyun.downloading.as_deref() != Some(rel) {
             return;
         }
-        self.cancel_jianguoyun_on_leave();
-    }
-
-    /// Leaving the shelf stops its download: the reader asked to go elsewhere.
-    pub(crate) fn cancel_jianguoyun_on_leave(&self) {
         if let Some(cancel) = &self.jianguoyun.cancel {
             cancel.store(true, Ordering::SeqCst);
         }
     }
+
+    /// Retained as a no-op: downloads are managed by the unified App-level
+    /// downloader and continue running across page/channel switches.
+    pub(crate) fn cancel_jianguoyun_on_leave(&self) {}
 
     /// Events on the setup screen: the keyboard, the fields and the submit.
     pub(crate) fn on_jianguoyun_login_event(&mut self, ev: UiEvent) -> Result<Flow, Error> {

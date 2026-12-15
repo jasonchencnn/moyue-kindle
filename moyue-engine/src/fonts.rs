@@ -1090,7 +1090,15 @@ impl BookFonts {
                 stack.extend(self.registry.sources(alias, style.weight, style.italic));
             }
         };
-        if self.registry.prefer_reader_face {
+        // Fine typesetting with the book's embedded fonts enabled is a
+        // typographic decision, not just a cosmetic one: the publisher laid
+        // the chapter out for the face its `@font-face` rules declare, so that
+        // face outranks the reader's own choice. Only the font lock switch
+        // (`embedded_fonts = false`) or leaving fine typesetting hands the
+        // body back to the reader's selected families.
+        let embedded_priority =
+            settings.fine_typesetting && settings.embedded_fonts && settings.embedded_styles;
+        if self.registry.prefer_reader_face && !embedded_priority {
             if cjk {
                 if let Some(cjk_family) = self.registry.cjk_family.as_deref() {
                     stack.extend(

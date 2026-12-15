@@ -3129,3 +3129,136 @@ fn fixed_layout_cbz_supports_fit_modes_autocrop_and_spread_halves() {
         "Left and Right spread halves must render distinct images, diff={half_diff}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Black-and-white text mode: ink, not a post-raster snap.
+// ---------------------------------------------------------------------------
+
+/// The B&W mode must give pale text the same black ink as black text while
+/// keeping the rasterizer's anti-aliasing coverage intact.
+#[test]
+fn force_bw_text_inks_gray_text_black_without_crushing_anti_aliasing() {
+    let temp = TempDir::new().unwrap();
+    let mut fonts = FontRegistry::empty();
+    fonts
+        .register_font(
+            include_bytes!("fixtures/NotoSansSC-subset.otf").to_vec(),
+            0,
+            Some("Noto Sans SC"),
+        )
+        .unwrap();
+    let engine = MoyueEngine::new(Arc::new(fonts));
+    let size = (480, 360);
+    let settings = |force_bw: bool| LayoutSettings {
+        font_face: "Noto Sans SC".into(),
+        font_size_px: 46,
+        line_spacing_percent: 150,
+        dpi: 300,
+        margins: Margins {
+            left: 24,
+            right: 24,
+            top: 24,
+            bottom: 24,
+        },
+        force_bw_text: force_bw,
+        ..LayoutSettings::default()
+    };
+    let book = |label: &str, color: &str| {
+        let html = format!(
+            r#"<html><body><p style="color:{color};margin:0">中文正文测试世界</p></body></html>"#
+        );
+        epub(
+            temp.path(),
+            &format!("{label}.epub"),
+            &[(html.as_str(), "")],
+            &[],
+        )
+    };
+    // The first page with ink, so the assertion does not depend on how
+    // pagination spreads the single paragraph.
+    let inked_page = |path: &Path, force_bw: bool| {
+        let mut doc = engine.open_at(path, size, &settings(force_bw), None).unwrap();
+        for page in 0..doc.page_count() {
+            let buffer = gray(&mut doc, page, size);
+            if buffer.pixels().iter().any(|&pixel| pixel < 255) {
+                return buffer;
+            }
+        }
+        panic!("the paragraph rendered no ink on any page");
+    };
+    let gray_path = book("gray-text-aa", "#777777");
+    let black_path = book("black-text-aa", "#000000");
+
+    let gray_bw = inked_page(&gray_path, true);
+    let black_bw = inked_page(&black_path, true);
+    assert_eq!(
+        gray_bw.pixels(),
+        black_bw.pixels(),
+        "force_bw_text=true must ink #777777 text exactly like #000000 text"
+    );
+    assert_eq!(
+        gray_bw.pixels().iter().min(),
+        Some(&0),
+        "gray text cores must reach pure black"
+    );
+    let intermediate = gray_bw
+        .pixels()
+        .iter()
+        .filter(|&&pixel| (1..=254).contains(&pixel))
+        .count();
+    assert!(
+        intermediate > 100,
+        "glyph edges must keep intermediate anti-aliasing grays, got {intermediate}"
+    );
+
+    // Without the mode the same text stays light: the pixel difference is the
+    // ink change above, not a global contrast curve.
+    let gray_normal = inked_page(&gray_path, false);
+    assert!(
+        *gray_normal.pixels().iter().min().unwrap() > 100,
+        "without force_bw_text the gray text must stay light, min pixel={:?}",
+        gray_normal.pixels().iter().min()
+    );
+}
+
+/// Coloured border strokes are ink too: the B&W mode draws them black, and
+/// their edges keep the coverage ramp.
+#[test]
+fn force_bw_text_inks_colored_borders_black_without_crushing_edges() {
+    let temp = TempDir::new().unwrap();
+    let html = r#"<html><body><div style="margin:0;height:40px;border:4px solid #777777;border-radius:12px"></div></body></html>"#;
+    let path = epub(temp.path(), "border-bw.epub", &[(html, "")], &[]);
+    let engine = engine();
+    let size = (240, 200);
+    let border_settings = |force_bw: bool| LayoutSettings {
+        font_face: "ReaderBase".into(),
+        font_size_px: 22,
+        force_bw_text: force_bw,
+        ..settings()
+    };
+    let render = |force_bw: bool| {
+        let mut doc = engine
+            .open_at(&path, size, &border_settings(force_bw), None)
+            .unwrap();
+        gray(&mut doc, 0, size)
+    };
+    let normal = render(false);
+    let enhanced = render(true);
+    let normal_min = *normal.pixels().iter().min().unwrap();
+    assert!(
+        (1..=200).contains(&normal_min),
+        "the #777777 border must stay mid-gray without the mode, min={normal_min}"
+    );
+    assert_eq!(
+        enhanced.pixels().iter().min(),
+        Some(&0),
+        "the coloured border stroke must be inked black"
+    );
+    assert!(
+        enhanced
+            .pixels()
+            .iter()
+            .any(|&pixel| (1..=254).contains(&pixel)),
+        "the border edge must keep its anti-aliasing coverage"
+    );
+}

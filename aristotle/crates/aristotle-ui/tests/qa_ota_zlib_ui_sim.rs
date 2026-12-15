@@ -348,16 +348,19 @@ fn qa_renders_and_click_tests_the_zlibrary_and_ota_screens() {
                     title: "三体".into(),
                     subtitle: "刘慈欣 · EPUB · 1.4 MB".into(),
                     button: Some(RowButton::Download),
+                    cover: None,
                 },
                 ZLibraryRow {
                     title: "Dune".into(),
                     subtitle: "Frank Herbert · EPUB · 2.2 MB".into(),
                     button: Some(RowButton::Download),
+                    cover: None,
                 },
                 ZLibraryRow {
                     title: "深入理解计算机系统".into(),
                     subtitle: "Randal E. Bryant · PDF · 28.5 MB".into(),
                     button: Some(RowButton::Open),
+                    cover: None,
                 },
             ];
             let browse = ZLibraryBrowse {
