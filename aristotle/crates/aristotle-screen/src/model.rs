@@ -39,6 +39,8 @@ pub enum Model {
     Oasis2,
     /// The Oasis 3 (2019): the same "Zelda" platform as the Oasis 2.
     Oasis3,
+    /// The Basic 1 (2014), also known as the Kindle 7 / KT2 / Bourbon; "K51".
+    KindleBasic1,
     /// The Basic 2 (2016), also known as the Kindle Touch 3 (KT3).
     KindleBasic2,
     /// The Basic 3 (2019), also known as the Kindle 10; "Rex".
@@ -73,6 +75,7 @@ impl Model {
         Model::Oasis1,
         Model::Oasis2,
         Model::Oasis3,
+        Model::KindleBasic1,
         Model::KindleBasic2,
         Model::KindleBasic3,
         Model::KindleBasic4,
@@ -120,6 +123,7 @@ impl Model {
             Model::Oasis1 => "Kindle Oasis",
             Model::Oasis2 => "Kindle Oasis 2",
             Model::Oasis3 => "Kindle Oasis 3",
+            Model::KindleBasic1 => "Kindle Basic 1",
             Model::KindleBasic2 => "Kindle Basic 2",
             Model::KindleBasic3 => "Kindle Basic 3",
             Model::KindleBasic4 => "Kindle Basic 4",
@@ -140,7 +144,7 @@ impl Model {
     pub const fn dpi(self) -> u16 {
         match self {
             Self::Paperwhite2 => 212,
-            Self::KindleBasic2 | Self::KindleBasic3 => 167,
+            Self::KindleBasic1 | Self::KindleBasic2 | Self::KindleBasic3 => 167,
             _ => 300,
         }
     }
@@ -232,6 +236,16 @@ impl Model {
                 rotate: 0,
                 virtual_width: 1280,
                 virtual_height: 3584,
+            },
+            // Measured on the Kindle 7 / KT2 (`C6` / `DD`), `mxc_epdc_fb` at
+            // 8 bpp reporting `virtual_size` 608 x 5376, stride 608 and `rotate=3`.
+            Model::KindleBasic1 => Geometry {
+                width: 600,
+                height: 800,
+                stride: 608,
+                rotate: 3,
+                virtual_width: 608,
+                virtual_height: 5376,
             },
             // Measured on the Kindle 10 (2019): device code `0VB`, firmware
             // 5.16.2.1.1, `mxc_epdc_fb` at 8 bpp reporting `virtual_size`
@@ -334,6 +348,7 @@ impl Model {
             | Model::Paperwhite5
             | Model::Paperwhite5Se
             | Model::Paperwhite6
+            | Model::KindleBasic1
             | Model::KindleBasic2
             | Model::KindleBasic3
             | Model::KindleBasic4
@@ -418,6 +433,7 @@ impl Model {
                 | Model::Paperwhite3
                 | Model::Voyage
                 | Model::Oasis1
+                | Model::KindleBasic1
         )
     }
 }
@@ -476,6 +492,7 @@ pub const MODEL_CODES: &[(Model, &[&str])] = &[
     (Model::Oasis1, &["0GC", "0GD", "0GR", "0GS", "0GT", "0GU"]),
     (Model::Oasis2, OASIS2_CODES),
     (Model::Oasis3, &["11L", "0WQ", "0WP", "0WN", "0WM", "0WL"]),
+    (Model::KindleBasic1, &["C6", "DD"]),
     (Model::KindleBasic2, &["0DU", "0K9", "0KA"]),
     (
         Model::KindleBasic3,
@@ -526,55 +543,170 @@ pub fn device_code(serial: &str) -> Option<&str> {
     }
 }
 
-/// A Kobo model the Kobo first release supports.
+/// A Kobo model supported by Aristotle.
 ///
 /// The product names and model numbers come from Plato's `device.rs` and its
-/// `contrib/plato.sh` (the model-number table it takes from FBInk and
-/// calibre). Both first-batch models use the i.MX EPDC ("kobo1") backend;
-/// the sunxi backend of the mark-8 devices is deliberately not modelled here.
+/// `contrib/plato.sh` (the model-number table it takes from FBInk and calibre).
+/// Covers all four Kobo driver families: i.MX EPDC v1 (mark 4–6), i.MX EPDC v2
+/// (mark 7/9/10), Allwinner Sunxi + ION (mark 8), and MediaTek HWTCON
+/// (mark 11–13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KoboModel {
-    /// The Clara HD (product `nova`, model number 376, mark 7).
-    ClaraHd,
-    /// The Libra 2 (product `io`, model number 388, mark 9).
+    /// The Libra Colour (product `monza`, model number 390, mark 13, MTK HWTCON).
+    LibraColour,
+    /// The Clara Colour (product `spaColour`, model number 393, mark 12, MTK HWTCON).
+    ClaraColour,
+    /// The Clara BW (product `spaBW` / `spaBWTPV`, model number 391 / 395, mark 12, MTK HWTCON).
+    ClaraBw,
+    /// The Elipsa 2E (product `condor`, model number 389, mark 11, MTK HWTCON).
+    Elipsa2E,
+    /// The Clara 2E (product `goldfinch`, model number 386, mark 10, i.MX EPDC v2).
+    Clara2E,
+    /// The Libra 2 (product `io`, model number 388, mark 9, i.MX EPDC v2).
     Libra2,
+    /// The Sage (product `cadmus`, model number 383, mark 8, Sunxi).
+    Sage,
+    /// The Elipsa (product `europa`, model number 387, mark 8, Sunxi).
+    Elipsa,
+    /// The Clara HD (product `nova`, model number 376, mark 7, i.MX EPDC v2).
+    ClaraHd,
+    /// The Forma (product `frost`, model number 377 / 380, mark 7, i.MX EPDC v2).
+    Forma,
+    /// The Libra H2O (product `storm`, model number 384, mark 7, i.MX EPDC v2).
+    LibraH2o,
+    /// The Nia (product `luna`, model number 382, mark 7, i.MX EPDC v2).
+    Nia,
+    /// The Aura H2O Edition 2 v2 (product `snow`, model number 378, mark 7, i.MX EPDC v2).
+    AuraH2oEd2V2,
+    /// The Aura Edition 2 v2 (product `star`, model number 379, mark 7, i.MX EPDC v2).
+    AuraEd2V2,
+    /// The Aura ONE (product `daylight`, model number 373 / 381, mark 6, i.MX EPDC v1).
+    AuraOne,
+    /// The Aura H2O Edition 2 v1 (product `snow`, model number 374, mark 6, i.MX EPDC v1).
+    AuraH2oEd2V1,
+    /// The Aura Edition 2 v1 (product `star`, model number 375, mark 6, i.MX EPDC v1).
+    AuraEd2V1,
+    /// The Glo HD (product `alyssum`, model number 371, mark 6, i.MX EPDC v1).
+    GloHd,
+    /// The Touch 2.0 (product `pika`, model number 372, mark 6, i.MX EPDC v1).
+    Touch2,
+    /// The Aura H2O (product `dahlia`, model number 370, mark 5, i.MX EPDC v1).
+    AuraH2o,
+    /// The Aura (product `phoenix`, model number 360, mark 5, i.MX EPDC v1).
+    Aura,
+    /// The Aura HD (product `dragon`, model number 350, mark 4, i.MX EPDC v1).
+    AuraHd,
+    /// The Glo (product `kraken`, model number 330, mark 4, i.MX EPDC v1).
+    Glo,
+    /// The Mini (product `pixie`, model number 340, mark 4, i.MX EPDC v1).
+    Mini,
+    /// The Touch (product `trilogy`, model number 310 / 320, mark 4, i.MX EPDC v1).
+    Touch,
 }
 
 impl KoboModel {
     /// Every Kobo model this build recognises.
-    pub const ALL: &'static [KoboModel] = &[KoboModel::ClaraHd, KoboModel::Libra2];
+    pub const ALL: &'static [KoboModel] = &[
+        KoboModel::LibraColour,
+        KoboModel::ClaraColour,
+        KoboModel::ClaraBw,
+        KoboModel::Elipsa2E,
+        KoboModel::Clara2E,
+        KoboModel::Libra2,
+        KoboModel::Sage,
+        KoboModel::Elipsa,
+        KoboModel::ClaraHd,
+        KoboModel::Forma,
+        KoboModel::LibraH2o,
+        KoboModel::Nia,
+        KoboModel::AuraH2oEd2V2,
+        KoboModel::AuraEd2V2,
+        KoboModel::AuraOne,
+        KoboModel::AuraH2oEd2V1,
+        KoboModel::AuraEd2V1,
+        KoboModel::GloHd,
+        KoboModel::Touch2,
+        KoboModel::AuraH2o,
+        KoboModel::Aura,
+        KoboModel::AuraHd,
+        KoboModel::Glo,
+        KoboModel::Mini,
+        KoboModel::Touch,
+    ];
+
+    /// Whether `product` is a valid Kobo `PRODUCT` string for this model.
+    fn matches_product(self, product: &str) -> bool {
+        let p = product.trim();
+        match self {
+            KoboModel::ClaraBw => p == "spaBW" || p == "spaBWTPV",
+            _ => p == self.product(),
+        }
+    }
 
     /// The model with this Kobo product name (`PRODUCT` in the environment).
+    ///
+    /// For products shared by v1 and v2 revisions (`snow`, `star`), this
+    /// returns the newer v2 variant; pass the firmware model number to
+    /// [`Self::from_sources`] to disambiguate v1 (`374`/`375`) vs v2
+    /// (`378`/`379`).
     pub fn from_product(product: &str) -> Result<KoboModel, KoboModelError> {
         match product.trim() {
-            "nova" => Ok(KoboModel::ClaraHd),
+            "monza" => Ok(KoboModel::LibraColour),
+            "spaColour" => Ok(KoboModel::ClaraColour),
+            "spaBW" | "spaBWTPV" => Ok(KoboModel::ClaraBw),
+            "condor" => Ok(KoboModel::Elipsa2E),
+            "goldfinch" => Ok(KoboModel::Clara2E),
             "io" => Ok(KoboModel::Libra2),
+            "cadmus" => Ok(KoboModel::Sage),
+            "europa" => Ok(KoboModel::Elipsa),
+            "nova" => Ok(KoboModel::ClaraHd),
+            "frost" => Ok(KoboModel::Forma),
+            "storm" => Ok(KoboModel::LibraH2o),
+            "luna" => Ok(KoboModel::Nia),
+            "snow" => Ok(KoboModel::AuraH2oEd2V2),
+            "star" => Ok(KoboModel::AuraEd2V2),
+            "daylight" => Ok(KoboModel::AuraOne),
+            "alyssum" => Ok(KoboModel::GloHd),
+            "pika" => Ok(KoboModel::Touch2),
+            "dahlia" => Ok(KoboModel::AuraH2o),
+            "phoenix" => Ok(KoboModel::Aura),
+            "dragon" => Ok(KoboModel::AuraHd),
+            "kraken" => Ok(KoboModel::Glo),
+            "pixie" => Ok(KoboModel::Mini),
+            "trilogy" => Ok(KoboModel::Touch),
             other => Err(KoboModelError::UnknownProduct(other.to_string())),
         }
     }
 
     /// The model with this Kobo model number, with or without leading zeros.
-    ///
-    /// Known models outside the first release are rejected as unsupported,
-    /// with the backend they would need, instead of being treated as a
-    /// Kindle or guessed at.
     pub fn from_model_number(number: &str) -> Result<KoboModel, KoboModelError> {
         let number = number.trim().trim_start_matches('0');
         match number {
-            "376" => Ok(KoboModel::ClaraHd),
+            "390" => Ok(KoboModel::LibraColour),
+            "393" => Ok(KoboModel::ClaraColour),
+            "391" | "395" => Ok(KoboModel::ClaraBw),
+            "389" => Ok(KoboModel::Elipsa2E),
+            "386" => Ok(KoboModel::Clara2E),
             "388" => Ok(KoboModel::Libra2),
-            // The mark-8 devices use the sunxi "kobo2" backend.
-            "383" | "387" | "389" => Err(KoboModelError::UnsupportedModel {
-                model_number: number.to_string(),
-                backend: KoboBackend::Sunxi,
-            }),
-            // Other i.MX EPDC Kobos would need their own waveform table and
-            // panel checks; they are not enabled in this release.
-            "371" | "372" | "374" | "375" | "377" | "380" | "382" | "384" | "386" | "391"
-            | "393" | "395" => Err(KoboModelError::UnsupportedModel {
-                model_number: number.to_string(),
-                backend: KoboBackend::ImxEpdc,
-            }),
+            "383" => Ok(KoboModel::Sage),
+            "387" => Ok(KoboModel::Elipsa),
+            "376" => Ok(KoboModel::ClaraHd),
+            "377" | "380" => Ok(KoboModel::Forma),
+            "384" => Ok(KoboModel::LibraH2o),
+            "382" => Ok(KoboModel::Nia),
+            "378" => Ok(KoboModel::AuraH2oEd2V2),
+            "379" => Ok(KoboModel::AuraEd2V2),
+            "373" | "381" => Ok(KoboModel::AuraOne),
+            "374" => Ok(KoboModel::AuraH2oEd2V1),
+            "375" => Ok(KoboModel::AuraEd2V1),
+            "371" => Ok(KoboModel::GloHd),
+            "372" => Ok(KoboModel::Touch2),
+            "370" => Ok(KoboModel::AuraH2o),
+            "360" => Ok(KoboModel::Aura),
+            "350" => Ok(KoboModel::AuraHd),
+            "330" => Ok(KoboModel::Glo),
+            "340" => Ok(KoboModel::Mini),
+            "310" | "320" => Ok(KoboModel::Touch),
             other => Err(KoboModelError::UnknownModelNumber(other.to_string())),
         }
     }
@@ -583,7 +715,8 @@ impl KoboModel {
     ///
     /// The product name is what Nickel exports and Plato reads; the model
     /// number is the sixth field of `/mnt/onboard/.kobo/version`. When both
-    /// are present they must agree: a mismatch is an error, not a guess.
+    /// are present they must agree (including shared products `snow` for
+    /// 374/378 and `star` for 375/379): a mismatch is an error, not a guess.
     /// `Ok(None)` means neither source identified a Kobo.
     pub fn from_sources(
         product: Option<&str>,
@@ -604,11 +737,17 @@ impl KoboModel {
             None => None,
         };
         match (by_product, by_number) {
-            (Some(a), Some(b)) if a != b => Err(KoboModelError::Mismatch {
-                product: product.unwrap_or_default().to_string(),
-                model_number: model_number.unwrap_or_default().to_string(),
-            }),
-            (Some(m), _) | (_, Some(m)) => Ok(Some(m)),
+            (Some(_), Some(b)) => {
+                if product.is_some_and(|p| b.matches_product(p)) {
+                    Ok(Some(b))
+                } else {
+                    Err(KoboModelError::Mismatch {
+                        product: product.unwrap_or_default().to_string(),
+                        model_number: model_number.unwrap_or_default().to_string(),
+                    })
+                }
+            }
+            (Some(m), None) | (None, Some(m)) => Ok(Some(m)),
             (None, None) => Ok(None),
         }
     }
@@ -616,91 +755,295 @@ impl KoboModel {
     /// The model as the About screen names it.
     pub const fn name(self) -> &'static str {
         match self {
-            KoboModel::ClaraHd => "Kobo Clara HD",
+            KoboModel::LibraColour => "Kobo Libra Colour",
+            KoboModel::ClaraColour => "Kobo Clara Colour",
+            KoboModel::ClaraBw => "Kobo Clara BW",
+            KoboModel::Elipsa2E => "Kobo Elipsa 2E",
+            KoboModel::Clara2E => "Kobo Clara 2E",
             KoboModel::Libra2 => "Kobo Libra 2",
+            KoboModel::Sage => "Kobo Sage",
+            KoboModel::Elipsa => "Kobo Elipsa",
+            KoboModel::ClaraHd => "Kobo Clara HD",
+            KoboModel::Forma => "Kobo Forma",
+            KoboModel::LibraH2o => "Kobo Libra H2O",
+            KoboModel::Nia => "Kobo Nia",
+            KoboModel::AuraH2oEd2V2 => "Kobo Aura H2O Edition 2 v2",
+            KoboModel::AuraEd2V2 => "Kobo Aura Edition 2 v2",
+            KoboModel::AuraOne => "Kobo Aura ONE",
+            KoboModel::AuraH2oEd2V1 => "Kobo Aura H2O Edition 2 v1",
+            KoboModel::AuraEd2V1 => "Kobo Aura Edition 2 v1",
+            KoboModel::GloHd => "Kobo Glo HD",
+            KoboModel::Touch2 => "Kobo Touch 2.0",
+            KoboModel::AuraH2o => "Kobo Aura H2O",
+            KoboModel::Aura => "Kobo Aura",
+            KoboModel::AuraHd => "Kobo Aura HD",
+            KoboModel::Glo => "Kobo Glo",
+            KoboModel::Mini => "Kobo Mini",
+            KoboModel::Touch => "Kobo Touch",
         }
     }
 
-    /// The Kobo product name (`nova`, `io`).
+    /// The Kobo product name (`nova`, `io`, `monza`, ...).
     pub const fn product(self) -> &'static str {
         match self {
-            KoboModel::ClaraHd => "nova",
+            KoboModel::LibraColour => "monza",
+            KoboModel::ClaraColour => "spaColour",
+            KoboModel::ClaraBw => "spaBW",
+            KoboModel::Elipsa2E => "condor",
+            KoboModel::Clara2E => "goldfinch",
             KoboModel::Libra2 => "io",
+            KoboModel::Sage => "cadmus",
+            KoboModel::Elipsa => "europa",
+            KoboModel::ClaraHd => "nova",
+            KoboModel::Forma => "frost",
+            KoboModel::LibraH2o => "storm",
+            KoboModel::Nia => "luna",
+            KoboModel::AuraH2oEd2V2 | KoboModel::AuraH2oEd2V1 => "snow",
+            KoboModel::AuraEd2V2 | KoboModel::AuraEd2V1 => "star",
+            KoboModel::AuraOne => "daylight",
+            KoboModel::GloHd => "alyssum",
+            KoboModel::Touch2 => "pika",
+            KoboModel::AuraH2o => "dahlia",
+            KoboModel::Aura => "phoenix",
+            KoboModel::AuraHd => "dragon",
+            KoboModel::Glo => "kraken",
+            KoboModel::Mini => "pixie",
+            KoboModel::Touch => "trilogy",
         }
     }
 
-    /// The four-character Kobo model code (`N249`, `N418`).
+    /// The Kobo model code (`N249`, `N418`, `N428`, ...).
     pub const fn model_code(self) -> &'static str {
         match self {
-            KoboModel::ClaraHd => "N249",
+            KoboModel::LibraColour => "N428",
+            KoboModel::ClaraColour => "N367",
+            KoboModel::ClaraBw => "N365",
+            KoboModel::Elipsa2E => "N605",
+            KoboModel::Clara2E => "N506",
             KoboModel::Libra2 => "N418",
+            KoboModel::Sage => "N778",
+            KoboModel::Elipsa => "N604",
+            KoboModel::ClaraHd => "N249",
+            KoboModel::Forma => "N782",
+            KoboModel::LibraH2o => "N873",
+            KoboModel::Nia => "N306",
+            KoboModel::AuraH2oEd2V2 | KoboModel::AuraH2oEd2V1 => "N867",
+            KoboModel::AuraEd2V2 | KoboModel::AuraEd2V1 => "N236",
+            KoboModel::AuraOne => "N709",
+            KoboModel::GloHd => "N437",
+            KoboModel::Touch2 => "N587",
+            KoboModel::AuraH2o => "N250",
+            KoboModel::Aura => "N514",
+            KoboModel::AuraHd => "N204B",
+            KoboModel::Glo => "N613",
+            KoboModel::Mini => "N705",
+            KoboModel::Touch => "N905",
         }
     }
 
-    /// The model number from the firmware tag (376, 388).
+    /// The canonical model number from the firmware tag (`376`, `388`, `390`, ...).
     pub const fn model_number(self) -> &'static str {
         match self {
-            KoboModel::ClaraHd => "376",
+            KoboModel::LibraColour => "390",
+            KoboModel::ClaraColour => "393",
+            KoboModel::ClaraBw => "391",
+            KoboModel::Elipsa2E => "389",
+            KoboModel::Clara2E => "386",
             KoboModel::Libra2 => "388",
+            KoboModel::Sage => "383",
+            KoboModel::Elipsa => "387",
+            KoboModel::ClaraHd => "376",
+            KoboModel::Forma => "377",
+            KoboModel::LibraH2o => "384",
+            KoboModel::Nia => "382",
+            KoboModel::AuraH2oEd2V2 => "378",
+            KoboModel::AuraEd2V2 => "379",
+            KoboModel::AuraOne => "373",
+            KoboModel::AuraH2oEd2V1 => "374",
+            KoboModel::AuraEd2V1 => "375",
+            KoboModel::GloHd => "371",
+            KoboModel::Touch2 => "372",
+            KoboModel::AuraH2o => "370",
+            KoboModel::Aura => "360",
+            KoboModel::AuraHd => "350",
+            KoboModel::Glo => "330",
+            KoboModel::Mini => "340",
+            KoboModel::Touch => "310",
         }
     }
 
     /// The package model id used by the download centre and the installer.
     pub const fn model_id(self) -> &'static str {
         match self {
-            KoboModel::ClaraHd => "kobo-clara-hd",
+            KoboModel::LibraColour => "kobo-libra-colour",
+            KoboModel::ClaraColour => "kobo-clara-colour",
+            KoboModel::ClaraBw => "kobo-clara-bw",
+            KoboModel::Elipsa2E => "kobo-elipsa-2e",
+            KoboModel::Clara2E => "kobo-clara-2e",
             KoboModel::Libra2 => "kobo-libra-2",
+            KoboModel::Sage => "kobo-sage",
+            KoboModel::Elipsa => "kobo-elipsa",
+            KoboModel::ClaraHd => "kobo-clara-hd",
+            KoboModel::Forma => "kobo-forma",
+            KoboModel::LibraH2o => "kobo-libra-h2o",
+            KoboModel::Nia => "kobo-nia",
+            KoboModel::AuraH2oEd2V2 => "kobo-aura-h2o-ed2-v2",
+            KoboModel::AuraEd2V2 => "kobo-aura-ed2-v2",
+            KoboModel::AuraOne => "kobo-aura-one",
+            KoboModel::AuraH2oEd2V1 => "kobo-aura-h2o-ed2-v1",
+            KoboModel::AuraEd2V1 => "kobo-aura-ed2-v1",
+            KoboModel::GloHd => "kobo-glo-hd",
+            KoboModel::Touch2 => "kobo-touch-2",
+            KoboModel::AuraH2o => "kobo-aura-h2o",
+            KoboModel::Aura => "kobo-aura",
+            KoboModel::AuraHd => "kobo-aura-hd",
+            KoboModel::Glo => "kobo-glo",
+            KoboModel::Mini => "kobo-mini",
+            KoboModel::Touch => "kobo-touch",
         }
     }
 
     /// The panel geometry, in portrait. Zero stride means "read the driver's".
     pub const fn geometry(self) -> Geometry {
-        match self {
-            KoboModel::ClaraHd => Geometry {
-                width: 1072,
-                height: 1448,
-                stride: 0,
-                rotate: 0,
-                virtual_width: 0,
-                virtual_height: 0,
-            },
-            KoboModel::Libra2 => Geometry {
-                width: 1264,
-                height: 1680,
-                stride: 0,
-                rotate: 0,
-                virtual_width: 0,
-                virtual_height: 0,
-            },
+        let (width, height) = match self {
+            KoboModel::Sage | KoboModel::Forma => (1440, 1920),
+            KoboModel::Elipsa2E | KoboModel::Elipsa | KoboModel::AuraOne => (1404, 1872),
+            KoboModel::LibraColour | KoboModel::Libra2 | KoboModel::LibraH2o => (1264, 1680),
+            KoboModel::AuraH2oEd2V2
+            | KoboModel::AuraH2oEd2V1
+            | KoboModel::AuraH2o
+            | KoboModel::AuraHd => (1080, 1440),
+            KoboModel::ClaraColour
+            | KoboModel::ClaraBw
+            | KoboModel::Clara2E
+            | KoboModel::ClaraHd
+            | KoboModel::GloHd => (1072, 1448),
+            KoboModel::Nia
+            | KoboModel::AuraEd2V2
+            | KoboModel::AuraEd2V1
+            | KoboModel::Aura
+            | KoboModel::Glo => (758, 1024),
+            KoboModel::Touch2 | KoboModel::Mini | KoboModel::Touch => (600, 800),
+        };
+        Geometry {
+            width,
+            height,
+            stride: 0,
+            rotate: 0,
+            virtual_width: 0,
+            virtual_height: 0,
         }
     }
 
     /// The panel density in dots per inch.
     pub const fn dpi(self) -> u16 {
-        300
+        match self {
+            KoboModel::Elipsa2E | KoboModel::Elipsa => 227,
+            KoboModel::AuraH2oEd2V2
+            | KoboModel::AuraH2oEd2V1
+            | KoboModel::AuraH2o
+            | KoboModel::AuraHd => 265,
+            KoboModel::Nia
+            | KoboModel::AuraEd2V2
+            | KoboModel::AuraEd2V1
+            | KoboModel::Aura
+            | KoboModel::Glo => 212,
+            KoboModel::Mini => 200,
+            KoboModel::Touch2 | KoboModel::Touch => 167,
+            _ => 300,
+        }
     }
 
-    /// The EPDC update backend. Both first-batch models use i.MX EPDC.
+    /// The number of colour channels per pixel (`3` on Kaleido 3 colour panels,
+    /// `1` on monochrome panels).
+    pub const fn color_samples(&self) -> usize {
+        match self {
+            KoboModel::LibraColour | KoboModel::ClaraColour => 3,
+            _ => 1,
+        }
+    }
+
+    /// The EPDC update backend.
     pub const fn backend(self) -> KoboBackend {
-        KoboBackend::ImxEpdc
+        match self {
+            KoboModel::LibraColour
+            | KoboModel::ClaraColour
+            | KoboModel::ClaraBw
+            | KoboModel::Elipsa2E => KoboBackend::MtkHwtcon,
+            KoboModel::Sage | KoboModel::Elipsa => KoboBackend::Sunxi,
+            KoboModel::Clara2E
+            | KoboModel::Libra2
+            | KoboModel::ClaraHd
+            | KoboModel::Forma
+            | KoboModel::LibraH2o
+            | KoboModel::Nia
+            | KoboModel::AuraH2oEd2V2
+            | KoboModel::AuraEd2V2 => KoboBackend::ImxEpdc,
+            KoboModel::AuraOne
+            | KoboModel::AuraH2oEd2V1
+            | KoboModel::AuraEd2V1
+            | KoboModel::GloHd
+            | KoboModel::Touch2
+            | KoboModel::AuraH2o
+            | KoboModel::Aura
+            | KoboModel::AuraHd
+            | KoboModel::Glo
+            | KoboModel::Mini
+            | KoboModel::Touch => KoboBackend::ImxEpdcV1,
+        }
     }
 
-    /// The driver's model mark: 7 on the Clara HD, 9 on the Libra 2.
-    ///
-    /// It selects the update layout (mark 7 and up use the 72-byte v2
-    /// request) and the waveform table (mark 9 adds GCK16/GLKW16).
+    /// The driver's model mark (4–13).
     pub const fn mark(self) -> u8 {
         match self {
-            KoboModel::ClaraHd => 7,
+            KoboModel::LibraColour => 13,
+            KoboModel::ClaraColour | KoboModel::ClaraBw => 12,
+            KoboModel::Elipsa2E => 11,
+            KoboModel::Clara2E => 10,
             KoboModel::Libra2 => 9,
+            KoboModel::Sage | KoboModel::Elipsa => 8,
+            KoboModel::ClaraHd
+            | KoboModel::Forma
+            | KoboModel::LibraH2o
+            | KoboModel::Nia
+            | KoboModel::AuraH2oEd2V2
+            | KoboModel::AuraEd2V2 => 7,
+            KoboModel::AuraOne
+            | KoboModel::AuraH2oEd2V1
+            | KoboModel::AuraEd2V1
+            | KoboModel::GloHd
+            | KoboModel::Touch2 => 6,
+            KoboModel::AuraH2o | KoboModel::Aura => 5,
+            KoboModel::AuraHd | KoboModel::Glo | KoboModel::Mini | KoboModel::Touch => 4,
         }
     }
 
     /// The digitizer protocol, from Plato's `Device::new`.
     pub const fn touch_protocol(self) -> KoboProtocol {
         match self {
-            KoboModel::ClaraHd => KoboProtocol::MultiB,
-            KoboModel::Libra2 => KoboProtocol::MultiC,
+            KoboModel::AuraHd | KoboModel::Glo | KoboModel::Mini | KoboModel::Touch => {
+                KoboProtocol::Single
+            }
+            KoboModel::Nia
+            | KoboModel::AuraEd2V2
+            | KoboModel::AuraOne
+            | KoboModel::AuraEd2V1
+            | KoboModel::GloHd
+            | KoboModel::Touch2
+            | KoboModel::AuraH2o
+            | KoboModel::Aura => KoboProtocol::MultiA,
+            KoboModel::LibraColour
+            | KoboModel::ClaraColour
+            | KoboModel::ClaraBw
+            | KoboModel::Clara2E
+            | KoboModel::ClaraHd
+            | KoboModel::Forma
+            | KoboModel::LibraH2o
+            | KoboModel::AuraH2oEd2V2
+            | KoboModel::AuraH2oEd2V1 => KoboProtocol::MultiB,
+            KoboModel::Elipsa2E | KoboModel::Libra2 | KoboModel::Sage | KoboModel::Elipsa => {
+                KoboProtocol::MultiC
+            }
         }
     }
 
@@ -720,56 +1063,121 @@ impl KoboModel {
         }
     }
 
-    /// The page-turn buttons, if the model has any. The Libra 2 has two on
-    /// its right edge; the Clara HD has none (Plato's
-    /// `has_page_turn_buttons`). Codes are Linux `KEY_BACKWARD`/`KEY_FORWARD`.
+    /// The page-turn buttons, if the model has any. Codes are Linux
+    /// `KEY_BACKWARD`/`KEY_FORWARD` (`193`/`194`).
     pub const fn page_turn_keys(self) -> Option<PageTurnKeys> {
         match self {
-            KoboModel::ClaraHd => None,
-            KoboModel::Libra2 => Some(PageTurnKeys {
+            KoboModel::Libra2
+            | KoboModel::LibraColour
+            | KoboModel::LibraH2o
+            | KoboModel::Forma
+            | KoboModel::Sage => Some(PageTurnKeys {
                 forward: 194,
                 back: 193,
             }),
+            _ => None,
         }
     }
 
-    /// Both Clara HD and Libra 2 carry ComfortLight PRO warm frontlight LEDs.
+    /// The page-turn buttons of the model for a framebuffer rotation.
+    ///
+    /// Holding the device upside down swaps the physical positions of the two
+    /// buttons, so their forward/back roles swap with them.
+    pub const fn page_turn_keys_at(self, rotate: u32) -> Option<PageTurnKeys> {
+        match self.page_turn_keys() {
+            None => None,
+            Some(keys) => {
+                if rotate == ROTATE_UPSIDE_DOWN {
+                    Some(PageTurnKeys {
+                        forward: keys.back,
+                        back: keys.forward,
+                    })
+                } else {
+                    Some(keys)
+                }
+            }
+        }
+    }
+
+    /// Whether this model carries ComfortLight PRO warm frontlight LEDs.
     pub const fn has_warm_light(self) -> bool {
-        matches!(self, KoboModel::ClaraHd | KoboModel::Libra2)
+        matches!(
+            self,
+            KoboModel::LibraColour
+                | KoboModel::ClaraColour
+                | KoboModel::ClaraBw
+                | KoboModel::Elipsa2E
+                | KoboModel::Clara2E
+                | KoboModel::Libra2
+                | KoboModel::Sage
+                | KoboModel::ClaraHd
+                | KoboModel::Forma
+                | KoboModel::LibraH2o
+                | KoboModel::AuraH2oEd2V2
+                | KoboModel::AuraOne
+                | KoboModel::AuraH2oEd2V1
+        )
     }
 
-    /// Neither Clara HD nor Libra 2 has an ambient light sensor.
+    /// Whether this model has an ambient light sensor.
     pub const fn has_als(self) -> bool {
-        false
+        matches!(self, KoboModel::AuraOne)
     }
 
-    /// Libra 2 carries an accelerometer; Clara HD does not.
+    /// Whether this model carries an accelerometer for screen rotation.
     pub const fn has_accelerometer(self) -> bool {
-        matches!(self, KoboModel::Libra2)
+        matches!(
+            self,
+            KoboModel::LibraColour
+                | KoboModel::Elipsa2E
+                | KoboModel::Libra2
+                | KoboModel::Sage
+                | KoboModel::Elipsa
+                | KoboModel::Forma
+                | KoboModel::LibraH2o
+        )
     }
 
-    /// Libra 2 carries a Bluetooth radio; Clara HD does not.
+    /// Whether this model carries a Bluetooth radio.
     pub const fn has_bluetooth(self) -> bool {
-        matches!(self, KoboModel::Libra2)
+        matches!(
+            self,
+            KoboModel::LibraColour
+                | KoboModel::ClaraColour
+                | KoboModel::ClaraBw
+                | KoboModel::Elipsa2E
+                | KoboModel::Clara2E
+                | KoboModel::Libra2
+                | KoboModel::Sage
+        )
     }
 }
 
 /// The EPDC backend a Kobo model needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KoboBackend {
-    /// The i.MX EPDC backend of Plato's `KoboFramebuffer1` (mark 7 to 10).
+    /// The legacy i.MX EPDC v1 backend (mark 4 to 6, 68-byte request).
+    ImxEpdcV1,
+    /// The i.MX EPDC v2 backend of Plato's `KoboFramebuffer1` (mark 7, 9, 10).
     ImxEpdc,
-    /// The sunxi backend of Plato's `KoboFramebuffer2` (mark 8).
+    /// The Allwinner Sunxi + ION backend of Plato's `KoboFramebuffer2` (mark 8).
     Sunxi,
+    /// The MediaTek HWTCON backend (mark 11 to 13, 36-byte request).
+    MtkHwtcon,
 }
 
 /// A Kobo digitizer protocol, as differentiated by Plato's input parser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KoboProtocol {
+    /// Single-touch `ABS_X`/`ABS_Y` + `ABS_PRESSURE`/`BTN_TOUCH` (mark 4).
+    Single,
+    /// Multi-touch Type A (`ABS_MT_POSITION_X`/`Y`, release via touch/width
+    /// major or pressure reaching zero).
+    MultiA,
     /// Releases a contact that is absent from the report; pressure does not
-    /// signal the release (Clara HD).
+    /// signal the release (Clara HD, Libra Colour, etc.).
     MultiB,
-    /// Releases a contact when its pressure reaches zero (Libra 2).
+    /// Releases a contact when its pressure reaches zero (Libra 2, Sage, etc.).
     MultiC,
 }
 
@@ -1153,12 +1561,13 @@ mod tests {
                 seen.push(code);
             }
         }
-        assert_eq!(seen.len(), 179);
+        assert_eq!(seen.len(), 181);
     }
 
     #[test]
     fn the_code_sets_cover_every_registry_entry() {
-        assert_eq!(Model::ALL.len(), 20);
+        assert_eq!(Model::ALL.len(), 21);
+        assert_eq!(Model::KindleBasic1.device_codes().len(), 2);
         assert_eq!(Model::Paperwhite3.device_codes().len(), 14);
         assert_eq!(Model::Paperwhite4.device_codes().len(), 21);
         assert_eq!(Model::Paperwhite5.device_codes().len(), 6);
@@ -1258,10 +1667,13 @@ mod tests {
 
     #[test]
     fn bluetooth_and_page_keys_match_hardware_specs() {
-        assert_eq!(Model::ALL.len(), 20, "every Kindle model must be checked");
+        assert_eq!(Model::ALL.len(), 21, "every Kindle model must be checked");
         for model in Model::ALL {
             let (bluetooth, page_keys) = match model {
-                Model::Paperwhite1 | Model::Paperwhite2 | Model::Paperwhite3 => (false, false),
+                Model::Paperwhite1
+                | Model::Paperwhite2
+                | Model::Paperwhite3
+                | Model::KindleBasic1 => (false, false),
                 Model::Paperwhite4
                 | Model::Paperwhite5
                 | Model::Paperwhite5Se
@@ -1286,11 +1698,31 @@ mod tests {
             );
         }
 
-        assert_eq!(KoboModel::ALL.len(), 2, "every Kobo model must be checked");
+        assert_eq!(KoboModel::ALL.len(), 25, "every Kobo model must be checked");
         for model in KoboModel::ALL {
             let (bluetooth, page_keys) = match model {
-                KoboModel::ClaraHd => (false, false),
-                KoboModel::Libra2 => (true, true),
+                KoboModel::LibraColour | KoboModel::Libra2 | KoboModel::Sage => (true, true),
+                KoboModel::ClaraColour
+                | KoboModel::ClaraBw
+                | KoboModel::Elipsa2E
+                | KoboModel::Clara2E => (true, false),
+                KoboModel::Forma | KoboModel::LibraH2o => (false, true),
+                KoboModel::Elipsa
+                | KoboModel::ClaraHd
+                | KoboModel::Nia
+                | KoboModel::AuraH2oEd2V2
+                | KoboModel::AuraEd2V2
+                | KoboModel::AuraOne
+                | KoboModel::AuraH2oEd2V1
+                | KoboModel::AuraEd2V1
+                | KoboModel::GloHd
+                | KoboModel::Touch2
+                | KoboModel::AuraH2o
+                | KoboModel::Aura
+                | KoboModel::AuraHd
+                | KoboModel::Glo
+                | KoboModel::Mini
+                | KoboModel::Touch => (false, false),
             };
             assert_eq!(model.has_bluetooth(), bluetooth, "{model:?} bluetooth");
             assert_eq!(
@@ -1345,9 +1777,8 @@ mod tests {
         assert_eq!(libra.model_id(), "kobo-libra-2");
         let keys = libra.page_turn_keys().expect("the Libra 2 has buttons");
         assert_eq!((keys.forward, keys.back), (194, 193));
-        for model in KoboModel::ALL {
-            assert_eq!(model.backend(), KoboBackend::ImxEpdc);
-        }
+        assert_eq!(clara.backend(), KoboBackend::ImxEpdc);
+        assert_eq!(libra.backend(), KoboBackend::ImxEpdc);
     }
 
     #[test]
@@ -1366,27 +1797,85 @@ mod tests {
     }
 
     #[test]
-    fn kobo_models_outside_the_first_batch_are_rejected_not_guessed() {
+    fn all_kobo_models_resolve_and_disambiguate_shared_products() {
+        // Previously-rejected models are now supported with their respective backends.
+        assert_eq!(KoboModel::from_model_number("383"), Ok(KoboModel::Sage));
+        assert_eq!(KoboModel::Sage.backend(), KoboBackend::Sunxi);
+        assert_eq!(KoboModel::from_model_number("386"), Ok(KoboModel::Clara2E));
+        assert_eq!(KoboModel::Clara2E.backend(), KoboBackend::ImxEpdc);
         assert_eq!(
-            KoboModel::from_model_number("383"),
-            Err(KoboModelError::UnsupportedModel {
-                model_number: "383".to_string(),
-                backend: KoboBackend::Sunxi,
-            })
+            KoboModel::from_model_number("390"),
+            Ok(KoboModel::LibraColour)
+        );
+        assert_eq!(KoboModel::LibraColour.backend(), KoboBackend::MtkHwtcon);
+        assert_eq!(KoboModel::LibraColour.color_samples(), 3);
+        assert_eq!(KoboModel::ClaraColour.color_samples(), 3);
+        assert_eq!(KoboModel::ClaraBw.color_samples(), 1);
+        assert_eq!(KoboModel::from_model_number("310"), Ok(KoboModel::Touch));
+        assert_eq!(KoboModel::from_model_number("320"), Ok(KoboModel::Touch));
+        assert_eq!(KoboModel::Touch.backend(), KoboBackend::ImxEpdcV1);
+
+        // Shared product names disambiguate via model number.
+        assert_eq!(
+            KoboModel::from_sources(Some("snow"), Some("374")),
+            Ok(Some(KoboModel::AuraH2oEd2V1))
         );
         assert_eq!(
-            KoboModel::from_model_number("386"),
-            Err(KoboModelError::UnsupportedModel {
-                model_number: "386".to_string(),
-                backend: KoboBackend::ImxEpdc,
-            })
+            KoboModel::from_sources(Some("snow"), Some("378")),
+            Ok(Some(KoboModel::AuraH2oEd2V2))
         );
+        assert_eq!(
+            KoboModel::from_sources(Some("star"), Some("375")),
+            Ok(Some(KoboModel::AuraEd2V1))
+        );
+        assert_eq!(
+            KoboModel::from_sources(Some("star"), Some("379")),
+            Ok(Some(KoboModel::AuraEd2V2))
+        );
+        assert_eq!(
+            KoboModel::from_sources(Some("spaBWTPV"), Some("395")),
+            Ok(Some(KoboModel::ClaraBw))
+        );
+
+        // Page-turn keys swap when held upside down.
+        let libra_up = KoboModel::LibraColour.page_turn_keys_at(0).unwrap();
+        let libra_down = KoboModel::LibraColour
+            .page_turn_keys_at(ROTATE_UPSIDE_DOWN)
+            .unwrap();
+        assert_eq!((libra_up.forward, libra_up.back), (194, 193));
+        assert_eq!((libra_down.forward, libra_down.back), (193, 194));
+
         assert!(matches!(
             KoboModel::from_model_number("999"),
             Err(KoboModelError::UnknownModelNumber(_))
         ));
-        let text = KoboModel::from_model_number("383").unwrap_err().to_string();
-        assert!(text.contains("not supported") && !text.contains("serial"));
+    }
+
+    #[test]
+    fn kindle_basic_1_matches_probe_geometry() {
+        for code in ["C6", "DD"] {
+            let model = Model::from_device_code(code).expect("kt2 variant");
+            assert_eq!(model, Model::KindleBasic1);
+            assert_eq!(model.name(), "Kindle Basic 1");
+            assert_eq!(model.dpi(), 167);
+            let g = model.geometry();
+            assert_eq!(
+                (
+                    g.width,
+                    g.height,
+                    g.stride,
+                    g.rotate,
+                    g.virtual_width,
+                    g.virtual_height
+                ),
+                (600, 800, 608, 3, 608, 5376)
+            );
+            assert_eq!(model.page_turn_keys(), None);
+            assert!(!model.has_warm_light());
+            assert!(!model.has_als());
+            assert!(!model.has_accelerometer());
+            assert!(!model.has_bluetooth());
+        }
     }
 
     #[test]

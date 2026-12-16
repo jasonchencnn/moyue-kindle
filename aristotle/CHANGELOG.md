@@ -8,6 +8,13 @@ are its section below.
 
 ## [Unreleased]
 
+## [0.3.20] - 2026-12-16
+
+- Kindle 新增 `Kindle 7 / Basic 1 (KT2, C6/DD)` 适配与 `zforce2` 触控驱动支持（全系覆盖 21 款机型）。
+- Kobo 补齐 4 套底层帧缓冲驱动 ABI（`i.MX EPDC v1`、`i.MX EPDC v2`、`Allwinner Sunxi + ION`、`MediaTek HWTCON` 含彩色波形 `GCC16`/`GLRC16`）与 4 种触控协议（`Single` / `MultiA` / `MultiB` / `MultiC`、`Elan Touchscreen`），全量覆盖 25 款 Kobo 机型（含 `Kobo Libra Colour / K390`）。
+- 修复 Kobo 物理翻页键在屏幕倒置旋转时未按旋转角度交换键值的问题。
+- 同步更新全量机型注册表与 Kobo 适配中心采集工具（`0.1.3`）。
+
 ## [0.3.19] - 2026-12-15
 
 - 新增统一后台下载器：云书源/Z-Library/坚果云/墨阅云/微信读书等多渠道下载统一托管，切页不丢失下载状态，进度采用局部刷新消除闪屏。

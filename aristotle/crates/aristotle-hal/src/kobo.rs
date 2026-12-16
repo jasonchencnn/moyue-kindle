@@ -38,13 +38,19 @@
 use std::fs::File;
 use std::io;
 
-use aristotle_screen::model::{Geometry as ModelGeometry, KoboModel};
+use aristotle_screen::model::{Geometry as ModelGeometry, KoboBackend, KoboModel};
 
 use crate::framebuffer::{ioctl, Rect, Waveform};
 
-/// `_IOW('F', 0x2E, struct mxcfb_update_data_v2)`, 72-byte payload.
+/// `_IOW('F', 0x2E, struct mxcfb_update_data_v1)`, 68-byte payload (32-bit ARM ABI).
+pub(crate) const MXCFB_SEND_UPDATE_V1: libc::c_ulong = 0x4044_462E;
+/// `_IOW('F', 0x2F, u32)`, 4-byte payload (mark 4–6).
+pub(crate) const MXCFB_WAIT_FOR_UPDATE_COMPLETE_V1: libc::c_ulong = 0x4004_462F;
+/// `_IOW('F', 0x2E, struct mxcfb_update_data_v2)`, 72-byte payload (mark 7/9/10).
 pub(crate) const MXCFB_SEND_UPDATE_V2: libc::c_ulong = 0x4048_462E;
-/// `_IOWR('F', 0x2F, struct mxcfb_update_marker_data)`, 8-byte payload.
+/// `_IOW('F', 0x2E, struct hwtcon_update_data)`, 36-byte payload (mark 11–13).
+pub(crate) const HWTCON_SEND_UPDATE: libc::c_ulong = 0x4024_462E;
+/// `_IOWR('F', 0x2F, struct mxcfb_update_marker_data)`, 8-byte payload (mark 7+).
 pub(crate) const MXCFB_WAIT_FOR_UPDATE_COMPLETE: libc::c_ulong = 0xC008_462F;
 
 /// `EPDC_FLAG_ENABLE_INVERSION`, the hardware night-mode flag below mark 11.
@@ -55,6 +61,31 @@ const EPDC_FLAG_FORCE_MONOCHROME: u32 = 0x02;
 const UPDATE_MODE_PARTIAL: u32 = 0;
 const UPDATE_MODE_FULL: u32 = 1;
 const TEMP_USE_AMBIENT: i32 = 0x1000;
+
+/// The alternate-buffer tail of `mxcfb_update_data_v1` (32-bit ARM ABI).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AltBufferDataV1 {
+    virt_addr: u32,
+    phys_addr: u32,
+    width: u32,
+    height: u32,
+    alt_update_region: Rect,
+}
+
+/// `mxcfb_update_data_v1`: the update request of the legacy Kobo i.MX EPDC
+/// driver (model marks 4–6). `virt_addr` is fixed at 32 bits for the ARM ABI.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KoboUpdateDataV1 {
+    update_region: Rect,
+    waveform_mode: u32,
+    update_mode: u32,
+    update_marker: u32,
+    temp: i32,
+    flags: u32,
+    alt_buffer_data: AltBufferDataV1,
+}
 
 /// The alternate-buffer tail of `mxcfb_update_data_v2`.
 #[repr(C)]
@@ -82,6 +113,19 @@ pub(crate) struct KoboUpdateDataV2 {
     alt_buffer_data: AltBufferDataV2,
 }
 
+/// `hwtcon_update_data`: the update request of the MediaTek HWTCON driver
+/// (model marks 11–13: Elipsa 2E, Clara BW, Clara Colour, Libra Colour).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HwtConUpdateData {
+    update_region: Rect,
+    waveform_mode: u32,
+    update_mode: u32,
+    update_marker: u32,
+    flags: u32,
+    dither_mode: i32,
+}
+
 /// `mxcfb_update_marker_data`, the completion request of mark 7 and up.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -92,10 +136,21 @@ pub(crate) struct KoboMarkerData {
 
 // The driver's ABI, locked at compile time: an `_IOW` request carries the
 // payload size, so the struct and the request number must agree.
+const _: () = assert!(std::mem::size_of::<KoboUpdateDataV1>() == 68);
 const _: () = assert!(std::mem::size_of::<KoboUpdateDataV2>() == 72);
+const _: () = assert!(std::mem::size_of::<HwtConUpdateData>() == 36);
 const _: () = assert!(std::mem::size_of::<KoboMarkerData>() == 8);
 const _: () = assert!(
+    ((MXCFB_SEND_UPDATE_V1 >> 16) & 0x3FFF) as usize == std::mem::size_of::<KoboUpdateDataV1>()
+);
+const _: () = assert!(
+    ((MXCFB_WAIT_FOR_UPDATE_COMPLETE_V1 >> 16) & 0x3FFF) as usize == std::mem::size_of::<u32>()
+);
+const _: () = assert!(
     ((MXCFB_SEND_UPDATE_V2 >> 16) & 0x3FFF) as usize == std::mem::size_of::<KoboUpdateDataV2>()
+);
+const _: () = assert!(
+    ((HWTCON_SEND_UPDATE >> 16) & 0x3FFF) as usize == std::mem::size_of::<HwtConUpdateData>()
 );
 const _: () = assert!(
     ((MXCFB_WAIT_FOR_UPDATE_COMPLETE >> 16) & 0x3FFF) as usize
@@ -217,6 +272,105 @@ pub(crate) fn waveform_mode(model: KoboModel, waveform: Waveform, inverted: bool
     Some(mode)
 }
 
+/// The HWTCON waveform mode for an app [`Waveform`] on mark 11–13 devices.
+pub(crate) fn hwtcon_waveform_mode(
+    model: KoboModel,
+    waveform: Waveform,
+    inverted: bool,
+) -> Option<u32> {
+    let is_color = model.color_samples() > 1;
+    let mode = match waveform.0 {
+        0 => 0, // INIT
+        1 => 1, // DU
+        2 => {
+            if is_color {
+                10
+            } else {
+                2
+            }
+        } // GCC16 on colour, GC16 on BW
+        3 => 3, // GL16
+        4 | 5 => {
+            if is_color {
+                11
+            } else {
+                4
+            }
+        } // GLRC16 on colour, GLR16 on BW
+        6 => 6, // A2
+        8 => 8, // GCK16
+        9 => 9, // GLKW16
+        257 => 0x101, // AUTO
+        _ => return None,
+    };
+    let mode = if inverted {
+        match mode {
+            2 | 10 => 8,     // GCK16
+            3 | 4 | 11 => 9, // GLKW16
+            other => other,
+        }
+    } else {
+        mode
+    };
+    Some(mode)
+}
+
+/// Build the v1 request for mark 4–6 i.MX EPDC devices.
+pub(crate) fn update_data_v1(
+    model: KoboModel,
+    rect: Rect,
+    waveform: Waveform,
+    full: bool,
+    inverted: bool,
+    marker: u32,
+) -> Option<KoboUpdateDataV1> {
+    let mode = waveform_mode(model, waveform, inverted)?;
+    let mut flags = 0;
+    if inverted {
+        flags |= EPDC_FLAG_ENABLE_INVERSION;
+    }
+    if mode == 1 {
+        flags |= EPDC_FLAG_FORCE_MONOCHROME;
+    }
+    Some(KoboUpdateDataV1 {
+        update_region: rect,
+        waveform_mode: mode,
+        update_mode: if full {
+            UPDATE_MODE_FULL
+        } else {
+            UPDATE_MODE_PARTIAL
+        },
+        update_marker: marker,
+        temp: TEMP_USE_AMBIENT,
+        flags,
+        alt_buffer_data: AltBufferDataV1::default(),
+    })
+}
+
+/// Build the HWTCON request for mark 11–13 MediaTek devices.
+pub(crate) fn update_data_hwtcon(
+    model: KoboModel,
+    rect: Rect,
+    waveform: Waveform,
+    full: bool,
+    inverted: bool,
+    marker: u32,
+) -> Option<HwtConUpdateData> {
+    let mode = hwtcon_waveform_mode(model, waveform, inverted)?;
+    Some(HwtConUpdateData {
+        update_region: rect,
+        waveform_mode: mode,
+        update_mode: if full {
+            UPDATE_MODE_FULL
+        } else {
+            UPDATE_MODE_PARTIAL
+        },
+        update_marker: marker,
+        flags: 0,
+        dither_mode: 0,
+    })
+}
+
 /// Build the request `send_update` submits. Pure, so the ABI fields can be
 /// asserted in a host test.
 pub(crate) fn update_data(
@@ -252,7 +406,7 @@ pub(crate) fn update_data(
     })
 }
 
-/// Submit one update in the Kobo mark-7+ layout.
+/// Submit one update in the layout `model` speaks (i.MX v1, i.MX v2, or MTK HWTCON).
 pub(crate) fn send_update(
     file: &File,
     model: KoboModel,
@@ -262,22 +416,62 @@ pub(crate) fn send_update(
     marker: u32,
     inverted: bool,
 ) -> io::Result<()> {
-    let Some(mut data) = update_data(model, rect, waveform, full, inverted, marker) else {
-        return Err(io::Error::new(
+    match model.backend() {
+        KoboBackend::ImxEpdcV1 => {
+            let Some(mut data) = update_data_v1(model, rect, waveform, full, inverted, marker)
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Kobo {} has no waveform for {:?}", model.name(), waveform),
+                ));
+            };
+            ioctl(file, MXCFB_SEND_UPDATE_V1, &mut data)
+        }
+        KoboBackend::ImxEpdc => {
+            let Some(mut data) = update_data(model, rect, waveform, full, inverted, marker) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Kobo {} has no waveform for {:?}", model.name(), waveform),
+                ));
+            };
+            ioctl(file, MXCFB_SEND_UPDATE_V2, &mut data)
+        }
+        KoboBackend::MtkHwtcon => {
+            let Some(mut data) = update_data_hwtcon(model, rect, waveform, full, inverted, marker)
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Kobo {} has no waveform for {:?}", model.name(), waveform),
+                ));
+            };
+            ioctl(file, HWTCON_SEND_UPDATE, &mut data)
+        }
+        KoboBackend::Sunxi => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("Kobo {} has no waveform for {:?}", model.name(), waveform),
-        ));
-    };
-    ioctl(file, MXCFB_SEND_UPDATE_V2, &mut data)
+            "Sunxi Kobo updates go through crate::kobo_sunxi",
+        )),
+    }
 }
 
-/// Wait for an update marker in the Kobo mark-7+ layout.
-pub(crate) fn wait_for_update(file: &File, marker: u32) -> io::Result<()> {
-    let mut data = KoboMarkerData {
-        update_marker: marker,
-        collision_test: 0,
-    };
-    ioctl(file, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &mut data)
+/// Wait for an update marker in the layout `model` speaks.
+pub(crate) fn wait_for_update(file: &File, model: KoboModel, marker: u32) -> io::Result<()> {
+    match model.backend() {
+        KoboBackend::ImxEpdcV1 => {
+            let mut m = marker;
+            ioctl(file, MXCFB_WAIT_FOR_UPDATE_COMPLETE_V1, &mut m)
+        }
+        KoboBackend::ImxEpdc | KoboBackend::MtkHwtcon => {
+            let mut data = KoboMarkerData {
+                update_marker: marker,
+                collision_test: 0,
+            };
+            ioctl(file, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &mut data)
+        }
+        KoboBackend::Sunxi => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Sunxi Kobo waits go through crate::kobo_sunxi",
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -303,6 +497,66 @@ mod tests {
         // The Kindle K51 request has the same number, but the layouts differ:
         // the Kobo one puts dither_mode/quant_bit where Kindle has history.
         assert_eq!(MXCFB_SEND_UPDATE_V2, 0x4048_462E);
+    }
+
+    #[test]
+    fn the_kobo_v1_and_hwtcon_layouts_match_the_drivers() {
+        use std::mem::offset_of;
+        assert_eq!(std::mem::size_of::<KoboUpdateDataV1>(), 68);
+        assert_eq!(offset_of!(KoboUpdateDataV1, update_region), 0);
+        assert_eq!(offset_of!(KoboUpdateDataV1, waveform_mode), 16);
+        assert_eq!(offset_of!(KoboUpdateDataV1, update_mode), 20);
+        assert_eq!(offset_of!(KoboUpdateDataV1, update_marker), 24);
+        assert_eq!(offset_of!(KoboUpdateDataV1, temp), 28);
+        assert_eq!(offset_of!(KoboUpdateDataV1, flags), 32);
+        assert_eq!(offset_of!(KoboUpdateDataV1, alt_buffer_data), 36);
+        assert_eq!(MXCFB_SEND_UPDATE_V1, 0x4044_462E);
+        assert_eq!(MXCFB_WAIT_FOR_UPDATE_COMPLETE_V1, 0x4004_462F);
+
+        assert_eq!(std::mem::size_of::<HwtConUpdateData>(), 36);
+        assert_eq!(offset_of!(HwtConUpdateData, update_region), 0);
+        assert_eq!(offset_of!(HwtConUpdateData, waveform_mode), 16);
+        assert_eq!(offset_of!(HwtConUpdateData, update_mode), 20);
+        assert_eq!(offset_of!(HwtConUpdateData, update_marker), 24);
+        assert_eq!(offset_of!(HwtConUpdateData, flags), 28);
+        assert_eq!(offset_of!(HwtConUpdateData, dither_mode), 32);
+        assert_eq!(HWTCON_SEND_UPDATE, 0x4024_462E);
+    }
+
+    #[test]
+    fn hwtcon_waveforms_map_bw_and_colour_models() {
+        assert_eq!(
+            hwtcon_waveform_mode(KoboModel::ClaraBw, Waveform::GC16, false),
+            Some(2)
+        );
+        assert_eq!(
+            hwtcon_waveform_mode(KoboModel::ClaraBw, Waveform::GL16, false),
+            Some(3)
+        );
+        assert_eq!(
+            hwtcon_waveform_mode(KoboModel::ClaraBw, Waveform::GLR16, false),
+            Some(4)
+        );
+        assert_eq!(
+            hwtcon_waveform_mode(KoboModel::ClaraBw, Waveform::A2, false),
+            Some(6)
+        );
+        assert_eq!(
+            hwtcon_waveform_mode(KoboModel::LibraColour, Waveform::GC16, false),
+            Some(10)
+        );
+        assert_eq!(
+            hwtcon_waveform_mode(KoboModel::LibraColour, Waveform::GLR16, false),
+            Some(11)
+        );
+        assert_eq!(
+            hwtcon_waveform_mode(KoboModel::LibraColour, Waveform::GC16, true),
+            Some(8)
+        );
+        assert_eq!(
+            hwtcon_waveform_mode(KoboModel::LibraColour, Waveform::GLR16, true),
+            Some(9)
+        );
     }
 
     #[test]

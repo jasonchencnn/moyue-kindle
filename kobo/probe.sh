@@ -155,21 +155,66 @@ firmware_model_number() {
     printf '%s\n' "$value"
 }
 
-# The firmware model number of the models in the first batch, with the
+# The firmware model number of every registered Kobo model, with the
 # hardware SKU and the product codename. Keep this table in sync with
 # scripts/kobo-models.json.
 model_from_firmware_number() {
     case "$1" in
-    376) printf 'N249 nova\n' ;;
+    390) printf 'N428 monza\n' ;;
+    393) printf 'N367 spaColour\n' ;;
+    391 | 395) printf 'N365 spaBW\n' ;;
+    389) printf 'N605 condor\n' ;;
+    386) printf 'N506 goldfinch\n' ;;
     388) printf 'N418 io\n' ;;
+    383) printf 'N778 cadmus\n' ;;
+    387) printf 'N604 europa\n' ;;
+    376) printf 'N249 nova\n' ;;
+    377 | 380) printf 'N782 frost\n' ;;
+    384) printf 'N873 storm\n' ;;
+    382) printf 'N306 luna\n' ;;
+    378) printf 'N867 snow\n' ;;
+    379) printf 'N236 star\n' ;;
+    373 | 381) printf 'N709 daylight\n' ;;
+    374) printf 'N867 snow\n' ;;
+    375) printf 'N236 star\n' ;;
+    371) printf 'N437 alyssum\n' ;;
+    372) printf 'N587 pika\n' ;;
+    370) printf 'N250 dahlia\n' ;;
+    360) printf 'N514 phoenix\n' ;;
+    350) printf 'N204B dragon\n' ;;
+    330) printf 'N613 kraken\n' ;;
+    340) printf 'N705 pixie\n' ;;
+    310 | 320) printf 'N905 trilogy\n' ;;
     *) return 1 ;;
     esac
 }
 
 model_from_product() {
     case "$1" in
-    nova) printf 'N249 nova\n' ;;
+    monza) printf 'N428 monza\n' ;;
+    spaColour) printf 'N367 spaColour\n' ;;
+    spaBW) printf 'N365 spaBW\n' ;;
+    spaBWTPV) printf 'N365 spaBWTPV\n' ;;
+    condor) printf 'N605 condor\n' ;;
+    goldfinch) printf 'N506 goldfinch\n' ;;
     io) printf 'N418 io\n' ;;
+    cadmus) printf 'N778 cadmus\n' ;;
+    europa) printf 'N604 europa\n' ;;
+    nova) printf 'N249 nova\n' ;;
+    frost) printf 'N782 frost\n' ;;
+    storm) printf 'N873 storm\n' ;;
+    luna) printf 'N306 luna\n' ;;
+    snow) printf 'N867 snow\n' ;;
+    star) printf 'N236 star\n' ;;
+    daylight) printf 'N709 daylight\n' ;;
+    alyssum) printf 'N437 alyssum\n' ;;
+    pika) printf 'N587 pika\n' ;;
+    dahlia) printf 'N250 dahlia\n' ;;
+    phoenix) printf 'N514 phoenix\n' ;;
+    dragon) printf 'N204B dragon\n' ;;
+    kraken) printf 'N613 kraken\n' ;;
+    pixie) printf 'N705 pixie\n' ;;
+    trilogy) printf 'N905 trilogy\n' ;;
     *) return 1 ;;
     esac
 }
@@ -247,7 +292,7 @@ chmod 600 "$STAGE" 2>/dev/null || fail 'cannot set staging permissions'
     # The model is taken from the firmware model number (the sixth field of
     # the version file) and cross-checked against the product codename. A
     # disagreement is reported as a conflict instead of guessing, and a model
-    # outside the first batch is reported as unsupported.
+    # outside the registry is reported as unsupported.
     fw_number=$(firmware_model_number) || fw_number=
     product=$(product_name) || product=
     sku=''

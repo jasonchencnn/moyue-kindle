@@ -283,6 +283,37 @@ unrelated_module 4096 0 - Live 0xffffffc001abc000 (O)
                 self.assertIn(expected, report)
                 self.assertNotIn(serial.strip(), report)
 
+    def test_kindle_model_registry_includes_kt2(self):
+        registry = json.loads((HERE / "kindle-models.json").read_text())
+        self.assertEqual(registry["schema"], 1)
+        models = {model["id"]: model for model in registry["models"]}
+        self.assertEqual(len(registry["models"]), 21)
+        self.assertEqual(len(models), 21)
+        self.assertEqual(models["kt2"], {
+            "id": "kt2",
+            "label": "Kindle 7（2014）",
+            "device_codes": ["C6", "DD"],
+        })
+        for model_id in (
+            "pw3", "pw4", "pw5", "pw5se", "ko1", "ko2", "ko3", "voyage",
+            "kt3", "scribe", "basic3", "basic4", "basic5", "pw6", "scribe2",
+            "scribe3", "colorsoft", "scribe-colorsoft", "pw1", "pw2",
+        ):
+            self.assertIn(model_id, models)
+
+    def test_kt2_serial_codes_are_extracted(self):
+        for serial, expected in (
+            ("B0C612345678", "device code: C6 (old scheme)"),
+            ("B0DD12345678", "device code: DD (old scheme)"),
+        ):
+            with self.subTest(serial=serial):
+                self.write(self.root / "proc/usid", serial + "\n")
+                result = self.run_probe("local")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                report = self.report()
+                self.assertIn(expected, report)
+                self.assertNotIn(serial, report)
+
     def test_system_serial_alias_only_emits_model_code(self):
         serial = "G000PP1234567890"
         self.write(self.root / "proc/idme/serial", serial + "\n")

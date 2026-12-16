@@ -30,9 +30,13 @@ pub enum Platform {
     Zelda,
     /// The Paperwhite 5 and Kindle Scribe: `mxcfb_update_data_mtk`, 96 bytes.
     Mtk,
-    /// A Kobo i.MX EPDC panel. Label only: Kobo requests are built by
-    /// [`crate::kobo`] and must not be sent with any Kindle layout.
+    /// A Kobo i.MX EPDC panel (v1 or v2). Label only: Kobo requests are built
+    /// by [`crate::kobo`] and must not be sent with any Kindle layout.
     KoboImx,
+    /// A Kobo Allwinner Sunxi + ION panel (mark 8: Sage, Elipsa). Label only.
+    KoboSunxi,
+    /// A Kobo MediaTek HWTCON panel (mark 11–13). Label only.
+    KoboMtk,
 }
 
 impl Platform {
@@ -44,6 +48,7 @@ impl Platform {
             | Model::Paperwhite3
             | Model::Voyage
             | Model::Oasis1
+            | Model::KindleBasic1
             | Model::KindleBasic2 => Platform::K51,
             Model::Paperwhite4 | Model::KindleBasic3 => Platform::Rex,
             Model::Oasis2 | Model::Oasis3 => Platform::Zelda,
@@ -163,6 +168,7 @@ mod tests {
 
     #[test]
     fn the_model_families_use_their_own_update_layout() {
+        assert_eq!(Platform::of(Model::KindleBasic1), Platform::K51);
         assert_eq!(Platform::of(Model::KindleBasic2), Platform::K51);
         assert_eq!(Platform::of(Model::Voyage), Platform::K51);
         assert_eq!(Platform::of(Model::Paperwhite4), Platform::Rex);
@@ -185,6 +191,8 @@ mod tests {
                         | Platform::Zelda
                         | Platform::Mtk
                         | Platform::KoboImx
+                        | Platform::KoboSunxi
+                        | Platform::KoboMtk
                 ),
                 "{model:?}"
             );

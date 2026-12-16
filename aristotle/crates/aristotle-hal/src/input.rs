@@ -26,6 +26,8 @@ const BTN_TOUCH: u16 = 0x14a;
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
 const ABS_MT_SLOT: u16 = 0x2f;
+const ABS_MT_TOUCH_MAJOR: u16 = 0x30;
+const ABS_MT_WIDTH_MAJOR: u16 = 0x32;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
@@ -57,7 +59,13 @@ const fn eviocgbit(ev: u16, len: usize) -> libc::c_ulong {
 /// Touch controllers we know how to drive, matched against evdev names.
 /// The list is only a shortcut: any device with multi-touch position axes
 /// is a touchscreen.
-const TOUCH_NAMES: &[&str] = &["goodix-ts", "cyttsp5_mt", "cyttsp5"];
+const TOUCH_NAMES: &[&str] = &[
+    "goodix-ts",
+    "cyttsp5_mt",
+    "cyttsp5",
+    "zforce2",
+    "Elan Touchscreen",
+];
 /// The device the page-turn buttons are on, matched against evdev names.
 const PAGE_KEY_NAMES: &[&str] = &["gpio-keys"];
 const MAX_SLOTS: usize = 10;
@@ -196,8 +204,17 @@ impl KoboState {
                 self.frame_position = true;
                 self.active = true;
             }
+            (EV_ABS, ABS_MT_TOUCH_MAJOR) | (EV_ABS, ABS_MT_WIDTH_MAJOR) => {
+                if self.protocol == KoboProtocol::MultiA && value == 0 {
+                    self.active = false;
+                }
+            }
             (EV_ABS, ABS_MT_PRESSURE) | (EV_ABS, ABS_PRESSURE) => {
-                if self.protocol == KoboProtocol::MultiC && value == 0 {
+                if matches!(
+                    self.protocol,
+                    KoboProtocol::Single | KoboProtocol::MultiA | KoboProtocol::MultiC
+                ) && value == 0
+                {
                     self.active = false;
                 }
             }
@@ -1006,7 +1023,7 @@ impl Input {
             model.touch_transform_at(rotate),
             model.touch_protocol(),
         )?;
-        let (keys, keys_error) = match model.page_turn_keys() {
+        let (keys, keys_error) = match model.page_turn_keys_at(rotate) {
             None => (None, None),
             Some(keys) => match PageKeys::open(keys) {
                 Ok(keys) => (Some(keys), None),
@@ -1361,6 +1378,101 @@ mod tests {
         );
         assert_eq!(feed(&mut c, &[(EV_SYN, SYN_REPORT, 0)]), vec![]);
         assert!(c.active);
+    }
+
+    #[test]
+    fn kobo_single_protocol_tracks_abs_xy_pressure_and_btn_touch() {
+        let mut state = KoboState::new(KoboProtocol::Single);
+        let down = feed(
+            &mut state,
+            &[
+                (EV_ABS, ABS_X, 120),
+                (EV_ABS, ABS_Y, 240),
+                (EV_ABS, ABS_PRESSURE, 50),
+                (EV_KEY, BTN_TOUCH, 1),
+                (EV_SYN, SYN_REPORT, 0),
+            ],
+        );
+        assert_eq!(down, vec![(Phase::Down, 120, 240)]);
+
+        let mv = feed(&mut state, &[(EV_ABS, ABS_X, 150), (EV_SYN, SYN_REPORT, 0)]);
+        assert_eq!(mv, vec![(Phase::Move, 150, 240)]);
+
+        let up = feed(
+            &mut state,
+            &[(EV_ABS, ABS_PRESSURE, 0), (EV_SYN, SYN_REPORT, 0)],
+        );
+        assert_eq!(up, vec![(Phase::Up, 150, 240)]);
+        assert!(!state.active);
+
+        // BTN_TOUCH 0 also releases.
+        let down2 = feed(
+            &mut state,
+            &[
+                (EV_ABS, ABS_X, 10),
+                (EV_ABS, ABS_Y, 20),
+                (EV_SYN, SYN_REPORT, 0),
+            ],
+        );
+        assert_eq!(down2, vec![(Phase::Down, 10, 20)]);
+        let up2 = feed(
+            &mut state,
+            &[(EV_KEY, BTN_TOUCH, 0), (EV_SYN, SYN_REPORT, 0)],
+        );
+        assert_eq!(up2, vec![(Phase::Up, 10, 20)]);
+    }
+
+    #[test]
+    fn kobo_multia_protocol_releases_on_zero_major_or_pressure() {
+        let mut state = KoboState::new(KoboProtocol::MultiA);
+        let down = feed(
+            &mut state,
+            &[
+                (EV_ABS, ABS_MT_POSITION_X, 200),
+                (EV_ABS, ABS_MT_POSITION_Y, 300),
+                (EV_ABS, ABS_MT_TOUCH_MAJOR, 10),
+                (EV_SYN, SYN_REPORT, 0),
+            ],
+        );
+        assert_eq!(down, vec![(Phase::Down, 200, 300)]);
+
+        let up_major = feed(
+            &mut state,
+            &[(EV_ABS, ABS_MT_TOUCH_MAJOR, 0), (EV_SYN, SYN_REPORT, 0)],
+        );
+        assert_eq!(up_major, vec![(Phase::Up, 200, 300)]);
+
+        // Release via ABS_MT_WIDTH_MAJOR == 0.
+        let _ = feed(
+            &mut state,
+            &[
+                (EV_ABS, ABS_MT_POSITION_X, 210),
+                (EV_ABS, ABS_MT_POSITION_Y, 310),
+                (EV_ABS, ABS_MT_WIDTH_MAJOR, 8),
+                (EV_SYN, SYN_REPORT, 0),
+            ],
+        );
+        let up_width = feed(
+            &mut state,
+            &[(EV_ABS, ABS_MT_WIDTH_MAJOR, 0), (EV_SYN, SYN_REPORT, 0)],
+        );
+        assert_eq!(up_width, vec![(Phase::Up, 210, 310)]);
+
+        // Release via ABS_MT_PRESSURE == 0.
+        let _ = feed(
+            &mut state,
+            &[
+                (EV_ABS, ABS_MT_POSITION_X, 220),
+                (EV_ABS, ABS_MT_POSITION_Y, 320),
+                (EV_ABS, ABS_MT_PRESSURE, 5),
+                (EV_SYN, SYN_REPORT, 0),
+            ],
+        );
+        let up_press = feed(
+            &mut state,
+            &[(EV_ABS, ABS_MT_PRESSURE, 0), (EV_SYN, SYN_REPORT, 0)],
+        );
+        assert_eq!(up_press, vec![(Phase::Up, 220, 320)]);
     }
 
     #[test]

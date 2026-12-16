@@ -84,8 +84,7 @@ TEXT_RULES = (
      "sed -n 's/^prettyversion: //p' \"$REPORT\" | sed -n 's/^Kobo //; s/^\\([0-9][0-9.]*\\).*/\\1/p'"),
     ('Device.model:gsub("KindlePaperWhite4", "Kindle Paperwhite 4")'
      ':gsub("KindleOasis2", "Kindle Oasis 2")',
-     'Device.model:gsub("Kobo_nova", "Kobo Clara HD")'
-     ':gsub("Kobo_io", "Kobo Libra 2")'),
+     None),
     ("Kindle", "Kobo"),
     ("KUAL", "NickelMenu"),
 )
@@ -198,16 +197,126 @@ def load_models():
     return data, models
 
 
+def _model_values(model, singular, plural):
+    """Return the primary value followed by any additional registered values."""
+    values = []
+    for value in (model.get(singular), *(model.get(plural) or ())):
+        if value and value not in values:
+            values.append(value)
+    return values
+
+
+def firmware_model_numbers(model):
+    """Return every firmware model number accepted for a registry entry."""
+    return _model_values(
+        model, "firmware_model_number", "firmware_model_numbers")
+
+
+def model_products(model):
+    """Return every product codename accepted for a registry entry."""
+    return _model_values(model, "product", "products")
+
+
+def kobo_model_display_gsubs():
+    """Build the Lua display-name mapping for every model in the registry."""
+    _, models = load_models()
+    parts = ["Device.model"]
+    for model in models.values():
+        for product in model_products(model):
+            label = model["label"].replace("\\", "\\\\").replace('"', '\\"')
+            parts.append(f':gsub("Kobo_{product}", "{label}")')
+    return "".join(parts)
+
+
 def convert_text(text):
     """Convert a reused Kindle source into its Kobo form."""
     for old, new in PATH_RULES:
         text = text.replace(old, new)
     for old, new in TEXT_RULES:
+        if new is None:
+            new = kobo_model_display_gsubs()
         text = text.replace(old, new)
     for leftover in FORBIDDEN_AFTER_CONVERSION:
         if leftover in text:
             raise PackageError(f"converted source still mentions {leftover}")
     return text
+
+
+def extend_guard_variants(guard, model, firmware_numbers, products):
+    """Teach a rendered guard about alternate firmware numbers and products."""
+    code = model["device_code"]
+    primary_product = products[0]
+    firmware_arms = []
+    for index, number in enumerate(firmware_numbers):
+        if number == model["firmware_model_number"]:
+            continue
+        product = products[index] if index < len(products) else primary_product
+        firmware_arms.append(f"    {number}) printf '{code} {product}\\n' ;;")
+    product_arms = []
+    for product in products:
+        if product == model["product"]:
+            continue
+        product_arms.append(f"    {product}) printf '{code} {product}\\n' ;;")
+
+    old_firmware_case = (
+        '    "$KOBO_FIRMWARE_MODEL")\n'
+        '        [ -n "$KOBO_FIRMWARE_MODEL" ] || return 1\n'
+        "        printf '%s %s\\n' \"$KOBO_DEVICE_CODE\" \"$KOBO_PRODUCT\"\n"
+        '        ;;\n'
+        '    *) return 1 ;;\n'
+    )
+    if firmware_arms:
+        new_firmware_case = old_firmware_case.replace(
+            '    *) return 1 ;;\n',
+            "".join(arm + "\n" for arm in firmware_arms) +
+            '    *) return 1 ;;\n')
+        if guard.count(old_firmware_case) != 1:
+            raise PackageError("the guard template has no firmware variant hook")
+        guard = guard.replace(old_firmware_case, new_firmware_case)
+
+    old_product_case = (
+        '    "$KOBO_PRODUCT")\n'
+        '        if [ -n "$KOBO_PRODUCT" ] && [ "$KOBO_PRODUCT" != "unknown" ]; then\n'
+        "            printf '%s %s\\n' \"$KOBO_DEVICE_CODE\" \"$KOBO_PRODUCT\"\n"
+        '            return 0\n'
+        '        fi\n'
+        '        return 1\n'
+        '        ;;\n'
+        '    *) return 1 ;;\n'
+    )
+    if product_arms:
+        new_product_case = old_product_case.replace(
+            '    *) return 1 ;;\n',
+            "".join(arm + "\n" for arm in product_arms) +
+            '    *) return 1 ;;\n')
+        if guard.count(old_product_case) != 1:
+            raise PackageError("the guard template has no product variant hook")
+        guard = guard.replace(old_product_case, new_product_case)
+
+    if len(firmware_numbers) > 1:
+        old_check = (
+            '    elif [ "$guard_number" != "$KOBO_FIRMWARE_MODEL" ]; then\n'
+            '        guard_why="firmware model ${guard_number}, not ${KOBO_FIRMWARE_MODEL}"\n'
+        )
+        new_check = (
+            '    elif ! firmware_model_supported "$guard_number"; then\n'
+            '        guard_why="firmware model ${guard_number}, not ${KOBO_FIRMWARE_MODEL}"\n'
+        )
+        pattern = " | ".join(firmware_numbers)
+        helper = (
+            'firmware_model_supported() {\n'
+            '    case "$1" in\n'
+            f'    {pattern}) return 0 ;;\n'
+            '    *) return 1 ;;\n'
+            '    esac\n'
+            '}\n\n'
+            'device_guard() {'
+        )
+        if guard.count(old_check) != 1 or guard.count('device_guard() {') != 1:
+            raise PackageError("the guard template has no firmware check hook")
+        guard = guard.replace(old_check, new_check)
+        guard = guard.replace('device_guard() {', helper)
+    return guard
 
 
 def render_guard(model, firmware):
@@ -223,6 +332,11 @@ def render_guard(model, firmware):
         if placeholder in guard:
             raise PackageError(
                 f"the guard template still has {placeholder}")
+    firmware_numbers = firmware_model_numbers(model)
+    products = model_products(model)
+    if len(firmware_numbers) > 1 or len(products) > 1:
+        guard = extend_guard_variants(
+            guard, model, firmware_numbers, products)
     return guard
 
 

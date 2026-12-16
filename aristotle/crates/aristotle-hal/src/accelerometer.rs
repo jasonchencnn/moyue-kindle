@@ -349,7 +349,10 @@ mod tests {
         assert_eq!(parse_orientation("U\n"), Some(Orientation::Portrait));
         assert_eq!(parse_orientation("D"), Some(Orientation::PortraitInverted));
         assert_eq!(parse_orientation("l"), Some(Orientation::LandscapeLeft));
-        assert_eq!(parse_orientation("right"), Some(Orientation::LandscapeRight));
+        assert_eq!(
+            parse_orientation("right"),
+            Some(Orientation::LandscapeRight)
+        );
         assert_eq!(
             parse_orientation("landscape-left"),
             Some(Orientation::LandscapeLeft)
@@ -383,10 +386,7 @@ mod tests {
             );
         }
         // Wrapping must not read as a negative drift.
-        assert_eq!(
-            orientation_from_rotate(3, 0),
-            Orientation::LandscapeRight
-        );
+        assert_eq!(orientation_from_rotate(3, 0), Orientation::LandscapeRight);
     }
 
     #[test]
@@ -490,10 +490,7 @@ mod tests {
             fb_rotate_seen: false,
             lipc: false,
         };
-        assert_eq!(
-            sensors.read(Some((3, 2))),
-            Some(Orientation::LandscapeLeft)
-        );
+        assert_eq!(sensors.read(Some((3, 2))), Some(Orientation::LandscapeLeft));
         assert!(sensors.fb_rotate_seen);
         assert_eq!(
             sensors.read(None),

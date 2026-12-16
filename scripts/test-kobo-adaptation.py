@@ -179,11 +179,87 @@ class KoboProbeTest(KoboTestCase):
         self.assertIn("runtime: present (/mnt/onboard/.adds/koreader)", report)
 
     def test_an_unknown_model_is_reported_as_unsupported(self):
-        self.write_version(model_number="391")
+        self.write_version(model_number="999")
         self.run_script(PROBE)
-        self.assertIn("device code: K391", self.report_text())
-        self.assertIn("model support: [unsupported model: 391]", self.report_text())
-        self.assertNotIn("device code: N391", self.report_text())
+        self.assertIn("device code: K999", self.report_text())
+        self.assertIn("model support: [unsupported model: 999]", self.report_text())
+        self.assertNotIn("device code: N999", self.report_text())
+
+    def test_the_libra_colour_is_recognised(self):
+        self.write_version(serial="N4281234567890", model_number="390")
+        result = self.run_script(PROBE, PRODUCT="monza")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self.report_text()
+        self.assertIn("device code: N428", report)
+        self.assertIn("product: monza", report)
+
+    def test_sage_and_elipsa_are_recognised(self):
+        for number, code, product in (
+            ("383", "N778", "cadmus"),
+            ("387", "N604", "europa"),
+        ):
+            with self.subTest(model_number=number, product=product):
+                self.write_version(model_number=number)
+                result = self.run_script(PROBE, PRODUCT=product)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = self.report_text()
+                self.assertIn(f"device code: {code}", report)
+                self.assertIn(f"product: {product}", report)
+
+    def test_clara_bw_both_firmware_numbers_and_products(self):
+        for number, product in (("391", "spaBW"), ("395", "spaBWTPV")):
+            with self.subTest(model_number=number, product=product):
+                self.write_version(model_number=number)
+                result = self.run_script(PROBE, PRODUCT=product)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = self.report_text()
+                self.assertIn("device code: N365", report)
+                self.assertIn(f"product: {product}", report)
+
+    def test_shared_snow_and_star_products(self):
+        for number, product, code in (
+            ("374", "snow", "N867"),
+            ("378", "snow", "N867"),
+            ("375", "star", "N236"),
+            ("379", "star", "N236"),
+        ):
+            with self.subTest(model_number=number, product=product):
+                self.write_version(model_number=number)
+                result = self.run_script(PROBE, PRODUCT=product)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = self.report_text()
+                self.assertIn(f"device code: {code}", report)
+                self.assertIn(f"product: {product}", report)
+
+        self.write_version(model_number="374")
+        result = self.run_script(PROBE, PRODUCT="star")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("device code: [conflict:", self.report_text())
+
+    def test_every_registry_model_is_recognised_by_the_probe(self):
+        registry = json.loads((HERE / "kobo-models.json").read_text())
+        models = registry["models"]
+        self.assertEqual(len(models), 25)
+        self.assertEqual(len({model["id"] for model in models}), 25)
+        for model in models:
+            for key in ("id", "label", "device_code", "firmware_model_number",
+                        "product", "backend", "mark", "geometry", "touch"):
+                self.assertIn(key, model)
+            self.assertIn(model["backend"], (
+                "imx_epdc_v1", "imx_epdc_v2", "sunxi", "mtk_hwtcon"))
+            self.assertIn(model["touch"], ("Single", "MultiA", "MultiB", "MultiC"))
+            numbers = model.get("firmware_model_numbers") or [
+                model["firmware_model_number"]]
+            products = model.get("products") or [model["product"]]
+            for index, number in enumerate(numbers):
+                product = products[index] if index < len(products) else products[0]
+                with self.subTest(model=model["id"], firmware=number, product=product):
+                    self.write_version(serial="N0000000000000", model_number=number)
+                    result = self.run_script(PROBE, PRODUCT=product)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = self.report_text()
+                    self.assertIn(f"device code: {model['device_code']}", report)
+                    self.assertIn(f"product: {product}", report)
 
     def test_a_product_conflict_is_reported(self):
         self.write_version(model_number=CLARA_MODEL_NUMBER)
@@ -300,7 +376,7 @@ class KoboGuardTest(KoboTestCase):
         self.assertIn("product io is N418", result.stderr)
 
     def test_an_unsupported_model_is_refused(self):
-        self.write_version(model_number="391")
+        self.write_version(model_number="999")
         result = self.run_guard(self.guard())
         self.assertEqual(result.returncode, 1)
         self.assertIn("not in the supported list", result.stderr)
@@ -351,6 +427,39 @@ class KoboGuardTest(KoboTestCase):
         )
         via_hwdetect = self.run_guard(guard)
         self.assertEqual(via_hwdetect.returncode, 0, via_hwdetect.stderr)
+
+    def test_libra_colour_guard_requires_the_monza_product(self):
+        self.write_version(serial="N4280000000000", model_number="390")
+        guard = self.guard("kobo-libra-colour")
+        missing_product = self.run_guard(guard)
+        self.assertEqual(missing_product.returncode, 1)
+        self.assertIn("product codename unavailable, expected monza", missing_product.stderr)
+        accepted = self.run_guard(guard, PRODUCT="monza")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        wrong_product = self.run_guard(guard, PRODUCT="io")
+        self.assertEqual(wrong_product.returncode, 1)
+        self.assertIn("product io is N418", wrong_product.stderr)
+
+    def test_sage_guard_accepts_cadmus(self):
+        self.write_version(serial="N7780000000000", model_number="383")
+        guard = self.guard("kobo-sage")
+        accepted = self.run_guard(guard, PRODUCT="cadmus")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        wrong_product = self.run_guard(guard, PRODUCT="nova")
+        self.assertEqual(wrong_product.returncode, 1)
+        self.assertIn("product nova is N249", wrong_product.stderr)
+
+    def test_clara_bw_guard_accepts_both_variants(self):
+        guard = self.guard("kobo-clara-bw")
+        for number, product in (("391", "spaBW"), ("395", "spaBWTPV")):
+            with self.subTest(model_number=number, product=product):
+                self.write_version(serial="N3650000000000", model_number=number)
+                result = self.run_guard(guard, PRODUCT=product)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.write_version(serial="N3650000000000", model_number="391")
+        wrong_product = self.run_guard(guard, PRODUCT="io")
+        self.assertEqual(wrong_product.returncode, 1)
+        self.assertIn("product io is N418", wrong_product.stderr)
 
     def test_guard_rejects_missing_product_for_unknown_adapted_product(self):
         self.write_version(serial="N0000000000000", firmware="4.45.23697", model_number="390")
@@ -616,6 +725,29 @@ class KoboPackageTest(KoboTestCase):
         self.assertIn('KOBO_DEVICE_CODE="N249"', guard)
         self.assertIn(f'KOBO_FIRMWARE="{FIRMWARE}"', guard)
         self.assertNotIn("N376", guard)
+
+    def test_the_clara_bw_package_accepts_both_variants(self):
+        package = self.build_app_package(model="kobo-clara-bw")
+        with tarfile.open(package, "r:gz") as tar:
+            guard = tar.extractfile("aristotle/guard.sh").read().decode("utf-8")
+        self.assertIn('KOBO_DEVICE_CODE="N365"', guard)
+        self.assertIn('KOBO_FIRMWARE_MODEL="391"', guard)
+        self.assertIn('KOBO_PRODUCT="spaBW"', guard)
+        path = self.root / "guard.sh"
+        path.write_text(guard)
+        for number, product in (("391", "spaBW"), ("395", "spaBWTPV")):
+            with self.subTest(model_number=number, product=product):
+                self.write_version(serial="N3650000000000", model_number=number)
+                result = subprocess.run(
+                    ["sh", "-c", f'. "{path}"\ndevice_guard'],
+                    env=self.env(PRODUCT=product),
+                    cwd=str(self.root),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_missing_elf_input_is_refused(self):
         out = self.root / "out"

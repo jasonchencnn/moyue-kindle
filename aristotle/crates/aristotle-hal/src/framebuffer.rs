@@ -49,8 +49,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use aristotle_screen::model::KoboModel;
+use aristotle_screen::model::{KoboBackend, KoboModel};
 
+use crate::kobo_sunxi::SunxiContext;
 use crate::platform::Platform;
 
 pub(crate) const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
@@ -391,8 +392,8 @@ struct FbBitfield {
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct VarScreenInfo {
-    xres: u32,
-    yres: u32,
+    pub(crate) xres: u32,
+    pub(crate) yres: u32,
     xres_virtual: u32,
     yres_virtual: u32,
     xoffset: u32,
@@ -417,14 +418,14 @@ pub(crate) struct VarScreenInfo {
     vsync_len: u32,
     sync: u32,
     vmode: u32,
-    rotate: u32,
+    pub(crate) rotate: u32,
     colorspace: u32,
     reserved: [u32; 4],
 }
 
 #[repr(C)]
 pub(crate) struct FixScreenInfo {
-    id: [u8; 16],
+    pub(crate) id: [u8; 16],
     smem_start: libc::c_ulong,
     smem_len: u32,
     kind: u32,
@@ -452,6 +453,7 @@ pub struct Updater {
     next_marker: u32,
     invert: Arc<AtomicBool>,
     backend: Backend,
+    sunxi: Option<Arc<SunxiContext>>,
 }
 
 impl Updater {
@@ -487,10 +489,19 @@ impl Updater {
             width: right - rect.left,
             height: bottom - rect.top,
         };
+        let flags = update_flags(&self.invert);
+        if let Some(sunxi) = &self.sunxi {
+            let frame_id = sunxi.send_update(
+                rect,
+                waveform,
+                full,
+                flags & EPDC_FLAG_ENABLE_INVERSION != 0,
+            )?;
+            return Ok(Some(frame_id));
+        }
         // Keep markers disjoint from the `Framebuffer`'s, which count up from 1.
         let marker = self.next_marker;
         self.next_marker = self.next_marker.wrapping_add(1).max(0x8000_0000);
-        let flags = update_flags(&self.invert);
         send_update(
             &self.file,
             self.backend,
@@ -509,10 +520,14 @@ impl Updater {
 pub struct UpdateWaiter {
     file: File,
     backend: Backend,
+    sunxi: Option<Arc<SunxiContext>>,
 }
 
 impl UpdateWaiter {
     pub fn wait(&self, marker: u32) -> io::Result<()> {
+        if let Some(sunxi) = &self.sunxi {
+            return sunxi.wait_for_update(marker);
+        }
         wait_for_update(&self.file, self.backend, marker)
     }
 }
@@ -547,6 +562,8 @@ pub struct Framebuffer {
     restore_grayscale: Option<u32>,
     /// True when a 32 bpp framebuffer places the alpha channel at byte offset 0.
     alpha_first: bool,
+    /// Owned Allwinner Sunxi + ION context for Kobo mark-8 devices.
+    sunxi: Option<Arc<SunxiContext>>,
 }
 
 /// Preserve valid driver coordinates, including a real landscape layout.
@@ -742,16 +759,16 @@ fn send_update_kindle(
                 ),
             )
         }
-        Platform::KoboImx => Err(io::Error::new(
+        Platform::KoboImx | Platform::KoboSunxi | Platform::KoboMtk => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Platform::KoboImx is a label; Kobo updates go through crate::kobo",
+            "Kobo Platform variants are labels; Kobo updates go through crate::kobo / crate::kobo_sunxi",
         )),
     }
 }
 
 fn wait_for_update(file: &File, backend: Backend, marker: u32) -> io::Result<()> {
     match backend {
-        Backend::Kobo(_) => crate::kobo::wait_for_update(file, marker),
+        Backend::Kobo(model) => crate::kobo::wait_for_update(file, model, marker),
         Backend::Kindle(platform) => {
             let mut data = UpdateMarkerData {
                 update_marker: marker,
@@ -823,18 +840,44 @@ impl Framebuffer {
 
     /// Open the framebuffer for a known Kobo model.
     pub fn open_kobo(path: &str, model: KoboModel) -> io::Result<Self> {
+        if model.backend() == KoboBackend::Sunxi {
+            return Self::open_kobo_sunxi(path, model);
+        }
         Self::open_backend(path, Backend::Kobo(model))
+    }
+
+    fn open_kobo_sunxi(path: &str, model: KoboModel) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let (ctx, geometry, id) = SunxiContext::open(path, model)?;
+        let map = ctx.frame_ptr();
+        let map_len = ctx.alloc_size();
+        Ok(Self {
+            file,
+            map,
+            map_len,
+            geometry,
+            id,
+            next_marker: 1,
+            invert: Arc::new(AtomicBool::new(false)),
+            backend: Backend::Kobo(model),
+            restore_grayscale: None,
+            alpha_first: false,
+            sunxi: Some(Arc::new(ctx)),
+        })
     }
 
     /// Open the framebuffer for a known Kindle platform.
     ///
-    /// `Platform::KoboImx` is only a label; Kobo requests are built by
-    /// [`crate::kobo`], so it is refused here.
+    /// Kobo `Platform` variants are labels only; Kobo requests are built by
+    /// [`crate::kobo`] / [`crate::kobo_sunxi`], so they are refused here.
     pub fn open_with(path: &str, platform: Platform) -> io::Result<Self> {
-        if platform == Platform::KoboImx {
+        if matches!(
+            platform,
+            Platform::KoboImx | Platform::KoboSunxi | Platform::KoboMtk
+        ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Platform::KoboImx is a label; use Framebuffer::open_kobo",
+                "Kobo Platform variants are labels; use Framebuffer::open_kobo",
             ));
         }
         Self::open_backend(path, Backend::Kindle(platform))
@@ -926,6 +969,7 @@ impl Framebuffer {
             backend,
             restore_grayscale: None,
             alpha_first,
+            sunxi: None,
         };
         if backend == Backend::Kindle(Platform::Mtk) {
             if var.grayscale > 2 {
@@ -962,6 +1006,7 @@ impl Framebuffer {
         Ok(UpdateWaiter {
             file: self.file.try_clone()?,
             backend: self.backend,
+            sunxi: self.sunxi.clone(),
         })
     }
 
@@ -974,16 +1019,21 @@ impl Framebuffer {
             next_marker: 0x8000_0000,
             invert: self.invert.clone(),
             backend: self.backend,
+            sunxi: self.sunxi.clone(),
         })
     }
 
-    /// The update ABI this device speaks. Kobo panels report
-    /// [`Platform::KoboImx`], which is a label: their request layout is built
-    /// by [`crate::kobo`].
+    /// The update ABI this device speaks. Kobo panels report their family
+    /// label ([`Platform::KoboImx`], [`Platform::KoboSunxi`], or
+    /// [`Platform::KoboMtk`]).
     pub fn platform(&self) -> Platform {
         match self.backend {
             Backend::Kindle(platform) => platform,
-            Backend::Kobo(_) => Platform::KoboImx,
+            Backend::Kobo(model) => match model.backend() {
+                KoboBackend::ImxEpdcV1 | KoboBackend::ImxEpdc => Platform::KoboImx,
+                KoboBackend::Sunxi => Platform::KoboSunxi,
+                KoboBackend::MtkHwtcon => Platform::KoboMtk,
+            },
         }
     }
 
@@ -993,10 +1043,14 @@ impl Framebuffer {
     /// framebuffer keeps day pixels, so screenshots of `/dev/fb0` show the
     /// day picture. The inversion only reaches the panel with the next
     /// update of each region, so follow a switch with a full update of the
-    /// whole screen. MTK framebuffers support software inversion only.
+    /// whole screen. MTK and Sunxi framebuffers support software inversion only.
     pub fn set_hw_invert(&self, on: bool) {
+        let supports_hw_invert = !matches!(
+            self.platform(),
+            Platform::Mtk | Platform::KoboMtk | Platform::KoboSunxi
+        );
         self.invert
-            .store(on && self.platform() != Platform::Mtk, Ordering::Relaxed);
+            .store(on && supports_hw_invert, Ordering::Relaxed);
     }
 
     pub fn hw_invert(&self) -> bool {
@@ -1185,9 +1239,18 @@ impl Framebuffer {
         let Some(rect) = self.clip(rect) else {
             return Ok(None);
         };
+        let flags = update_flags(&self.invert);
+        if let Some(sunxi) = &self.sunxi {
+            let frame_id = sunxi.send_update(
+                rect,
+                waveform,
+                full,
+                flags & EPDC_FLAG_ENABLE_INVERSION != 0,
+            )?;
+            return Ok(Some(frame_id));
+        }
         let marker = self.next_marker;
         self.next_marker = self.next_marker.wrapping_add(1).max(1);
-        let flags = update_flags(&self.invert);
         send_update(
             &self.file,
             self.backend,
@@ -1203,6 +1266,9 @@ impl Framebuffer {
     /// Block until the update with `marker` has been displayed.
     pub fn wait(&self, marker: Option<u32>) -> io::Result<()> {
         let Some(marker) = marker else { return Ok(()) };
+        if let Some(sunxi) = &self.sunxi {
+            return sunxi.wait_for_update(marker);
+        }
         wait_for_update(&self.file, self.backend, marker)
     }
 
@@ -1365,8 +1431,11 @@ pub(crate) fn encode_gray_row_32(dst: &mut [u8], src: &[u8], invert: bool, alpha
 
 impl Drop for Framebuffer {
     fn drop(&mut self) {
-        // SAFETY: unmapping exactly the region mapped in `open`.
-        unsafe { libc::munmap(self.map.as_ptr().cast(), self.map_len) };
+        if self.sunxi.is_none() {
+            // SAFETY: unmapping exactly the region mapped in `open` (Sunxi
+            // unmaps its ION buffer in `SunxiContext::drop`).
+            unsafe { libc::munmap(self.map.as_ptr().cast(), self.map_len) };
+        }
         if let Some(grayscale) = self.restore_grayscale {
             let mut current = VarScreenInfo::default();
             let restored = ioctl(&self.file, FBIOGET_VSCREENINFO, &mut current).and_then(|()| {

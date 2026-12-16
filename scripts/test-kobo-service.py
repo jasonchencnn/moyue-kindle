@@ -3,6 +3,7 @@
 """Kobo report, catalog isolation and download entry regressions."""
 import importlib.util
 import io
+import json
 import subprocess
 from pathlib import Path
 import sys
@@ -43,13 +44,51 @@ def package(**changes):
 
 class KoboServiceTests(unittest.TestCase):
     def test_registered_kobo_reports_keep_firmware_and_brand(self):
-        for code in ("N249", "N418"):
+        for code in ("N249", "N418", "N428", "N367", "N365", "N778", "N604"):
             parsed = device.parse_report(report(code))
-            self.assertIsNotNone(parsed)
+            self.assertIsNotNone(parsed, code)
             self.assertEqual((parsed.device_code, parsed.platform, parsed.firmware),
                              (code, "kobo", "4.38.21908"))
         annotated = report().replace(b"N249\n", b"N249 (kobo model)\n").replace(b"prettyversion: 4", b"prettyversion: Kobo 4")
         self.assertIsNotNone(device.parse_report(annotated))
+
+    def test_kobo_model_registry_contains_25_models(self):
+        registry = json.loads((Path(__file__).with_name("kobo-models.json")).read_text())
+        models = registry["models"]
+        self.assertEqual(registry["schema"], 1)
+        self.assertEqual(len(models), 25)
+        by_id = {item["id"]: item for item in models}
+        self.assertEqual(len(by_id), 25)
+        for item in models:
+            for key in ("id", "label", "device_code", "firmware_model_number",
+                        "product", "backend", "mark", "geometry", "touch"):
+                self.assertIn(key, item, item.get("id"))
+            self.assertIn(item["backend"], (
+                "imx_epdc_v1", "imx_epdc_v2", "sunxi", "mtk_hwtcon"), item["id"])
+            self.assertIn(item["touch"], ("Single", "MultiA", "MultiB", "MultiC"),
+                          item["id"])
+            for key in ("width", "height", "dpi"):
+                self.assertIsInstance(item["geometry"][key], int, item["id"])
+        self.assertEqual(by_id["kobo-libra-colour"]["device_code"], "N428")
+        self.assertEqual(by_id["kobo-libra-colour"]["firmware_model_number"], "390")
+        self.assertEqual(by_id["kobo-libra-colour"]["product"], "monza")
+        self.assertEqual(by_id["kobo-libra-colour"]["backend"], "mtk_hwtcon")
+        self.assertEqual(by_id["kobo-libra-colour"]["mark"], 13)
+        self.assertEqual(by_id["kobo-libra-colour"]["touch"], "MultiB")
+        self.assertEqual(by_id["kobo-sage"]["device_code"], "N778")
+        self.assertEqual(by_id["kobo-sage"]["firmware_model_number"], "383")
+        self.assertEqual(by_id["kobo-sage"]["product"], "cadmus")
+        self.assertEqual(by_id["kobo-sage"]["backend"], "sunxi")
+        self.assertEqual(by_id["kobo-sage"]["mark"], 8)
+        self.assertEqual(by_id["kobo-clara-bw"]["device_code"], "N365")
+        self.assertEqual(by_id["kobo-clara-bw"]["firmware_model_numbers"], ["391", "395"])
+        self.assertEqual(by_id["kobo-clara-bw"]["products"], ["spaBW", "spaBWTPV"])
+        self.assertEqual(by_id["kobo-clara-bw"]["backend"], "mtk_hwtcon")
+        self.assertEqual(by_id["kobo-clara-bw"]["mark"], 12)
+        self.assertEqual(by_id["kobo-clara-hd"]["device_code"], "N249")
+        self.assertEqual(by_id["kobo-clara-hd"]["firmware_model_number"], "376")
+        self.assertEqual(by_id["kobo-libra-2"]["device_code"], "N418")
+        self.assertEqual(by_id["kobo-libra-2"]["firmware_model_number"], "388")
 
     def test_cross_brand_unknown_codes_and_duplicate_brand_are_rejected(self):
         for body in (report(platform="kindle"), report("0PP"), report("N999"),
@@ -58,14 +97,15 @@ class KoboServiceTests(unittest.TestCase):
             self.assertIsNone(device.parse_report(body))
 
     def test_uncovered_kobo_reports_can_queue_without_matching_a_kindle(self):
-        body = report("K391")
+        body = report("K999")
         parsed = device.parse_report(body)
         self.assertIsNotNone(parsed)
-        self.assertEqual(device.model_identity(parsed.device_code)["id"], "kobo-firmware-391")
-        self.assertIsNone(device.parse_report(report("K376")))
+        self.assertEqual(device.model_identity(parsed.device_code)["id"], "kobo-firmware-999")
+        for known in ("K376", "K388", "K390", "K391", "K393", "K389", "K383", "K387"):
+            self.assertIsNone(device.parse_report(report(known)), known)
         for platform in ("kindle", "kobo"):
             with self.assertRaises(ValueError):
-                device._package(package(device_codes=["K391"], platform=platform), 0)
+                device._package(package(device_codes=["K999"], platform=platform), 0)
 
     def test_queue_identity_groups_same_model_and_firmware(self):
         self.assertEqual(device.report_identity(report()).key,
@@ -108,14 +148,32 @@ class KoboServiceTests(unittest.TestCase):
     def test_real_firmware_model_numbers_map_to_hardware_skus(self):
         packager = load("kobo_real_tag_packager", "package-kobo.py")
         _, models = packager.load_models()
-        for model_id, code, internal in (("kobo-clara-hd", "N249", "376"),
-                                         ("kobo-libra-2", "N418", "388")):
-            with self.subTest(model=model_id), tempfile.TemporaryDirectory() as temporary:
+        cases = (
+            ("kobo-clara-hd", "N249", "376", "nova"),
+            ("kobo-libra-2", "N418", "388", "io"),
+            ("kobo-libra-colour", "N428", "390", "monza"),
+            ("kobo-clara-colour", "N367", "393", "spaColour"),
+            ("kobo-clara-bw", "N365", "391", "spaBW"),
+            ("kobo-clara-bw", "N365", "395", "spaBWTPV"),
+            ("kobo-sage", "N778", "383", "cadmus"),
+            ("kobo-elipsa", "N604", "387", "europa"),
+            ("kobo-elipsa-2e", "N605", "389", "condor"),
+            ("kobo-forma", "N782", "380", "frost"),
+            ("kobo-nia", "N306", "382", "luna"),
+            ("kobo-aura-h2o-ed2-v1", "N867", "374", "snow"),
+            ("kobo-aura-h2o-ed2-v2", "N867", "378", "snow"),
+            ("kobo-aura-ed2-v1", "N236", "375", "star"),
+            ("kobo-aura-ed2-v2", "N236", "379", "star"),
+        )
+        for model_id, code, internal, product in cases:
+            with self.subTest(model=model_id, firmware_model=internal), \
+                    tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 version = root / "mnt/onboard/.kobo/version"
                 version.parent.mkdir(parents=True)
                 version.write_text(f"PRIVATE_SERIAL,4.1.15,4.38.21908,4.1.15,4.1.15,00000000-0000-0000-0000-000000000{internal}\n")
-                environment = {"PATH": "/usr/bin:/bin", "AGENT_TEST_ROOT": str(root)}
+                environment = {"PATH": "/usr/bin:/bin", "AGENT_TEST_ROOT": str(root),
+                               "PRODUCT": product}
                 probe = subprocess.run(["sh", str(Path(__file__).resolve().parents[1] / "kobo/probe.sh")],
                                        env=environment, capture_output=True, text=True, timeout=10)
                 self.assertEqual(probe.returncode, 0, probe.stderr)
@@ -123,6 +181,7 @@ class KoboServiceTests(unittest.TestCase):
                 parsed = device.parse_report(body)
                 self.assertIsNotNone(parsed, body[:300])
                 self.assertEqual(parsed.device_code, code)
+                self.assertIn(f"product: {product}".encode(), body)
                 self.assertNotIn(b"PRIVATE_SERIAL", body)
                 guard = root / "guard.sh"
                 guard.write_text(packager.render_guard(models[model_id], "4.38.21908"))

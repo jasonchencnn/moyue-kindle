@@ -6,12 +6,12 @@
   "version_file_fields": {
     "1": "serial number, never collected, never parsed",
     "3": "firmware version",
-    "6": "firmware model number (leading zeros stripped): 376 = Clara HD, 388 = Libra 2"
+    "6": "firmware model number (leading zeros stripped): 376 = Clara HD, 388 = Libra 2, 390 = Libra Colour"
   },
   "model_sources": {
     "firmware_model_number": "the sixth CSV field of the version file, the same rule as Plato contrib/plato.sh",
     "product_codename": "the PRODUCT environment variable, otherwise hwdetect.sh",
-    "hardware_sku": "N249 / N418, a different numbering space; it never appears in the version file"
+    "hardware_sku": "N249 / N418 / N428, a different numbering space; it never appears in the version file"
   },
   "sources": {
     "kobo_device": "https://github.com/koreader/koreader/blob/master/frontend/device/kobo/device.lua",
@@ -22,11 +22,142 @@
   },
   "models": [
     {
+      "id": "kobo-libra-colour",
+      "label": "Kobo Libra Colour",
+      "device_code": "N428",
+      "firmware_model_number": "390",
+      "product": "monza",
+      "backend": "mtk_hwtcon",
+      "mark": 13,
+      "geometry": {
+        "width": 1264,
+        "height": 1680,
+        "dpi": 300
+      },
+      "touch": "MultiB"
+    },
+    {
+      "id": "kobo-clara-colour",
+      "label": "Kobo Clara Colour",
+      "device_code": "N367",
+      "firmware_model_number": "393",
+      "product": "spaColour",
+      "backend": "mtk_hwtcon",
+      "mark": 12,
+      "geometry": {
+        "width": 1072,
+        "height": 1448,
+        "dpi": 300
+      },
+      "touch": "MultiB"
+    },
+    {
+      "id": "kobo-clara-bw",
+      "label": "Kobo Clara BW",
+      "device_code": "N365",
+      "firmware_model_number": "391",
+      "firmware_model_numbers": [
+        "391",
+        "395"
+      ],
+      "product": "spaBW",
+      "products": [
+        "spaBW",
+        "spaBWTPV"
+      ],
+      "backend": "mtk_hwtcon",
+      "mark": 12,
+      "geometry": {
+        "width": 1072,
+        "height": 1448,
+        "dpi": 300
+      },
+      "touch": "MultiB"
+    },
+    {
+      "id": "kobo-elipsa-2e",
+      "label": "Kobo Elipsa 2E",
+      "device_code": "N605",
+      "firmware_model_number": "389",
+      "product": "condor",
+      "backend": "mtk_hwtcon",
+      "mark": 11,
+      "geometry": {
+        "width": 1404,
+        "height": 1872,
+        "dpi": 227
+      },
+      "touch": "MultiC"
+    },
+    {
+      "id": "kobo-clara-2e",
+      "label": "Kobo Clara 2E",
+      "device_code": "N506",
+      "firmware_model_number": "386",
+      "product": "goldfinch",
+      "backend": "imx_epdc_v2",
+      "mark": 10,
+      "geometry": {
+        "width": 1072,
+        "height": 1448,
+        "dpi": 300
+      },
+      "touch": "MultiB"
+    },
+    {
+      "id": "kobo-libra-2",
+      "label": "Kobo Libra 2",
+      "device_code": "N418",
+      "firmware_model_number": "388",
+      "product": "io",
+      "backend": "imx_epdc_v2",
+      "mark": 9,
+      "geometry": {
+        "width": 1264,
+        "height": 1680,
+        "dpi": 300
+      },
+      "touch": "MultiC",
+      "notes": "首批型号；几何与触摸协议取自 Plato device.rs 的 io 分支。固件内部型号号（版本文件第 6 字段）388 与硬件 SKU N418 一一对应；版本文件里不会出现 SKU，序列号不读不解析。"
+    },
+    {
+      "id": "kobo-sage",
+      "label": "Kobo Sage",
+      "device_code": "N778",
+      "firmware_model_number": "383",
+      "product": "cadmus",
+      "backend": "sunxi",
+      "mark": 8,
+      "geometry": {
+        "width": 1440,
+        "height": 1920,
+        "dpi": 300
+      },
+      "touch": "MultiC"
+    },
+    {
+      "id": "kobo-elipsa",
+      "label": "Kobo Elipsa",
+      "device_code": "N604",
+      "firmware_model_number": "387",
+      "product": "europa",
+      "backend": "sunxi",
+      "mark": 8,
+      "geometry": {
+        "width": 1404,
+        "height": 1872,
+        "dpi": 227
+      },
+      "touch": "MultiC"
+    },
+    {
       "id": "kobo-clara-hd",
       "label": "Kobo Clara HD",
       "device_code": "N249",
       "firmware_model_number": "376",
       "product": "nova",
+      "backend": "imx_epdc_v2",
+      "mark": 7,
       "geometry": {
         "width": 1072,
         "height": 1448,
@@ -36,18 +167,256 @@
       "notes": "首批型号；几何与触摸协议取自 Plato device.rs 的 nova 分支。固件内部型号号（版本文件第 6 字段）376 与硬件 SKU N249 一一对应；版本文件里不会出现 SKU，序列号不读不解析。"
     },
     {
-      "id": "kobo-libra-2",
-      "label": "Kobo Libra 2",
-      "device_code": "N418",
-      "firmware_model_number": "388",
-      "product": "io",
+      "id": "kobo-forma",
+      "label": "Kobo Forma",
+      "device_code": "N782",
+      "firmware_model_number": "377",
+      "firmware_model_numbers": [
+        "377",
+        "380"
+      ],
+      "product": "frost",
+      "backend": "imx_epdc_v2",
+      "mark": 7,
+      "geometry": {
+        "width": 1440,
+        "height": 1920,
+        "dpi": 300
+      },
+      "touch": "MultiB"
+    },
+    {
+      "id": "kobo-libra-h2o",
+      "label": "Kobo Libra H2O",
+      "device_code": "N873",
+      "firmware_model_number": "384",
+      "product": "storm",
+      "backend": "imx_epdc_v2",
+      "mark": 7,
       "geometry": {
         "width": 1264,
         "height": 1680,
         "dpi": 300
       },
-      "touch": "MultiC",
-      "notes": "首批型号；几何与触摸协议取自 Plato device.rs 的 io 分支。固件内部型号号（版本文件第 6 字段）388 与硬件 SKU N418 一一对应；版本文件里不会出现 SKU，序列号不读不解析。"
+      "touch": "MultiB"
+    },
+    {
+      "id": "kobo-nia",
+      "label": "Kobo Nia",
+      "device_code": "N306",
+      "firmware_model_number": "382",
+      "product": "luna",
+      "backend": "imx_epdc_v2",
+      "mark": 7,
+      "geometry": {
+        "width": 758,
+        "height": 1024,
+        "dpi": 212
+      },
+      "touch": "MultiA"
+    },
+    {
+      "id": "kobo-aura-h2o-ed2-v2",
+      "label": "Kobo Aura H2O Edition 2 v2",
+      "device_code": "N867",
+      "firmware_model_number": "378",
+      "product": "snow",
+      "backend": "imx_epdc_v2",
+      "mark": 7,
+      "geometry": {
+        "width": 1080,
+        "height": 1440,
+        "dpi": 265
+      },
+      "touch": "MultiB"
+    },
+    {
+      "id": "kobo-aura-ed2-v2",
+      "label": "Kobo Aura Edition 2 v2",
+      "device_code": "N236",
+      "firmware_model_number": "379",
+      "product": "star",
+      "backend": "imx_epdc_v2",
+      "mark": 7,
+      "geometry": {
+        "width": 758,
+        "height": 1024,
+        "dpi": 212
+      },
+      "touch": "MultiA"
+    },
+    {
+      "id": "kobo-aura-one",
+      "label": "Kobo Aura ONE",
+      "device_code": "N709",
+      "firmware_model_number": "373",
+      "firmware_model_numbers": [
+        "373",
+        "381"
+      ],
+      "product": "daylight",
+      "backend": "imx_epdc_v1",
+      "mark": 6,
+      "geometry": {
+        "width": 1404,
+        "height": 1872,
+        "dpi": 300
+      },
+      "touch": "MultiA"
+    },
+    {
+      "id": "kobo-aura-h2o-ed2-v1",
+      "label": "Kobo Aura H2O Edition 2 v1",
+      "device_code": "N867",
+      "firmware_model_number": "374",
+      "product": "snow",
+      "backend": "imx_epdc_v1",
+      "mark": 6,
+      "geometry": {
+        "width": 1080,
+        "height": 1440,
+        "dpi": 265
+      },
+      "touch": "MultiB"
+    },
+    {
+      "id": "kobo-aura-ed2-v1",
+      "label": "Kobo Aura Edition 2 v1",
+      "device_code": "N236",
+      "firmware_model_number": "375",
+      "product": "star",
+      "backend": "imx_epdc_v1",
+      "mark": 6,
+      "geometry": {
+        "width": 758,
+        "height": 1024,
+        "dpi": 212
+      },
+      "touch": "MultiA"
+    },
+    {
+      "id": "kobo-glo-hd",
+      "label": "Kobo Glo HD",
+      "device_code": "N437",
+      "firmware_model_number": "371",
+      "product": "alyssum",
+      "backend": "imx_epdc_v1",
+      "mark": 6,
+      "geometry": {
+        "width": 1072,
+        "height": 1448,
+        "dpi": 300
+      },
+      "touch": "MultiA"
+    },
+    {
+      "id": "kobo-touch-2",
+      "label": "Kobo Touch 2.0",
+      "device_code": "N587",
+      "firmware_model_number": "372",
+      "product": "pika",
+      "backend": "imx_epdc_v1",
+      "mark": 6,
+      "geometry": {
+        "width": 600,
+        "height": 800,
+        "dpi": 167
+      },
+      "touch": "MultiA"
+    },
+    {
+      "id": "kobo-aura-h2o",
+      "label": "Kobo Aura H2O",
+      "device_code": "N250",
+      "firmware_model_number": "370",
+      "product": "dahlia",
+      "backend": "imx_epdc_v1",
+      "mark": 5,
+      "geometry": {
+        "width": 1080,
+        "height": 1440,
+        "dpi": 265
+      },
+      "touch": "MultiA"
+    },
+    {
+      "id": "kobo-aura",
+      "label": "Kobo Aura",
+      "device_code": "N514",
+      "firmware_model_number": "360",
+      "product": "phoenix",
+      "backend": "imx_epdc_v1",
+      "mark": 5,
+      "geometry": {
+        "width": 758,
+        "height": 1024,
+        "dpi": 212
+      },
+      "touch": "MultiA"
+    },
+    {
+      "id": "kobo-aura-hd",
+      "label": "Kobo Aura HD",
+      "device_code": "N204B",
+      "firmware_model_number": "350",
+      "product": "dragon",
+      "backend": "imx_epdc_v1",
+      "mark": 4,
+      "geometry": {
+        "width": 1080,
+        "height": 1440,
+        "dpi": 265
+      },
+      "touch": "Single"
+    },
+    {
+      "id": "kobo-glo",
+      "label": "Kobo Glo",
+      "device_code": "N613",
+      "firmware_model_number": "330",
+      "product": "kraken",
+      "backend": "imx_epdc_v1",
+      "mark": 4,
+      "geometry": {
+        "width": 758,
+        "height": 1024,
+        "dpi": 212
+      },
+      "touch": "Single"
+    },
+    {
+      "id": "kobo-mini",
+      "label": "Kobo Mini",
+      "device_code": "N705",
+      "firmware_model_number": "340",
+      "product": "pixie",
+      "backend": "imx_epdc_v1",
+      "mark": 4,
+      "geometry": {
+        "width": 600,
+        "height": 800,
+        "dpi": 200
+      },
+      "touch": "Single"
+    },
+    {
+      "id": "kobo-touch",
+      "label": "Kobo Touch",
+      "device_code": "N905",
+      "firmware_model_number": "310",
+      "firmware_model_numbers": [
+        "310",
+        "320"
+      ],
+      "product": "trilogy",
+      "backend": "imx_epdc_v1",
+      "mark": 4,
+      "geometry": {
+        "width": 600,
+        "height": 800,
+        "dpi": 167
+      },
+      "touch": "Single"
     }
   ]
 }
