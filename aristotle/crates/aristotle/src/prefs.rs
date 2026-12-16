@@ -703,7 +703,7 @@ pub struct Prefs {
     #[serde(default)]
     pub airplane_wifi_before: Option<bool>,
     /// Turn Wi-Fi off automatically when entering sleep to save battery.
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub sleep_wifi_off: bool,
     /// Preferred StarDict dictionary name, if selected.
     #[serde(default)]
@@ -955,7 +955,7 @@ impl Default for Prefs {
             auto_brightness: false,
             orientation: 0,
             airplane_wifi_before: None,
-            sleep_wifi_off: false,
+            sleep_wifi_off: true,
             default_dictionary: None,
             app_pin_hash: None,
             show_battery_pct: true,

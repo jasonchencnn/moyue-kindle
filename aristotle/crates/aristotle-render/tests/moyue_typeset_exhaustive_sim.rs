@@ -1241,7 +1241,7 @@ fn exhaustive_typeset_controls_click_and_screenshot_certification() {
     pdf_style.fixed_layout.split_spread = false;
     pdf_style.fixed_layout.fit = FitMode::FitPage;
     let mut pdf_book = Book::open(&pdf_path, &pdf_style, None).unwrap();
-    assert_eq!(pdf_book.engine(), Engine::Moyue);
+    assert_eq!(pdf_book.engine(), Engine::Fixed);
     assert!(pdf_book.is_fixed_layout());
     assert_eq!(pdf_book.len(), 2);
     let pdf_before = pdf_book.render_location(1, &mut chrome).unwrap();

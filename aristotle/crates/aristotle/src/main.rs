@@ -96,7 +96,16 @@ mod sync;
 mod theme_store;
 mod transition;
 mod translate;
+#[cfg(feature = "tts")]
 mod tts;
+/// A minimal stand-in when the `tts` feature is compiled out: `prefs.rs`
+/// still keeps the `tts` object of `reader.json`, so a no-TTS build reads and
+/// writes that field without pulling in the TTS runtime or network client.
+#[cfg(not(feature = "tts"))]
+mod tts {
+    #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct TtsPrefs(serde_json::Map<String, serde_json::Value>);
+}
 mod turns;
 mod usb_watch;
 mod wake;
@@ -169,7 +178,9 @@ use aristotle_ui::screens::sleep;
 use aristotle_ui::screens::sleep_images as ui_sleep_images;
 use aristotle_ui::screens::time_settings as time_ui;
 use aristotle_ui::screens::translate_settings as translate_set_ui;
+#[cfg(feature = "tts")]
 use aristotle_ui::screens::tts_player as tts_player_ui;
+#[cfg(feature = "tts")]
 use aristotle_ui::screens::tts_settings as tts_set_ui;
 use aristotle_ui::screens::typeset as ui_typeset;
 use aristotle_ui::screens::weread_shelf as ui_weread_shelf;
@@ -203,6 +214,7 @@ use crate::shelf::{Covers, HomeModel, Nav, ShelfModel, Target, SORTS};
 use crate::speed::Speed;
 use crate::stats::Stats;
 use crate::translate::Service as TranslateService;
+#[cfg(feature = "tts")]
 use crate::tts::{Event as TtsEvent, Service as TtsService};
 use crate::turns::{Intent, Turn, TurnGestures};
 use aristotle_i18n::{fmt_clock_date, fmt_clock_day, fmt_clock_weekday, tf, tr, trn, Msg, Plural};
@@ -744,6 +756,7 @@ fn build_app(
         .and_then(|p| fonts::resolve_fonts_destination(&scan_root(&args.root), p).ok())
         .unwrap_or_else(|| args.fonts.clone());
     let booksource = booksource::State::load(lib.data_dir());
+    let gravity_fb_rotate_supported = panel.kernel_rotate().is_ok();
     let mut app = App {
         panel,
         themes: Themes::default(),
@@ -794,7 +807,9 @@ fn build_app(
         swallow: false,
         dict: Some(dict),
         translate: None,
+        #[cfg(feature = "tts")]
         tts: None,
+        #[cfg(feature = "tts")]
         tts_defer_at: None,
         lan_input: None,
         speed: Speed::load(&args.library),
@@ -821,6 +836,7 @@ fn build_app(
         device_caps: device_settings::DeviceCaps::detect(),
         auto_orientation: None,
         gravity: accelerometer::Sensors::new(),
+        gravity_fb_rotate_supported,
         gravity_debounce: accelerometer::Debounce::new(),
         gravity_poll_at: Instant::now(),
         reboot_armed: false,
@@ -1027,12 +1043,14 @@ enum ReaderBarsReturn {
 }
 
 /// Where [`Screen::TtsSettings`] returns when the user taps Back.
+#[cfg(feature = "tts")]
 enum TtsSettingsReturn {
     Settings(usize),
     TtsPlayer(Box<TtsPlayerState>),
 }
 
 /// Live state held by [`Screen::TtsPlayer`] while reading aloud.
+#[cfg(feature = "tts")]
 struct TtsPlayerState {
     reader: Box<Reading>,
     chunks: Vec<String>,
@@ -1135,6 +1153,7 @@ enum Screen {
         auth_prompt: Option<bt_ui::BluetoothAuthPrompt>,
     },
     /// Dedicated TTS (audiobook) settings screen: API & voice configuration.
+    #[cfg(feature = "tts")]
     TtsSettings {
         ids: tts_set_ui::TtsSettingsUi,
         back: TtsSettingsReturn,
@@ -1153,6 +1172,7 @@ enum Screen {
     },
     /// Dedicated TTS audiobook playback screen with live paragraph text and
     /// main control popup for temporary voice/speed adjustments.
+    #[cfg(feature = "tts")]
     TtsPlayer {
         ids: tts_player_ui::TtsPlayerUi,
         state: Box<TtsPlayerState>,
@@ -1736,6 +1756,8 @@ struct App {
     auto_orientation: Option<aristotle_screen::Orientation>,
     /// The gravity sources the device exposes (see `aristotle_hal::accelerometer`).
     gravity: accelerometer::Sensors,
+    /// Whether `fb0` exposes readable kernel rotation (`FBIOGET_VSCREENINFO`).
+    gravity_fb_rotate_supported: bool,
     /// Debounces gravity readings so a wobble does not turn the screen.
     gravity_debounce: accelerometer::Debounce,
     /// When the gravity sources are next polled.
@@ -1787,8 +1809,10 @@ struct App {
     /// asks for one.
     translate: Option<TranslateService>,
     /// Bluetooth AI audiobook (TTS) playback worker.
+    #[cfg(feature = "tts")]
     tts: Option<TtsService>,
     /// Last time `deferSuspend` was sent while asleep and playing TTS.
+    #[cfg(feature = "tts")]
     tts_defer_at: Option<Instant>,
     /// Ephemeral LAN HTTP server for phone QR-code configuration/text input.
     lan_input: Option<aristotle_net::lan_input::LanInputServer>,
@@ -2388,10 +2412,14 @@ fn in_range(id: u32, first: u32, n: usize) -> Option<usize> {
 const LAYOUT_POLL: Duration = Duration::from_millis(200);
 const IDLE_PAGINATION_DELAY: Duration = Duration::from_millis(400);
 
-/// How often the gravity sensor is read while the orientation follows it
-/// (`Orientation::Auto`). The reading is debounced in the HAL, so this only
-/// has to notice a turn in time.
+/// How often the gravity sensor is read while actively debouncing a turn or
+/// right after user interaction (`Orientation::Auto`).
 const GRAVITY_POLL: Duration = Duration::from_secs(1);
+/// Backed-off gravity poll interval while stationary during idle reading,
+/// avoiding 1 s wakeups and decoupling from the 2 s BT input rescan.
+const GRAVITY_POLL_IDLE: Duration = Duration::from_secs(30);
+/// Window after the last touch during which gravity polling stays responsive.
+const GRAVITY_ACTIVE_WINDOW: Duration = Duration::from_secs(10);
 
 /// How many covers the background fill applies before the index is written
 /// (covers.rs). The thumbnails are on disk already; this only bounds how
@@ -2402,8 +2430,8 @@ const COVERS_SAVE_EVERY: usize = 25;
 /// screen of the device is drawn from this, so it cannot be too slow.
 const WIFI_POLL: Duration = Duration::from_millis(500);
 /// Background Wi-Fi status polling interval on non-reader screens.
-const WIFI_STATUS_POLL: Duration = Duration::from_secs(120);
-const WIFI_SETTINGS_STATUS_POLL: Duration = Duration::from_secs(3);
+const WIFI_STATUS_POLL: Duration = Duration::from_secs(300);
+const WIFI_SETTINGS_STATUS_POLL: Duration = Duration::from_secs(5);
 static WIFI_STATUS_READY: AtomicBool = AtomicBool::new(false);
 
 fn refresh_wifi_status() {
@@ -5882,7 +5910,7 @@ impl App {
         } else {
             ""
         };
-        let tts_summary = self.prefs.tts.settings_summary();
+        let tts_summary = self.tts_settings_summary();
         let proxy_summary = if !self.prefs.network_proxy.enabled {
             tr(Msg::ProxySettingsEntryOff)
         } else if self.prefs.network_proxy.scope == aristotle_net::ProxyScope::All {
@@ -5947,7 +5975,7 @@ impl App {
                 )),
                 wifi_settings: Some(&wifi_summary),
                 bluetooth_settings: self.device_caps.has_bluetooth.then_some(bt_summary.as_str()),
-                tts_settings: self.device_caps.has_bluetooth.then_some(&tts_summary),
+                tts_settings: tts_summary.as_deref(),
                 proxy_settings: Some(proxy_summary),
                 time_settings: Some(&time_summary),
                 key_settings: Some(key_summary),
@@ -8751,7 +8779,11 @@ impl App {
                 }
                 return self.open_bluetooth_settings(page).map(|_| Flow::Continue);
             }
+            #[cfg(feature = "tts")]
             a::TTS_SETTINGS => {
+                if !self.tts_available() {
+                    return Ok(Flow::Continue);
+                }
                 return self
                     .show_tts_settings(Refresh::Full, TtsSettingsReturn::Settings(page), None, None)
                     .map(|_| Flow::Continue);
@@ -9131,7 +9163,9 @@ impl App {
                 back: ReaderBarsReturn::Reader { reading, .. },
                 ..
             } => Some(reading.as_ref()),
+            #[cfg(feature = "tts")]
             Screen::TtsPlayer { state, .. } => Some(state.reader.as_ref()),
+            #[cfg(feature = "tts")]
             Screen::TtsSettings {
                 back: TtsSettingsReturn::TtsPlayer(state),
                 ..
@@ -9174,7 +9208,11 @@ impl App {
         }
         // The device is going to sleep: nothing listens on the network now.
         self.stop_wifi();
-        if self.prefs.sleep_wifi_off && !self.tts_active() {
+        #[cfg(feature = "tts")]
+        let tts_active = self.tts_active();
+        #[cfg(not(feature = "tts"))]
+        let tts_active = false;
+        if self.prefs.sleep_wifi_off && !tts_active && self.downloads.counts().0 == 0 {
             let st = aristotle_hal::wifi::status();
             self.wifi_was_on_before_sleep = st.enabled && !st.airplane_mode;
             if self.wifi_was_on_before_sleep {
@@ -9195,6 +9233,7 @@ impl App {
             self.apply_light_step(0);
         }
         self.sleep_ctl.asleep(by_powerd);
+        self.usb_watch.set_paused(true);
         if self.prefs.sleep_screen == prefs::SleepScreen::LastScreen {
             perf!(
                 "sleep: last screen ({})",
@@ -9400,6 +9439,7 @@ impl App {
         }
         self.last_touch = Instant::now();
         self.sleep_ctl.awake(by_powerd, self.last_touch);
+        self.usb_watch.set_paused(false);
         // Force clock-bearing screens (home, settings, reader bars) to refresh
         // immediately with the elapsed wall-clock time after sleep.
         self.home_clock = (u32::MAX, u32::MAX);
@@ -9408,8 +9448,10 @@ impl App {
         if wifi_re_enabled {
             let _ = aristotle_hal::wifi::set_wireless_enabled(true);
         }
-        self.time_sync
-            .schedule_auto(Duration::from_secs(if wifi_re_enabled { 4 } else { 2 }));
+        if wifi_re_enabled || (self.wifi_status.enabled && !self.wifi_status.airplane_mode) {
+            self.time_sync
+                .schedule_auto(Duration::from_secs(if wifi_re_enabled { 4 } else { 2 }));
+        }
         self.weread_web_resume();
         self.weread_readtime_wake();
         self.prewarm.input();
@@ -9510,6 +9552,28 @@ impl App {
                 == aristotle_screen::Orientation::Auto
     }
 
+    /// Whether periodic gravity polling is actually needed right now.
+    /// Disabled when asleep, in USB drive mode, when `Orientation::Auto` is
+    /// off, or when no hardware gravity source is available.
+    fn gravity_poll_needed(&self) -> bool {
+        self.asleep.is_none()
+            && self.usb_mode != UsbMode::DriveMode
+            && self.auto_orientation_active()
+            && (self.gravity.available() || self.gravity_fb_rotate_supported)
+    }
+
+    /// Adaptive interval between gravity polls: responsive while debouncing a
+    /// turn or right after user interaction, backed off when stationary.
+    fn gravity_poll_interval(&self, now: Instant) -> Duration {
+        if self.gravity_debounce.has_candidate()
+            || now.saturating_duration_since(self.last_touch) < GRAVITY_ACTIVE_WINDOW
+        {
+            GRAVITY_POLL
+        } else {
+            GRAVITY_POLL_IDLE
+        }
+    }
+
     /// Read the physical orientation now.
     ///
     /// The kernel `fb0` rotation is read first, before
@@ -9549,17 +9613,13 @@ impl App {
     ///
     /// [`Orientation::Auto`]: aristotle_screen::Orientation::Auto
     fn poll_auto_orientation(&mut self) -> Result<(), Error> {
-        if self.asleep.is_some()
-            || self.usb_mode == UsbMode::DriveMode
-            || !self.auto_orientation_active()
-        {
+        if !self.gravity_poll_needed() {
             return Ok(());
         }
         let now = Instant::now();
         if now < self.gravity_poll_at {
             return Ok(());
         }
-        self.gravity_poll_at = now + GRAVITY_POLL;
         let sample = self.read_gravity_orientation();
         // The kernel must never keep its own rotation: our software rotation
         // is the only one applied, so the touchscreen transform stays aligned
@@ -9567,7 +9627,9 @@ impl App {
         if self.panel.enforce_fb_rotate().unwrap_or(false) {
             perf!("gravity: kernel fb0 rotate drifted; locked it back to startup");
         }
-        let Some(orientation) = self.gravity_debounce.update(sample, now) else {
+        let adopted = self.gravity_debounce.update(sample, now);
+        self.gravity_poll_at = now + self.gravity_poll_interval(now);
+        let Some(orientation) = adopted else {
             return Ok(());
         };
         if !self.adopt_gravity_orientation(orientation) {
@@ -9882,6 +9944,7 @@ impl App {
                     auth_prompt,
                 )
             }
+            #[cfg(feature = "tts")]
             Screen::TtsSettings { .. } => {
                 if let Screen::TtsSettings {
                     back,
@@ -9895,6 +9958,7 @@ impl App {
                     Ok(())
                 }
             }
+            #[cfg(feature = "tts")]
             Screen::TtsPlayer { .. } => {
                 if let Screen::TtsPlayer { state, .. } =
                     std::mem::replace(&mut self.screen, Screen::Mine)
@@ -10130,10 +10194,13 @@ impl App {
             // after takeover or entering sleep; check between its updates.
             timeout = timeout.min(Duration::from_millis(200));
         }
-        if self.asleep.is_some() && self.tts_active() {
-            if let Some(last) = self.tts_defer_at {
-                let next_defer = last + Duration::from_secs(240);
-                timeout = timeout.min(next_defer.saturating_duration_since(now));
+        #[cfg(feature = "tts")]
+        {
+            if self.asleep.is_some() && self.tts_active() {
+                if let Some(last) = self.tts_defer_at {
+                    let next_defer = last + Duration::from_secs(240);
+                    timeout = timeout.min(next_defer.saturating_duration_since(now));
+                }
             }
         }
         if self.asleep.is_none() {
@@ -10190,8 +10257,8 @@ impl App {
         if let Some(d) = self.clock_deadline() {
             timeout = timeout.min(d);
         }
-        // While the orientation follows gravity, read it on time.
-        if self.asleep.is_none() && self.auto_orientation_active() {
+        // While the orientation follows gravity and a source exists, read it on time.
+        if self.gravity_poll_needed() {
             timeout = timeout.min(self.gravity_poll_at.saturating_duration_since(now));
         }
         if self.asleep.is_none() {
@@ -10237,11 +10304,19 @@ impl App {
     }
 
     /// How long until the visible clock shows a new minute.
-    /// Nothing while asleep or on screens that do not display a live clock.
+    /// Nothing while asleep, during passive reading (the reader updates its
+    /// bar strip on page turns / menu open to avoid 60 s E-Ink refreshes), or
+    /// on screens that do not display a live clock.
     fn clock_deadline(&self) -> Option<Duration> {
         if self.asleep.is_some() {
             return None;
         }
+        let reader_active_clock = matches!(
+            &self.screen,
+            Screen::Reader(r)
+                if (r.menu_open || !r.overlay.is_none())
+                    && Self::reader_bars_show_clock(&r.session.style.bar_config)
+        );
         let shows_clock = matches!(
             self.screen,
             Screen::Home { .. }
@@ -10249,7 +10324,7 @@ impl App {
                 | Screen::Settings { .. }
                 | Screen::BookSource
                 | Screen::ZLibrary
-        ) || self.reader_shows_clock();
+        ) || reader_active_clock;
         if !shows_clock {
             return None;
         }
@@ -10319,23 +10394,15 @@ impl App {
                 self.show_settings(Refresh::Auto, page)?;
             }
             Screen::Reader(_) if self.reader_shows_clock() => {
-                // Always hand the new time to the session, even under a menu
-                // or a popup: the status change drops the cached pages, so
-                // the page drawn when they close already carries the right
-                // clock instead of a stale one.
+                // Update the bar metadata/strips on cached pages in-place
+                // without clearing `pages` or triggering an idle E-Ink EPDC
+                // refresh while passively reading; the updated clock is shown
+                // on the next page turn or menu/overlay interaction.
                 let bar_status = self.device_bar_status();
-                let redraw = match &mut self.screen {
-                    Screen::Reader(r) => {
-                        r.session.set_bar_status(bar_status);
-                        !r.menu_open && r.overlay.is_none()
-                    }
-                    _ => false,
-                };
-                self.home_clock = (t.hour, t.minute);
-                if redraw {
-                    self.rebuild_reader(Refresh::Auto)?;
-                    self.render_ui()?;
+                if let Screen::Reader(r) = &mut self.screen {
+                    r.session.set_bar_status(bar_status);
                 }
+                self.home_clock = (t.hour, t.minute);
             }
             _ => {
                 self.home_clock = (t.hour, t.minute);
@@ -10461,7 +10528,7 @@ impl App {
             if self.usb_mode != UsbMode::DriveMode {
                 self.background()?;
                 if self.asleep.is_none() {
-                    if was_asleep {
+                    if was_asleep && self.wifi_status_poll_needed() {
                         self.wifi_refresh_at = Instant::now();
                     }
                     self.poll_wifi_status()?;
@@ -10509,10 +10576,17 @@ impl App {
                 }
                 P::ReadyToSuspend(level) => {
                     perf!("power: readyToSuspend level {level}");
-                    if self.tts_active() {
-                        perf!("tts: active during readyToSuspend; deferring suspend to keep BT and Wi-Fi alive");
-                        self.sleep_ctl.defer_suspend(300);
-                        self.tts_defer_at = Some(Instant::now());
+                    #[cfg(feature = "tts")]
+                    let tts_active = self.tts_active();
+                    #[cfg(not(feature = "tts"))]
+                    let tts_active = false;
+                    if tts_active {
+                        #[cfg(feature = "tts")]
+                        {
+                            perf!("tts: active during readyToSuspend; deferring suspend to keep BT and Wi-Fi alive");
+                            self.sleep_ctl.defer_suspend(300);
+                            self.tts_defer_at = Some(Instant::now());
+                        }
                     } else if self.asleep.is_none() {
                         self.sleep_ctl.resync();
                     } else if self.usb_mode != UsbMode::DriveMode
@@ -10656,6 +10730,8 @@ impl App {
             return true;
         }
         match &self.screen {
+            #[cfg(feature = "tts")]
+            Screen::TtsSettings { .. } | Screen::TtsPlayer { .. } => true,
             Screen::Home { .. }
             | Screen::Library { .. }
             | Screen::Search { .. }
@@ -10669,9 +10745,7 @@ impl App {
             | Screen::ReaderBars { .. }
             | Screen::WifiSettings { .. }
             | Screen::BluetoothSettings { .. }
-            | Screen::TtsSettings { .. }
             | Screen::ProxySettings { .. }
-            | Screen::TtsPlayer { .. }
             | Screen::TimeSettings { .. }
             | Screen::KeySettings { .. }
             | Screen::PinLock { .. }
@@ -10725,12 +10799,15 @@ impl App {
             self.poll_net()?;
             self.poll_booksource()?;
             self.poll_zlibrary()?;
-            self.poll_tts()?;
-            if self.tts_active() {
-                if let Some(last) = self.tts_defer_at {
-                    if last.elapsed() >= Duration::from_secs(240) {
-                        self.sleep_ctl.defer_suspend(300);
-                        self.tts_defer_at = Some(Instant::now());
+            #[cfg(feature = "tts")]
+            {
+                self.poll_tts()?;
+                if self.tts_active() {
+                    if let Some(last) = self.tts_defer_at {
+                        if last.elapsed() >= Duration::from_secs(240) {
+                            self.sleep_ctl.defer_suspend(300);
+                            self.tts_defer_at = Some(Instant::now());
+                        }
                     }
                 }
             }
@@ -10749,6 +10826,7 @@ impl App {
         self.poll_restyle()?;
         self.poll_lookup()?;
         self.poll_translate()?;
+        #[cfg(feature = "tts")]
         self.poll_tts()?;
         self.poll_lan_input()?;
         self.poll_net()?;
@@ -10962,10 +11040,21 @@ impl App {
     }
 
     fn quick_panel_allowed(&self) -> bool {
+        #[cfg(feature = "tts")]
+        let tts_editor_open = matches!(
+            self.screen,
+            Screen::TtsSettings {
+                editor: Some(_),
+                ..
+            }
+        );
+        #[cfg(not(feature = "tts"))]
+        let tts_editor_open = false;
         self.asleep.is_none()
             && !self.booksource_modal_active()
             && self.usb_mode != UsbMode::DriveMode
             && self.actions.is_none()
+            && !tts_editor_open
             && !(matches!(self.screen, Screen::QuoteLibrary { .. })
                 && self.pending_delete_quote.is_some())
             && !matches!(
@@ -10985,10 +11074,6 @@ impl App {
                     }
                     | Screen::TranslateSettings {
                         qr_url: Some(_),
-                        ..
-                    }
-                    | Screen::TtsSettings {
-                        editor: Some(_),
                         ..
                     }
                     | Screen::ProxySettings {
@@ -11710,8 +11795,10 @@ impl App {
             Screen::ReaderBars { .. } => self.on_reader_bars_event(ev),
             Screen::WifiSettings { .. } => self.on_wifi_settings_event(ev),
             Screen::BluetoothSettings { .. } => self.on_bluetooth_settings_event(ev),
+            #[cfg(feature = "tts")]
             Screen::TtsSettings { .. } => self.on_tts_settings_event(ev),
             Screen::ProxySettings { .. } => self.on_proxy_settings_event(ev),
+            #[cfg(feature = "tts")]
             Screen::TtsPlayer { .. } => self.on_tts_player_event(ev),
             Screen::TimeSettings { .. } => self.on_time_settings_event(ev),
             Screen::KeySettings { .. } => self.on_key_settings_event(ev),
@@ -14062,12 +14149,14 @@ impl App {
         let light = self.light_level();
         let settings = self.prefs.menu_settings(light);
         let sync_channels = self.reader_sync_channels_all(&session.id);
-        let (tree, menu, page_node, nav, progress) = reader_tree_for_sync_channels(
+        let hide_tts = self.hide_tts();
+        let (tree, menu, page_node, nav, progress) = reader_tree_for_sync_channels_with_tts(
             &self.styles,
             &session.title,
             &settings,
             page,
             sync_channels,
+            hide_tts,
         );
         // A screen switch: the stock UI's flashing full refresh (mode 8).
         self.ui.set_tree_with(tree, Refresh::Full);
@@ -14142,12 +14231,14 @@ impl App {
         let settings = self.prefs.menu_settings(light);
         let page = snap.page.clone();
         let sync_channels = self.reader_sync_channels_all(&src.id);
-        let (tree, menu, page_node, nav, progress) = reader_tree_for_sync_channels(
+        let hide_tts = self.hide_tts();
+        let (tree, menu, page_node, nav, progress) = reader_tree_for_sync_channels_with_tts(
             &self.styles,
             &src.title,
             &settings,
             page.clone(),
             sync_channels,
+            hide_tts,
         );
         // A screen switch: the stock UI's flashing full refresh (mode 8).
         self.ui.set_tree_with(tree, Refresh::Full);
@@ -15047,10 +15138,36 @@ impl App {
         Ok(())
     }
 
+    /// Whether this build and device offer TTS (听书): the `tts` Cargo
+    /// feature is compiled in and the device has a Bluetooth radio.
+    fn tts_available(&self) -> bool {
+        cfg!(feature = "tts") && self.device_caps.has_bluetooth
+    }
+
+    /// Whether the reader menu should omit the 听书 button.
+    fn hide_tts(&self) -> bool {
+        !self.tts_available()
+    }
+
+    /// Summary for the TTS settings row, only when TTS is available.
+    fn tts_settings_summary(&self) -> Option<String> {
+        #[cfg(feature = "tts")]
+        {
+            self.tts_available()
+                .then(|| self.prefs.tts.settings_summary())
+        }
+        #[cfg(not(feature = "tts"))]
+        {
+            None
+        }
+    }
+
+    #[cfg(feature = "tts")]
     fn tts_active(&self) -> bool {
         self.tts.as_ref().is_some_and(TtsService::is_active)
     }
 
+    #[cfg(feature = "tts")]
     fn stop_tts(&mut self) {
         if let Some(svc) = &mut self.tts {
             svc.stop();
@@ -15061,6 +15178,7 @@ impl App {
         }
     }
 
+    #[cfg(feature = "tts")]
     fn toggle_tts(&mut self) -> Result<(), Error> {
         let Screen::Reader(mut reader) = std::mem::replace(&mut self.screen, Screen::Mine) else {
             return Ok(());
@@ -15092,6 +15210,7 @@ impl App {
         self.show_tts_player(Refresh::Full, state)
     }
 
+    #[cfg(feature = "tts")]
     fn start_tts_for_state(&mut self, state: &mut TtsPlayerState) {
         let prefs = self.prefs.tts.clone();
         if !prefs.is_ready() {
@@ -15126,6 +15245,7 @@ impl App {
         svc.speak_chunks(loc, state.chunks.clone(), state.chunk_index, prefs);
     }
 
+    #[cfg(feature = "tts")]
     fn show_tts_player(
         &mut self,
         refresh: Refresh,
@@ -15169,6 +15289,7 @@ impl App {
         self.render_ui()
     }
 
+    #[cfg(feature = "tts")]
     fn return_from_tts_player(&mut self, state: Box<TtsPlayerState>) -> Result<(), Error> {
         self.stop_tts();
         let reader = state.reader;
@@ -15183,6 +15304,7 @@ impl App {
         Ok(())
     }
 
+    #[cfg(feature = "tts")]
     fn on_tts_player_event(&mut self, ev: UiEvent) -> Result<Flow, Error> {
         let UiEvent::Action { id, .. } = ev else {
             return Ok(Flow::Continue);
@@ -15270,6 +15392,7 @@ impl App {
         Ok(Flow::Continue)
     }
 
+    #[cfg(feature = "tts")]
     fn show_tts_settings(
         &mut self,
         refresh: Refresh,
@@ -15307,6 +15430,7 @@ impl App {
         self.render_ui()
     }
 
+    #[cfg(feature = "tts")]
     fn on_tts_settings_event(&mut self, ev: UiEvent) -> Result<Flow, Error> {
         let UiEvent::Action { id, .. } = ev else {
             return Ok(Flow::Continue);
@@ -15487,8 +15611,10 @@ impl App {
             return Ok(());
         };
         use aristotle_net::lan_input::Submission;
+        #[cfg(feature = "tts")]
         use tts_set_ui::EditField;
         match sub {
+            #[cfg(feature = "tts")]
             Submission::TtsConfig(cfg) => {
                 self.prefs.tts.provider = cfg.provider();
                 self.prefs.tts.endpoint = cfg.endpoint;
@@ -15510,6 +15636,10 @@ impl App {
                         None,
                     )?;
                 }
+            }
+            #[cfg(not(feature = "tts"))]
+            Submission::TtsConfig(_) => {
+                self.lan_input = None;
             }
             Submission::TranslateConfig(cfg) => {
                 self.prefs.translate_llm.enabled = cfg.enabled;
@@ -15569,6 +15699,7 @@ impl App {
                     self.redraw_account_login(Refresh::Auto)?;
                 }
             }
+            #[cfg(feature = "tts")]
             Submission::Text(val) => {
                 self.lan_input = None;
                 if let Screen::TtsSettings { back, editor, .. } =
@@ -15592,10 +15723,15 @@ impl App {
                     )?;
                 }
             }
+            #[cfg(not(feature = "tts"))]
+            Submission::Text(_) => {
+                self.lan_input = None;
+            }
         }
         Ok(())
     }
 
+    #[cfg(feature = "tts")]
     fn poll_tts(&mut self) -> Result<(), Error> {
         let Some(ev) = self.tts.as_mut().and_then(TtsService::poll) else {
             return Ok(());
@@ -15788,7 +15924,14 @@ impl App {
                     }
                     menu_action::TYPESET => self.open_typeset(),
                     menu_action::BARS => self.open_reader_bars_from_reader(),
-                    menu_action::TTS_TOGGLE => self.toggle_tts(),
+                    #[cfg(feature = "tts")]
+                    menu_action::TTS_TOGGLE => {
+                        if self.tts_available() {
+                            self.toggle_tts()
+                        } else {
+                            Ok(())
+                        }
+                    }
                     menu_action::FONT_LIST => self.open_fonts(fonts::FontTarget::Latin),
                     menu_action::CJK_FONT_LIST => self.open_fonts(fonts::FontTarget::Cjk),
                     menu_action::SIZE_DOWN => {
@@ -15904,6 +16047,7 @@ impl App {
     /// Leaves the reader and brings back the screen the book was opened
     /// from: the home page, the library, or a shelf of it.
     fn back_to_library(&mut self) -> Result<(), Error> {
+        #[cfg(feature = "tts")]
         self.stop_tts();
         self.stats.finish_page(Instant::now());
         let (push_progress, push_readest) = self.save_reader_progress_on_exit();
@@ -16032,6 +16176,15 @@ fn reader_tree(
     reader_tree_with(styles, title, settings, page, (0, 0), &mut |_| Vec::new())
 }
 
+/// Whether the reader menu must hide TTS when the caller has no `App`
+/// (`reading.rs` rebuilds overlays through [`reader_tree_with_sync_channels`]).
+fn default_hide_tts() -> bool {
+    static HIDE_TTS: OnceLock<bool> = OnceLock::new();
+    *HIDE_TTS.get_or_init(|| {
+        !(cfg!(feature = "tts") && device_settings::DeviceCaps::detect().has_bluetooth)
+    })
+}
+
 fn reader_tree_for_sync_channels(
     styles: &Styles,
     title: &str,
@@ -16039,9 +16192,34 @@ fn reader_tree_for_sync_channels(
     page: Rc<Page>,
     channels: ui_reader::ReaderSyncChannels,
 ) -> (Tree, Menu, NodeId, NodeId, ProgressNodes) {
-    reader_tree_with_sync_channels(styles, title, settings, page, (0, 0), channels, &mut |_| {
-        Vec::new()
-    })
+    reader_tree_for_sync_channels_with_tts(
+        styles,
+        title,
+        settings,
+        page,
+        channels,
+        default_hide_tts(),
+    )
+}
+
+fn reader_tree_for_sync_channels_with_tts(
+    styles: &Styles,
+    title: &str,
+    settings: &Settings,
+    page: Rc<Page>,
+    channels: ui_reader::ReaderSyncChannels,
+    hide_tts: bool,
+) -> (Tree, Menu, NodeId, NodeId, ProgressNodes) {
+    reader_tree_with_sync_channels_tts(
+        styles,
+        title,
+        settings,
+        page,
+        (0, 0),
+        channels,
+        hide_tts,
+        &mut |_| Vec::new(),
+    )
 }
 
 #[allow(dead_code)]
@@ -16073,7 +16251,7 @@ fn reader_tree_with(
     extents: (i32, i32),
     extra: &mut dyn FnMut(&mut Tree) -> Vec<NodeId>,
 ) -> (Tree, Menu, NodeId, NodeId, ProgressNodes) {
-    reader_tree_with_sync_channels(
+    reader_tree_with_sync_channels_tts(
         styles,
         title,
         settings,
@@ -16085,10 +16263,13 @@ fn reader_tree_with(
             weread: true,
             jianguoyun: true,
         },
+        default_hide_tts(),
         extra,
     )
 }
 
+/// [`reader_tree_with_sync_channels_tts`] with the menu's TTS button hidden
+/// when this build or the detected device has no TTS support.
 #[allow(clippy::too_many_arguments)]
 fn reader_tree_with_sync_channels(
     styles: &Styles,
@@ -16097,6 +16278,29 @@ fn reader_tree_with_sync_channels(
     page: Rc<Page>,
     extents: (i32, i32),
     channels: ui_reader::ReaderSyncChannels,
+    extra: &mut dyn FnMut(&mut Tree) -> Vec<NodeId>,
+) -> (Tree, Menu, NodeId, NodeId, ProgressNodes) {
+    reader_tree_with_sync_channels_tts(
+        styles,
+        title,
+        settings,
+        page,
+        extents,
+        channels,
+        default_hide_tts(),
+        extra,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reader_tree_with_sync_channels_tts(
+    styles: &Styles,
+    title: &str,
+    settings: &Settings,
+    page: Rc<Page>,
+    extents: (i32, i32),
+    channels: ui_reader::ReaderSyncChannels,
+    hide_tts: bool,
     extra: &mut dyn FnMut(&mut Tree) -> Vec<NodeId>,
 ) -> (Tree, Menu, NodeId, NodeId, ProgressNodes) {
     let mut t = Tree::new();
@@ -16118,8 +16322,8 @@ fn reader_tree_with_sync_channels(
         top_extra: extents.0,
         bottom_extra: extents.1,
     };
-    let menu = aristotle_ui::screens::reader::build_menu_for_sync_channels(
-        &mut t, styles, &spec, settings, channels,
+    let menu = aristotle_ui::screens::reader::build_menu_for_sync_channels_with_tts(
+        &mut t, styles, &spec, settings, channels, hide_tts,
     );
     let quick_button = aristotle_ui::screens::icon_button(
         &mut t,

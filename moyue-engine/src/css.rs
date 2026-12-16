@@ -3830,8 +3830,7 @@ fn is_non_body_tag(tag: &str) -> bool {
 }
 
 fn has_non_body_semantic_token(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    [
+    const TOKENS: &[&str] = &[
         "title",
         "subtitle",
         "heading",
@@ -3868,20 +3867,59 @@ fn has_non_body_semantic_token(value: &str) -> bool {
         "pic",
         "figure",
         "cover",
-        "duokan-image",
         "toc",
         "catalog",
         "dropcap",
-        "first-letter",
         "initial",
         "callout",
-        "box",
-        "frame",
+        "infobox",
+        "quotebox",
+        "notebox",
+        "tipbox",
+        "sidebar",
         "ornament",
         "divider",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+        "noindent",
+        "first",
+        "scene",
+        "separator",
+        // Common Chinese fine-typeset EPUB class abbreviations (Duokan/Sigil/WeRead).
+        "bt",
+        "fbt",
+        "xbt",
+        "dbt",
+        "zbt",
+        "yy",
+        "yw",
+        "kt",
+        "fs",
+        "ht",
+        "zs",
+        "jz",
+        "sg",
+        "sc",
+        "tx",
+        "tz",
+        "yj",
+        "ym",
+        "zz",
+        "bq",
+        "tj",
+        "xy",
+    ];
+    value.split_whitespace().any(|raw_token| {
+        let token = raw_token.to_ascii_lowercase();
+        if matches!(token.as_str(), "first-letter" | "duokan-image") {
+            return true;
+        }
+        token.split(['-', '_']).any(|seg| {
+            if seg.is_empty() {
+                return false;
+            }
+            let base = seg.trim_end_matches(|c: char| c.is_ascii_digit());
+            TOKENS.contains(&seg) || (!base.is_empty() && TOKENS.contains(&base))
+        })
+    })
 }
 
 fn is_non_body_node(dom: &Dom, node_idx: usize) -> bool {
@@ -3929,6 +3967,72 @@ fn is_absolute_length(len: LengthValue) -> bool {
             | LengthValue::Mm(_)
             | LengthValue::Q(_)
     )
+}
+
+fn is_zero_length(len: LengthValue) -> bool {
+    match len {
+        LengthValue::Px(v)
+        | LengthValue::Pt(v)
+        | LengthValue::In(v)
+        | LengthValue::Cm(v)
+        | LengthValue::Mm(v)
+        | LengthValue::Pc(v)
+        | LengthValue::Q(v)
+        | LengthValue::Em(v)
+        | LengthValue::Rem(v)
+        | LengthValue::Ex(v)
+        | LengthValue::Ch(v)
+        | LengthValue::Vw(v)
+        | LengthValue::Vh(v)
+        | LengthValue::Percent(v) => v.abs() < 1e-4,
+    }
+}
+
+fn is_large_vertical_margin(len: LengthValue) -> bool {
+    match len {
+        LengthValue::Em(v) | LengthValue::Rem(v) => v >= 1.0,
+        LengthValue::Px(v) => v >= 14.0,
+        LengthValue::Pt(v) => v >= 10.0,
+        LengthValue::Mm(v) => v >= 3.5,
+        LengthValue::Cm(v) => v >= 0.35,
+        LengthValue::In(v) => v >= 0.14,
+        LengthValue::Pc(v) => v >= 0.85,
+        LengthValue::Q(v) => v >= 14.0,
+        LengthValue::Ex(v) | LengthValue::Ch(v) => v >= 2.0,
+        LengthValue::Percent(v) => v >= 5.0,
+        LengthValue::Vw(v) | LengthValue::Vh(v) => v >= 2.0,
+    }
+}
+
+fn is_duokan_or_code_alias(family: &str) -> bool {
+    let upper = family.to_ascii_uppercase();
+    !crate::fonts::FontRegistry::family_aliases(family).is_empty()
+        && !matches!(upper.as_str(), "SERIF" | "SANS-SERIF")
+}
+
+fn is_supported_font_alias(family: &str) -> bool {
+    !crate::fonts::FontRegistry::family_aliases(family).is_empty()
+}
+
+fn rule_has_explicit_layout_override(
+    rule: &StyleRule,
+    faces: &[FontFace],
+    allow_embedded_fonts: bool,
+) -> bool {
+    if rule.origin != Origin::Author || rule.selector.specificity.class_attr_pseudo == 0 {
+        return false;
+    }
+    rule.declarations.iter().any(|decl| match &decl.prop {
+        Property::TextAlign(Inheritable::Value(Align::Center | Align::Right)) => true,
+        Property::TextIndent(Inheritable::Value(len)) => is_zero_length(*len),
+        Property::MarginSide(0, LengthOrAuto::Length(len)) => is_large_vertical_margin(*len),
+        Property::FontFamily(Inheritable::Value(families)) => families.iter().any(|fam| {
+            is_duokan_or_code_alias(fam)
+                || (allow_embedded_fonts
+                    && faces.iter().any(|f| f.family.eq_ignore_ascii_case(fam)))
+        }),
+        _ => false,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3989,8 +4093,9 @@ fn resolve_tree(
                     } else {
                         &mut cascaded
                     };
-                    let rule_non_body =
-                        node_is_non_body || selector_targets_non_body(&rule.selector);
+                    let rule_non_body = node_is_non_body
+                        || selector_targets_non_body(&rule.selector)
+                        || rule_has_explicit_layout_override(rule, faces, allow_embedded_fonts);
                     let allow_class_override = reader_css_defaults && !rule_non_body;
                     for decl in &rule.declarations {
                         if reader_css_defaults
@@ -4024,7 +4129,12 @@ fn resolve_tree(
                                                 .iter()
                                                 .any(|face| face.family.eq_ignore_ascii_case(fam))
                                         });
-                                    if !has_declared_face {
+                                    let has_supported_alias = families.iter().any(|fam| {
+                                        is_duokan_or_code_alias(fam)
+                                            || (rule.selector.specificity.class_attr_pseudo > 0
+                                                && is_supported_font_alias(fam))
+                                    });
+                                    if !has_declared_face && !has_supported_alias {
                                         continue;
                                     }
                                 }

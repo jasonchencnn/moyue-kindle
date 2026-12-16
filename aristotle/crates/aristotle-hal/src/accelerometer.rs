@@ -119,6 +119,11 @@ impl Debounce {
         self.stable
     }
 
+    /// Whether a new reading is currently being debounced (waiting to settle).
+    pub const fn has_candidate(&self) -> bool {
+        self.candidate.is_some()
+    }
+
     /// Replace the stable reading. With `None` the next sample is adopted at
     /// once (the reader has just selected `Auto` or woken up); with `Some`
     /// that orientation stays current and a different reading waits for the
@@ -191,9 +196,9 @@ impl Sensors {
         }
     }
 
-    /// Whether any gravity source was found.
+    /// Whether any gravity source was found or has produced a reading.
     pub fn available(&self) -> bool {
-        self.lipc || !self.nodes.is_empty()
+        self.lipc || self.fb_rotate_seen || !self.nodes.is_empty()
     }
 
     /// Read one sample.
@@ -221,7 +226,14 @@ impl Sensors {
             return None;
         }
         if self.lipc {
-            return lipc_orientation();
+            let sample = lipc_orientation();
+            if sample.is_none() {
+                // `com.lab126.winmgr` is stopped (e.g. under GUI takeover) or
+                // `lipc-get-prop` is unavailable. Cache unavailability so we do
+                // not fork/exec `lipc-get-prop` repeatedly on every poll.
+                self.lipc = false;
+            }
+            return sample;
         }
         None
     }
@@ -296,11 +308,13 @@ fn collect_nodes(dir: &Path, depth: usize, names: &[&str], out: &mut Vec<PathBuf
 
 /// Ask Kindle's window manager for the screen orientation.
 ///
-/// Bounded so a stuck LIPC daemon can never hold the UI loop; a missing
-/// command (host, Kobo) answers `None` at once.
+/// Bounded with `libc::poll` on the child's stdout pipe (zero busy-wait loops)
+/// so a stuck LIPC daemon can never hold the UI loop; a missing command
+/// (host, Kobo) or stopped `winmgr` answers `None` at once.
 #[cfg(target_os = "linux")]
 fn lipc_orientation() -> Option<Orientation> {
     use std::io::Read;
+    use std::os::fd::AsRawFd;
     use std::process::{Command, Stdio};
 
     let mut child = Command::new("lipc-get-prop")
@@ -310,21 +324,70 @@ fn lipc_orientation() -> Option<Orientation> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let fd = stdout.as_raw_fd();
     let deadline = Instant::now() + LIPC_TIMEOUT;
+    let mut output = Vec::new();
+    let mut buf = [0u8; MAX_LIPC_OUTPUT + 1];
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            _ => {
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a valid `libc::pollfd` of length 1 and `fd`
+        // is an open pipe descriptor owned by `stdout` for the duration of this call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if rc == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                output.extend_from_slice(&buf[..n]);
+                if output.len() > MAX_LIPC_OUTPUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
             }
         }
     }
-    let mut output = Vec::new();
-    child.stdout.take()?.read_to_end(&mut output).ok()?;
-    if output.len() > MAX_LIPC_OUTPUT {
+    let status = match child.try_wait() {
+        Ok(Some(status)) => status,
+        _ => {
+            let _ = child.kill();
+            child.wait().ok()?
+        }
+    };
+    if !status.success() {
         return None;
     }
     let text = String::from_utf8(output).ok()?;
@@ -508,5 +571,20 @@ mod tests {
         };
         assert_eq!(sensors.read(None), None);
         assert_eq!(sensors.read(Some((0, 0))), Some(Orientation::Portrait));
+    }
+
+    #[test]
+    fn sensors_cache_lipc_unavailability_after_first_miss() {
+        let mut sensors = Sensors {
+            nodes: Vec::new(),
+            fb_rotate_seen: false,
+            lipc: true,
+        };
+        assert!(sensors.available());
+        // On host / when winmgr is stopped, lipc_orientation() returns None and
+        // disables further lipc probes immediately.
+        assert_eq!(sensors.read(None), None);
+        assert!(!sensors.lipc);
+        assert!(!sensors.available());
     }
 }

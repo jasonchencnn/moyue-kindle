@@ -494,6 +494,9 @@ pub struct Menu {
     pub font_label: Option<NodeId>,
     /// The CJK reading font's name in the CJK font row, if offered.
     pub cjk_font_label: Option<NodeId>,
+    /// Whether the top bar hides the TTS (听书) button: set when the build
+    /// has the `tts` feature compiled out or the device has no Bluetooth.
+    pub hide_tts: bool,
     /// The busy mark at the right of the top bar, hidden: shown while a
     /// change takes longer than about 300 ms (laying out a long chapter).
     pub busy: NodeId,
@@ -560,6 +563,21 @@ pub fn build_menu_for_sync_channels(
     spec: &MenuSpec,
     s: &Settings,
     channels: ReaderSyncChannels,
+) -> Menu {
+    build_menu_for_sync_channels_with_tts(t, st, spec, s, channels, false)
+}
+
+/// [`build_menu_for_sync_channels`] with `hide_tts` set on devices without
+/// Bluetooth or in builds where the `tts` feature is compiled out. With
+/// `hide_tts` true the 听书 button ([`action::TTS_TOGGLE`]) is not built at
+/// all, so no text or tap target for it exists in the node tree.
+pub fn build_menu_for_sync_channels_with_tts(
+    t: &mut Tree,
+    st: &Styles,
+    spec: &MenuSpec,
+    s: &Settings,
+    channels: ReaderSyncChannels,
+    hide_tts: bool,
 ) -> Menu {
     let (sync_readest, sync_weread) = (channels.readest, channels.weread);
     // 1. Top bar: height 104px, background CARD, bottom border radius 32px, padding 0 88px.
@@ -633,36 +651,30 @@ pub fn build_menu_for_sync_channels(
         [bars_center],
     );
 
-    // Listen button (action::TTS_TOGGLE)
-    let listen_label = t.label(tr(Msg::CommonListen), st.font_xs().gray(INK));
-    let listen_pad = t.pad(Insets::vh(0, 18), listen_label);
-    let listen_btn = t.add(
-        Node::new(Kind::Fixed {
-            w: None,
-            h: Some(64),
-        })
-        .bg(PAPER)
-        .border(2, INK, 16)
-        .action(action::TTS_TOGGLE)
-        .feedback(Feedback::Invert),
-        [listen_pad],
-    );
-
     let g16_r0 = t.gap(12, 1);
-    let g16_r1 = t.gap(12, 1);
     let g16_r = t.gap(12, 1);
-    let right_group = t.add(
-        Node::row(0).cross(Cross::Center),
-        [
-            bars_btn,
-            g16_r0,
-            listen_btn,
-            g16_r1,
-            search_btn,
-            g16_r,
-            bookmark_btn,
-        ],
-    );
+    let mut right_buttons = vec![bars_btn, g16_r0];
+    if !hide_tts {
+        // Listen button (action::TTS_TOGGLE)
+        let listen_label = t.label(tr(Msg::CommonListen), st.font_xs().gray(INK));
+        let listen_pad = t.pad(Insets::vh(0, 18), listen_label);
+        let listen_btn = t.add(
+            Node::new(Kind::Fixed {
+                w: None,
+                h: Some(64),
+            })
+            .bg(PAPER)
+            .border(2, INK, 16)
+            .action(action::TTS_TOGGLE)
+            .feedback(Feedback::Invert),
+            [listen_pad],
+        );
+        let g16_r1 = t.gap(12, 1);
+        right_buttons.push(listen_btn);
+        right_buttons.push(g16_r1);
+    }
+    right_buttons.extend([search_btn, g16_r, bookmark_btn]);
+    let right_group = t.add(Node::row(0).cross(Cross::Center), right_buttons);
 
     let top_row = t.add(
         Node::row(0).cross(Cross::Center),
@@ -1056,6 +1068,7 @@ pub fn build_menu_for_sync_channels(
         night_toggle,
         font_label: None,
         cjk_font_label: None,
+        hide_tts,
         busy,
         bookmark: bookmark_ribbon,
         search: search_btn,
@@ -2279,5 +2292,39 @@ mod tests {
             },
         );
         assert!(r.menu_open());
+    }
+
+    #[test]
+    fn tts_button_visibility_follows_hide_tts() {
+        let fam = FamilyId(0);
+        let st = Styles::new(fam);
+        let spec = || MenuSpec {
+            title: "Lalka",
+            families: None,
+            font_list: true,
+            night: true,
+            sync: false,
+            top_extra: 0,
+            bottom_extra: 0,
+        };
+        for (hide_tts, expected) in [(false, true), (true, false)] {
+            let mut t = Tree::new();
+            let menu = build_menu_for_sync_channels_with_tts(
+                &mut t,
+                &st,
+                &spec(),
+                &Settings::default(),
+                ReaderSyncChannels::default(),
+                hide_tts,
+            );
+            assert_eq!(menu.hide_tts, hide_tts);
+            let has_tts_toggle = (0..t.len())
+                .map(|i| NodeId(i as u32))
+                .any(|node| t.node(node).action == Some(action::TTS_TOGGLE));
+            assert_eq!(
+                has_tts_toggle, expected,
+                "TTS_TOGGLE presence with hide_tts={hide_tts}"
+            );
+        }
     }
 }

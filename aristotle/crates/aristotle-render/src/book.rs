@@ -417,9 +417,9 @@ impl Book {
         #[cfg(feature = "moyue-engine")]
         if matches!(
             kind.as_str(),
-            "epub" | "kepub" | "txt" | "mobi" | "azw" | "azw3" | "prc" | "pdoc" | "cbz" | "pdf"
+            "epub" | "kepub" | "txt" | "mobi" | "azw" | "azw3" | "prc" | "pdoc" | "cbz"
         ) {
-            let fixed = matches!(kind.as_str(), "cbz" | "pdf");
+            let fixed = matches!(kind.as_str(), "cbz");
             let paged =
                 crate::crengine::PagedDoc::open_moyue(path, style, progress, fraction, fixed)?;
             // Footnotes name their targets as `#_doc_fragment_N_anchor`; the
@@ -511,8 +511,17 @@ impl Book {
                 epub.set_language(language.clone());
             }
             Box::new(epub)
-        } else if detected.is_some() {
-            let mut opener = PdfOpener::new().ok_or_else(|| format_err!("can't create MuPDF"))?;
+        } else if detected.is_some() || kind == "pdf" {
+            let mut opener = match PdfOpener::new() {
+                Some(opener) => opener,
+                None => {
+                    #[cfg(feature = "moyue-engine")]
+                    if kind == "pdf" {
+                        return Self::open_moyue_pdf(path, style, progress, fraction);
+                    }
+                    return Err(format_err!("can't create MuPDF"));
+                }
+            };
             if kind == "txt" {
                 opener.load_user_stylesheet();
             }
@@ -638,6 +647,28 @@ impl Book {
             underline_scope: UnderlineScope::TextOnly,
             vertical: None,
             fixed_slices: Vec::new(),
+        };
+        book.rebuild_fixed_slices();
+        Ok(book)
+    }
+
+    /// Fallback for fixed-layout PDFs when MuPDF is unavailable.
+    #[cfg(feature = "moyue-engine")]
+    fn open_moyue_pdf(
+        path: &Path,
+        style: &Style,
+        progress: Option<&Arc<AtomicU8>>,
+        fraction: f32,
+    ) -> Result<Book, Error> {
+        let paged = crate::crengine::PagedDoc::open_moyue(path, style, progress, fraction, true)?;
+        let mut book = Book {
+            title: paged.title(),
+            author: paged.author(),
+            paged_toc: paged.toc(),
+            paged: Some(paged),
+            engine: Engine::Moyue,
+            spine: None,
+            ..Self::without_plato(path, style)
         };
         book.rebuild_fixed_slices();
         Ok(book)
@@ -1076,11 +1107,44 @@ impl Book {
         self.location_of(position)
     }
 
-    /// Return the page of the given XPointer in crengine layout.
+    /// Return the page/location of the given XPointer in crengine or moyue-engine layout.
     pub fn page_of_xpointer(&self, xpointer: &str) -> Option<usize> {
         #[cfg(feature = "crengine")]
         if self.engine == Engine::Crengine {
             return self.paged.as_ref()?.page_of_xpointer(xpointer);
+        }
+        #[cfg(feature = "moyue-engine")]
+        if self.engine == Engine::Moyue {
+            let raw = xpointer.trim();
+            let cleaned = raw
+                .strip_prefix("moyue:")
+                .or_else(|| raw.strip_prefix("xpointer:"))
+                .unwrap_or(raw)
+                .trim();
+            if !cleaned.starts_with('/') || cleaned.len() <= 1 {
+                return None;
+            }
+            let paged = self.paged.as_ref()?;
+            if let Some(loc) = paged.page_of_xpointer(cleaned) {
+                return Some(loc);
+            }
+            if let Some((prefix, _)) = cleaned.rsplit_once("/text().") {
+                let zeroed = format!("{prefix}/text().0");
+                if let Some(loc) = paged.page_of_xpointer(&zeroed) {
+                    return Some(loc);
+                }
+            }
+            let mut current = cleaned;
+            while let Some((parent, _)) = current.rsplit_once('/') {
+                if parent.is_empty() || parent == "/body" {
+                    break;
+                }
+                if let Some(loc) = paged.page_of_xpointer(parent) {
+                    return Some(loc);
+                }
+                current = parent;
+            }
+            return None;
         }
         let _ = xpointer;
         None
@@ -1644,10 +1708,10 @@ impl Book {
                     .map(|location| location as usize)
             }
             #[cfg(feature = "moyue-engine")]
-            (Engine::Moyue, Position::XPointer { xpointer }) => self
-                .paged
-                .as_ref()?
-                .page_of_xpointer(xpointer.strip_prefix("moyue:")?),
+            (Engine::Moyue, Position::XPointer { xpointer }) => {
+                xpointer.trim().strip_prefix("moyue:")?;
+                self.page_of_xpointer(xpointer)
+            }
             (_, Position::Fraction(f)) => Some(by_fraction(*f)),
             (Engine::Plato, Position::Spine { item, offset })
                 if !self
@@ -2862,10 +2926,8 @@ mod moyue_words_tests {
 
     #[test]
     fn moyue_words_returns_screen_coords_for_cjk_and_latin() {
-        let dir = std::env::temp_dir().join(format!(
-            "aristotle_moyue_words_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("aristotle_moyue_words_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let txt_path = dir.join("sample.txt");
         std::fs::write(
@@ -2886,10 +2948,20 @@ mod moyue_words_tests {
             "Engine::Moyue Book::words(0) must return non-empty words"
         );
         let (top, _) = style.body();
-        let has_cjk = words.iter().any(|w| w.text.contains('墨') || w.text.contains('阅'));
+        let has_cjk = words
+            .iter()
+            .any(|w| w.text.contains('墨') || w.text.contains('阅'));
         let has_latin = words.iter().any(|w| w.text.eq_ignore_ascii_case("Hello"));
-        assert!(has_cjk, "expected CJK words in moyue page_words: {:?}", words.iter().map(|w| &w.text).collect::<Vec<_>>());
-        assert!(has_latin, "expected Latin words in moyue page_words: {:?}", words.iter().map(|w| &w.text).collect::<Vec<_>>());
+        assert!(
+            has_cjk,
+            "expected CJK words in moyue page_words: {:?}",
+            words.iter().map(|w| &w.text).collect::<Vec<_>>()
+        );
+        assert!(
+            has_latin,
+            "expected Latin words in moyue page_words: {:?}",
+            words.iter().map(|w| &w.text).collect::<Vec<_>>()
+        );
 
         for w in &words {
             assert!(
@@ -2909,7 +2981,11 @@ mod moyue_words_tests {
         let target = &words[0];
         let cx = (target.rect.x0 + target.rect.x1) / 2;
         let cy = (target.rect.y0 + target.rect.y1) / 2;
-        assert_eq!(target.rect.dist2(cx, cy), 0, "center of word rect must have 0 distance");
+        assert_eq!(
+            target.rect.dist2(cx, cy),
+            0,
+            "center of word rect must have 0 distance"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

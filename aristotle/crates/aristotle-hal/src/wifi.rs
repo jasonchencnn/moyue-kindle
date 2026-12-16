@@ -164,6 +164,9 @@ pub fn status() -> WifiStatus {
     let (revision, previous) = cache_slot().lock().map_or((0, None), |mut cache| {
         (cache.begin_probe(), cache.snapshot.clone())
     });
+    // Check cheap sysfs interface state first so we skip `wpa_cli` forks
+    // whenever `wlan0` is administratively down.
+    let interface_up = wlan0_is_up();
     let wireless_enable = crate::powerd::get_prop("com.lab126.cmd", "wirelessEnable", true)
         .ok()
         .and_then(|v| match v.trim() {
@@ -171,9 +174,8 @@ pub fn status() -> WifiStatus {
             "1" => Some(true),
             _ => None,
         });
-    let interface_up = wlan0_is_up();
     let radio = radio_status(wireless_enable, interface_up);
-    let mut wpa = if radio.enabled {
+    let mut wpa = if radio.enabled && interface_up != Some(false) {
         run_wpa(&["status"])
             .ok()
             .as_deref()
@@ -326,9 +328,116 @@ pub fn forget(ssid: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn run_wpa(args: &[&str]) -> io::Result<String> {
     use std::io::Read;
-    use std::time::{Duration, Instant};
+    use std::os::fd::AsRawFd;
+
+    let mut child = Command::new("wpa_cli")
+        .arg("-i")
+        .arg("wlan0")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut buf = [0u8; 4096];
+
+    while out_pipe.is_some() || err_pipe.is_some() {
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("wpa_cli {:?}: timed out", args),
+            ));
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfds = [
+            libc::pollfd {
+                fd: out_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: err_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `pfds` is a valid 2-element `libc::pollfd` array whose
+        // non-negative descriptors are owned by `out_pipe` / `err_pipe`.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, rem_ms) };
+        if rc == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("wpa_cli {:?}: timed out", args),
+            ));
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        if pfds[0].revents != 0 {
+            if let Some(pipe) = out_pipe.as_mut() {
+                match pipe.read(&mut buf) {
+                    Ok(0) => out_pipe = None,
+                    Ok(n) => stdout_bytes.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => out_pipe = None,
+                }
+            }
+        }
+        if pfds[1].revents != 0 {
+            if let Some(pipe) = err_pipe.as_mut() {
+                match pipe.read(&mut buf) {
+                    Ok(0) => err_pipe = None,
+                    Ok(n) => stderr_bytes.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => err_pipe = None,
+                }
+            }
+        }
+    }
+
+    let status = match child.try_wait()? {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            child.wait()?
+        }
+    };
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        Err(io::Error::other(format!(
+            "wpa_cli {:?}: {}",
+            args,
+            stderr.trim()
+        )))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_wpa(args: &[&str]) -> io::Result<String> {
+    use std::io::Read;
 
     let mut child = Command::new("wpa_cli")
         .arg("-i")

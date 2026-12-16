@@ -20,9 +20,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -215,7 +213,7 @@ enum WebEvent {
 }
 
 struct Heartbeat {
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<(Mutex<bool>, Condvar)>,
 }
 
 #[derive(Clone, Debug)]
@@ -879,7 +877,9 @@ impl WereadWeb {
     fn stop_heartbeat(&mut self) {
         if let Some(book) = self.book.as_mut() {
             if let Some(heartbeat) = book.heartbeat.take() {
-                heartbeat.cancel.store(true, Ordering::SeqCst);
+                let (lock, cvar) = &*heartbeat.cancel;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_all();
             }
         }
     }
@@ -898,20 +898,30 @@ impl WereadWeb {
         };
         let book_id = book.book_id.clone();
         let run = book.run;
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_cancel = cancel.clone();
         let time_zone = local_offset(now_secs());
         let spawned = thread::Builder::new()
             .name("weread-heartbeat".into())
             .spawn(move || {
-                let mut next = Instant::now() + HEARTBEAT_INTERVAL;
-                while !worker_cancel.load(Ordering::SeqCst) {
-                    let now = Instant::now();
-                    if now < next {
-                        thread::sleep(Duration::from_millis(250));
-                        continue;
+                let (lock, cvar) = &*worker_cancel;
+                loop {
+                    let deadline = Instant::now() + HEARTBEAT_INTERVAL;
+                    let mut cancelled = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*cancelled {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let (guard, _) = cvar
+                            .wait_timeout(cancelled, deadline - now)
+                            .unwrap_or_else(|e| e.into_inner());
+                        cancelled = guard;
                     }
-                    next = now + HEARTBEAT_INTERVAL;
+                    if *cancelled {
+                        break;
+                    }
+                    drop(cancelled);
                     let transport =
                         ReadestTransport::with_timeout(policy.clone(), WEB_TIMEOUT_SECS);
                     let mut client = WeReadClient::new(transport, credentials.clone());

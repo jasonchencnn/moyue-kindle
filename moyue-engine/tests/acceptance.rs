@@ -1340,10 +1340,10 @@ fn pdf_input_and_cumulative_page_decompression_are_bounded() {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("budget.pdf");
     let file = std::fs::File::create(&path).unwrap();
-    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    file.set_len(256 * 1024 * 1024 + 1).unwrap();
     assert!(matches!(
         engine().open(&path, SIZE, &settings()),
-        Err(moyue_engine::Error::Open(message)) if message.contains("64 MiB")
+        Err(moyue_engine::Error::Open(message)) if message.contains("256 MiB")
     ));
 
     pdf_book(&path, "Bounded PDF");
@@ -3260,5 +3260,376 @@ fn force_bw_text_inks_colored_borders_black_without_crushing_edges() {
             .iter()
             .any(|&pixel| (1..=254).contains(&pixel)),
         "the border edge must keep its anti-aliasing coverage"
+    );
+}
+
+#[test]
+fn k8_and_pw4_bw_text_ink_density_and_aa() {
+    let temp = TempDir::new().unwrap();
+    let mut fonts = FontRegistry::empty();
+    fonts
+        .register_font(
+            include_bytes!("fixtures/SourceHanSerifCN-subset.otf").to_vec(),
+            0,
+            Some("Source Han Serif CN"),
+        )
+        .unwrap();
+    fonts
+        .register_font(
+            include_bytes!("fixtures/NotoSansSC-subset.otf").to_vec(),
+            0,
+            Some("Noto Sans SC"),
+        )
+        .unwrap();
+    let engine = MoyueEngine::new(Arc::new(fonts));
+    let html = r#"<html><body>
+        <p style="color:#000000;margin:0">中文正文，测试世界。中文正文，测试世界。中文正文，测试世界。</p>
+        <p style="color:#000000;margin:0">中文正文，测试世界。中文正文，测试世界。中文正文，测试世界。</p>
+    </body></html>"#;
+    let path = epub(temp.path(), "k8-pw4-density.epub", &[(html, "")], &[]);
+
+    let measure = |buf: &GrayBuffer| -> (f32, f32, f32, f32, usize) {
+        let mut inked = 0usize;
+        let mut pure_black = 0usize;
+        let mut deep_black = 0usize;
+        let mut intermediate = 0usize;
+        let mut sum = 0u64;
+        for &p in buf.pixels() {
+            if p < 255 {
+                inked += 1;
+                sum += u64::from(p);
+                if p == 0 {
+                    pure_black += 1;
+                } else {
+                    intermediate += 1;
+                }
+                if p <= 64 {
+                    deep_black += 1;
+                }
+            }
+        }
+        assert!(inked > 200, "expected rendered ink pixels, got {inked}");
+        (
+            pure_black as f32 / inked as f32,
+            deep_black as f32 / inked as f32,
+            intermediate as f32 / inked as f32,
+            sum as f32 / inked as f32,
+            inked,
+        )
+    };
+
+    // Kindle 8 (600x800, 167 PPI) at 10pt (23px) and 9pt (21px) with both thin serif and sans.
+    for (font_name, font_size_px) in [
+        ("Source Han Serif CN", 23),
+        ("Source Han Serif CN", 21),
+        ("Noto Sans SC", 23),
+    ] {
+        let base = LayoutSettings {
+            font_face: font_name.into(),
+            font_size_px,
+            line_spacing_percent: 160,
+            dpi: 167,
+            margins: Margins {
+                left: 33,
+                right: 33,
+                top: 36,
+                bottom: 36,
+            },
+            force_bw_text: false,
+            ..LayoutSettings::default()
+        };
+        let bw = LayoutSettings {
+            force_bw_text: true,
+            ..base.clone()
+        };
+        let mut normal_doc = engine.open_at(&path, (600, 800), &base, None).unwrap();
+        let normal_buf = gray(&mut normal_doc, 0, (600, 800));
+        let (norm_black, _, _, norm_avg, _) = measure(&normal_buf);
+
+        let mut bw_doc = engine.open_at(&path, (600, 800), &bw, None).unwrap();
+        let bw_buf = gray(&mut bw_doc, 0, (600, 800));
+        let (bw_black, bw_deep, bw_aa, bw_avg, _) = measure(&bw_buf);
+
+        assert!(
+            bw_black >= 0.65,
+            "K8 {font_name} {font_size_px}px: expected pure black ratio >= 0.65, got {:.3} (normal={:.3})",
+            bw_black,
+            norm_black
+        );
+        assert!(
+            bw_deep >= 0.75,
+            "K8 {font_name} {font_size_px}px: expected deep black ratio >= 0.75, got {:.3}",
+            bw_deep
+        );
+        assert!(
+            bw_avg <= 55.0 && bw_avg < norm_avg,
+            "K8 {font_name} {font_size_px}px: expected avg ink gray <= 55 and darker than normal ({:.1}), got {:.1}",
+            norm_avg,
+            bw_avg
+        );
+        assert!(
+            bw_aa >= 0.10,
+            "K8 {font_name} {font_size_px}px: expected AA intermediate gray ratio >= 0.10, got {:.3}",
+            bw_aa
+        );
+    }
+
+    // PW4 (1072x1448, 300 PPI) at 10pt (42px): keeps smooth anti-aliasing and crisp cores.
+    let pw4 = LayoutSettings {
+        font_face: "Source Han Serif CN".into(),
+        font_size_px: 42,
+        line_spacing_percent: 160,
+        dpi: 300,
+        margins: Margins {
+            left: 60,
+            right: 60,
+            top: 64,
+            bottom: 64,
+        },
+        force_bw_text: true,
+        ..LayoutSettings::default()
+    };
+    let mut pw4_doc = engine.open_at(&path, (1072, 1448), &pw4, None).unwrap();
+    let pw4_buf = gray(&mut pw4_doc, 0, (1072, 1448));
+    let (pw4_black, _, pw4_aa, _, _) = measure(&pw4_buf);
+    assert!(
+        pw4_black >= 0.35,
+        "PW4 42px: expected pure black ratio >= 0.35, got {:.3}",
+        pw4_black
+    );
+    assert!(
+        pw4_aa >= 0.15,
+        "PW4 42px: expected AA intermediate gray ratio >= 0.15, got {:.3}",
+        pw4_aa
+    );
+}
+
+#[test]
+fn k8_force_bw_text_whitens_tinted_callout_background_and_preserves_images() {
+    let temp = TempDir::new().unwrap();
+    let mut fonts = FontRegistry::empty();
+    fonts
+        .register_font(
+            include_bytes!("fixtures/SourceHanSerifCN-subset.otf").to_vec(),
+            0,
+            Some("Source Han Serif CN"),
+        )
+        .unwrap();
+    let engine = MoyueEngine::new(Arc::new(fonts));
+    let photo = png(120, 80, 150);
+    let html = r#"<html><body>
+        <div style="background-color:#EAEAEA;height:60px;margin-bottom:12px"></div>
+        <div style="background-color:#EAEAEA;padding:12px;margin-bottom:16px">
+            <p style="color:#444444;margin:0">中文正文，测试世界。</p>
+        </div>
+        <p style="margin:0"><img src="photo.png" width="120" height="80"/></p>
+    </body></html>"#;
+    let path = epub(
+        temp.path(),
+        "k8-callout-bleach.epub",
+        &[(html, "")],
+        &[("photo.png", photo.as_slice())],
+    );
+    let base = LayoutSettings {
+        font_face: "Source Han Serif CN".into(),
+        font_size_px: 23,
+        line_spacing_percent: 160,
+        dpi: 167,
+        margins: Margins {
+            left: 33,
+            right: 33,
+            top: 36,
+            bottom: 36,
+        },
+        force_bw_text: false,
+        ..LayoutSettings::default()
+    };
+    let bw = LayoutSettings {
+        force_bw_text: true,
+        ..base.clone()
+    };
+
+    let mut normal_doc = engine.open_at(&path, (600, 800), &base, None).unwrap();
+    let normal_buf = gray(&mut normal_doc, 0, (600, 800));
+    let callout_band = |buf: &GrayBuffer| {
+        let mut count = 0usize;
+        for y in 40..90usize {
+            let row = &buf.pixels()[y * 600..(y + 1) * 600];
+            count += row[40..560].iter().filter(|&&p| p == 234).count();
+        }
+        count
+    };
+    let normal_tint_px = callout_band(&normal_buf);
+    assert!(
+        normal_tint_px > 20_000,
+        "without force_bw_text, #EAEAEA (234) callout pixels must be present, got {normal_tint_px}"
+    );
+
+    let mut bw_doc = engine.open_at(&path, (600, 800), &bw, None).unwrap();
+    let bw_buf = gray(&mut bw_doc, 0, (600, 800));
+    let bw_tint_px = callout_band(&bw_buf);
+    assert_eq!(
+        bw_tint_px, 0,
+        "force_bw_text=true must bleach #EAEAEA (234) callout background to 0 dirty gray pixels"
+    );
+    assert_eq!(
+        bw_buf.pixels().iter().min(),
+        Some(&0),
+        "callout text must reach pure black (0) under force_bw_text=true"
+    );
+    let preserved_photo_px = bw_buf.pixels().iter().filter(|&&p| p == 150).count();
+    assert!(
+        preserved_photo_px > 1_000,
+        "embedded mid-gray image (150) must not be crushed under force_bw_text=true, got {preserved_photo_px}"
+    );
+}
+
+#[test]
+fn fine_typesetting_preserves_cn_classes_and_duokan_aliases() {
+    let temp = TempDir::new().unwrap();
+    let mut fonts = FontRegistry::empty();
+    fonts
+        .register_font(
+            include_bytes!("fixtures/NotoSansSC-subset.otf").to_vec(),
+            0,
+            Some("Noto Sans SC"),
+        )
+        .unwrap();
+    fonts
+        .register_font(
+            include_bytes!("fixtures/SourceHanSerifCN-subset.otf").to_vec(),
+            0,
+            Some("Kaiti SC"),
+        )
+        .unwrap();
+    fonts.set_cjk_family("Noto Sans SC");
+    let engine = MoyueEngine::new(Arc::new(fonts)).with_reader_css_defaults();
+
+    let css = r#"
+        body { font-family: "SimSun", serif; font-size: 16px; line-height: 1.5; }
+        p.bt { font-size: 20px; margin-top: 1.5em; text-indent: 0; }
+        p.noindent { text-indent: 0; }
+        p.calibre2 { text-indent: 0; }
+        p.scene { margin-top: 2em; text-indent: 0; }
+        p.kt { font-family: "DK-KAITI", "Kaiti SC", serif; text-indent: 0; }
+        p.zw { text-indent: 2em; margin-top: 0.2em; margin-bottom: 0.5em; line-height: 1.5; }
+    "#;
+    let html = r#"<html><head><link rel="stylesheet" href="book.css"/></head><body>
+        <p class="bt">Body</p>
+        <p class="noindent">中文</p>
+        <p class="calibre2">测试</p>
+        <p class="scene">世界</p>
+        <div class="content-box"><p>正文</p></div>
+        <p class="zw">testing</p>
+    </body></html>"#;
+    let path = epub(
+        temp.path(),
+        "cn-fine-classes.epub",
+        &[(html, "")],
+        &[("book.css", css.as_bytes())],
+    );
+
+    let user_css = "body {\n    line-height: 1.60;\n    page-break-before: always;\n}\np {\n    text-indent: 2em;\n    line-height: 1.60;\n    margin-top: 0em;\n    margin-bottom: 0.6em;\n}";
+    let layout = LayoutSettings {
+        font_face: "Noto Sans SC".into(),
+        font_size_px: 23,
+        line_spacing_percent: 160,
+        dpi: 167,
+        margins: Margins {
+            left: 33,
+            right: 33,
+            top: 36,
+            bottom: 36,
+        },
+        fine_typesetting: true,
+        embedded_styles: true,
+        embedded_fonts: true,
+        user_css: Some(user_css.to_owned()),
+        ..LayoutSettings::default()
+    };
+
+    let doc = engine.open_at(&path, (600, 800), &layout, None).unwrap();
+    let words = doc.page_words(0).unwrap();
+    let find_rect = |needle: &str| {
+        words
+            .iter()
+            .find(|w| w.text.contains(needle))
+            .and_then(|w| w.rects.first().copied())
+            .unwrap_or_else(|| panic!("missing word containing {needle:?} in {words:?}"))
+    };
+
+    let bt = find_rect("Body");
+    let noindent = find_rect("中");
+    let calibre2 = find_rect("测");
+    let scene = find_rect("世");
+    let content_box = find_rect("正");
+    let zw = find_rect("testing");
+
+    // 1) p.bt preserves explicit 20px font-size at 167 DPI (~35px > 23px body).
+    assert!(
+        bt.height as f32 >= 30.0 && bt.height > zw.height + 6,
+        "p.bt font-size:20px at 167 DPI must render taller than body: bt={bt:?}, zw={zw:?}"
+    );
+    // 2) p.noindent, p.calibre2, p.scene are NOT forced to 2em indent (x ≈ 33, not 79).
+    assert!(
+        (noindent.x - 33).abs() <= 4,
+        "p.noindent must stay at margin_left=33, got x={}",
+        noindent.x
+    );
+    assert!(
+        (calibre2.x - 33).abs() <= 4,
+        "p.calibre2 with explicit text-indent:0 must stay at margin_left=33, got x={}",
+        calibre2.x
+    );
+    assert!(
+        (scene.x - 33).abs() <= 4,
+        "p.scene must stay at margin_left=33, got x={}",
+        scene.x
+    );
+    // 3) p.scene preserves its 2em (46px) margin-top gap above it.
+    let normal_gap = calibre2.y - noindent.y;
+    let scene_gap = scene.y - calibre2.y;
+    assert!(
+        scene_gap >= normal_gap + 30,
+        "p.scene must preserve margin-top:2em gap: normal_gap={normal_gap}, scene_gap={scene_gap}"
+    );
+    // 4) <div class="content-box"><p> is NOT falsely matched by "box", so it receives 2em indent.
+    assert!(
+        content_box.x >= 33 + 40,
+        "<div class=\"content-box\"><p> must receive user 2em indent (~79), got x={}",
+        content_box.x
+    );
+    // 5) p.zw still receives user 2em indent.
+    assert!(
+        zw.x >= 33 + 40,
+        "p.zw must still receive user 2em indent (~79), got x={}",
+        zw.x
+    );
+
+    // 6) DK-KAITI alias on p.kt genuinely switches rendered glyph pixels vs plain body font.
+    let body_html = r#"<html><head><link rel="stylesheet" href="book.css"/></head><body><p class="noindent">中文正文，测试世界。</p></body></html>"#;
+    let kt_html = r#"<html><head><link rel="stylesheet" href="book.css"/></head><body><p class="kt">中文正文，测试世界。</p></body></html>"#;
+    let body_path = epub(
+        temp.path(),
+        "cn-dk-body.epub",
+        &[(body_html, "")],
+        &[("book.css", css.as_bytes())],
+    );
+    let kt_path = epub(
+        temp.path(),
+        "cn-dk-kaiti.epub",
+        &[(kt_html, "")],
+        &[("book.css", css.as_bytes())],
+    );
+    let mut body_doc = engine
+        .open_at(&body_path, (600, 800), &layout, None)
+        .unwrap();
+    let mut kt_doc = engine.open_at(&kt_path, (600, 800), &layout, None).unwrap();
+    let body_buf = gray(&mut body_doc, 0, (600, 800));
+    let kt_buf = gray(&mut kt_doc, 0, (600, 800));
+    assert_ne!(
+        body_buf.pixels(),
+        kt_buf.pixels(),
+        "p.kt with font-family: \"DK-KAITI\" must switch rendered glyph pixels via Kaiti SC alias"
     );
 }

@@ -504,7 +504,7 @@ fn screens(screen: Screen) -> Vec<(String, Ui)> {
             &view,
             available,
             sheet::Place::Bottom,
-            size.h / 3,
+            typeset_screen::unified_sheet_height(size.h),
         );
         tree.set_root(sheet.root);
         let mut ui = Ui::with_screen(tree, text, screen);
@@ -544,7 +544,12 @@ fn screens(screen: Screen) -> Vec<(String, Ui)> {
         let body = tree.add(pages(8), [sense]);
         let content = sheet::content(&mut tree, vec![head, body, foot]);
         let content = tree.add(Node::column(0).flex(1), [content]);
-        let s = sheet::layer(&mut tree, content, sheet::Place::Bottom, Some(size.h / 3));
+        let s = sheet::layer(
+            &mut tree,
+            content,
+            sheet::Place::Bottom,
+            Some(typeset_screen::unified_sheet_height(size.h)),
+        );
         tree.set_root(s.root);
         let mut ui = Ui::with_screen(tree, text, screen);
         ui.layout();
@@ -1513,4 +1518,133 @@ fn the_narrow_library_shows_two_rows_of_three() {
             pager.y - bottom
         );
     }
+}
+
+/// Reflowable Typeset Tabs 0–3, Fixed-layout Typeset, Translate, and Dict-popup
+/// all share the unified 46% screen height on K8, PW3/KV, and KO2, and adjacent
+/// interactive rows in Typeset have zero vertical hitbox overlap after `expand_to`.
+#[test]
+fn typeset_and_bottom_sheets_share_unified_height_with_no_hitbox_overlap() {
+    let target_panels = [
+        ("kindle10-167", 600_u32, 800_u32, 167_u16),
+        ("pw4-300", 1072, 1448, 300),
+        ("oasis2-300", 1264, 1680, 300),
+    ];
+
+    fn collect_interactive_rects(tree: &Tree, id: NodeId, out: &mut Vec<(NodeId, Rect)>) {
+        if !tree.is_visible(id) {
+            return;
+        }
+        let node = tree.node(id);
+        let rect = tree.rect(id);
+        if node.action.is_some() && !rect.is_empty() {
+            out.push((id, rect));
+        }
+        for &child in &node.children {
+            collect_interactive_rects(tree, child, out);
+        }
+    }
+
+    let prev_tab = typeset_screen::active_tab();
+    let mut failures = Vec::new();
+
+    for lang in LANGUAGES {
+        aristotle_i18n::with_language(lang, || {
+            for (name, w, h, dpi) in target_panels {
+                let screen = Screen::new(w, h, dpi).unwrap();
+                let expected_h = typeset_screen::unified_sheet_height(h as i32);
+                let min_target = aristotle_ui::geom::min_target(screen.density);
+                let size = Size::new(w as i32, h as i32);
+                let st = styles(screen);
+
+                // Check translate and dict-popup sheet heights from `screens(screen)`.
+                for (sname, ui) in screens(screen) {
+                    if sname == "translate" || sname == "dict-popup" {
+                        let root = ui.tree.root().unwrap();
+                        let sheet_id = ui.tree.node(root).children[1];
+                        let sheet_h = ui.tree.rect(sheet_id).h;
+                        if sheet_h != expected_h {
+                            failures.push(format!(
+                                "{name}/{lang}/{sname}: height {sheet_h} != unified {expected_h}"
+                            ));
+                        }
+                    }
+                }
+
+                // Check Reflowable Typeset Tabs 0–3 (including Tab 0 with hint) & Fixed-layout.
+                let mut cases: Vec<(String, usize, TypesetView)> = (0..typeset_screen::TAB_COUNT)
+                    .map(|tab| (format!("typeset-tab{tab}"), tab, TypesetView::default()))
+                    .collect();
+                cases.push((
+                    "typeset-tab0-hint".into(),
+                    0,
+                    TypesetView {
+                        fine_typesetting: true,
+                        embedded_fonts: true,
+                        ..TypesetView::default()
+                    },
+                ));
+                cases.push((
+                    "typeset-fixed".into(),
+                    0,
+                    TypesetView {
+                        fixed_layout: true,
+                        ..TypesetView::default()
+                    },
+                ));
+
+                for (case_name, tab, view) in cases {
+                    typeset_screen::set_active_tab(tab);
+                    let mut tree = Tree::new();
+                    let mut text = engine();
+                    let (root, _) = typeset_screen::build_typeset_screen_for_size(
+                        &mut tree, &mut text, &st, &view, size,
+                    );
+                    tree.set_root(root);
+                    let mut ui = Ui::with_screen(tree, text, screen);
+                    ui.layout();
+
+                    let label = format!("{name}/{lang}/{case_name}");
+                    failures.extend(findings(&ui, &label));
+                    failures.extend(collapsed_findings(&ui, &label));
+
+                    let sheet_id = ui.tree.node(root).children[2];
+                    let sheet_rect = ui.tree.rect(sheet_id);
+                    if sheet_rect.h != expected_h {
+                        failures.push(format!(
+                            "{label}: sheet height {} != unified {expected_h}",
+                            sheet_rect.h
+                        ));
+                    }
+
+                    // Verify zero vertical hitbox overlap between controls on distinct rows.
+                    let mut controls = Vec::new();
+                    collect_interactive_rects(&ui.tree, sheet_id, &mut controls);
+                    for (i, &(id_a, ra)) in controls.iter().enumerate() {
+                        let exp_a = ra.expand_to(min_target);
+                        for &(id_b, rb) in controls.iter().skip(i + 1) {
+                            // Only compare controls on distinct vertical rows.
+                            if ra.bottom() <= rb.y || rb.bottom() <= ra.y {
+                                let exp_b = rb.expand_to(min_target);
+                                if exp_a.intersects(&exp_b) {
+                                    failures.push(format!(
+                                        "{label}: vertical hitbox overlap between {:?} ({ra:?} -> {exp_a:?}) and {:?} ({rb:?} -> {exp_b:?})",
+                                        ui.tree.node(id_a).action,
+                                        ui.tree.node(id_b).action,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    typeset_screen::set_active_tab(prev_tab);
+    assert!(
+        failures.is_empty(),
+        "{} typeset/sheet geometry finding(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }

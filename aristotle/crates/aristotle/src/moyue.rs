@@ -86,17 +86,50 @@ struct Upload {
     config: Option<DbBookConfig>,
 }
 
+/// Convert a 1-based cloud progress pair `(cur, total)` into a 0-based book
+/// fraction `[0.0, 1.0]` without the +1 off-by-one shift.
+pub(crate) fn progress_pair_to_fraction(cur: u32, total: u32) -> f32 {
+    if total <= 1 || cur <= 1 {
+        0.0
+    } else if cur >= total {
+        1.0
+    } else {
+        (cur.saturating_sub(1) as f32 / total as f32).clamp(0.0, 1.0)
+    }
+}
+
+fn is_moyue_anchor(xpointer: &str) -> bool {
+    xpointer
+        .trim()
+        .strip_prefix("moyue:")
+        .map(str::trim)
+        .is_some_and(|body| body.starts_with('/') && body.len() > 1)
+}
+
+fn moyue_anchor_for(book: &aristotle_render::book::Book, location: usize) -> Option<String> {
+    match book.reflow_position_at(location) {
+        Position::XPointer { xpointer } if is_moyue_anchor(&xpointer) => Some(xpointer),
+        _ => None,
+    }
+}
+
 impl Upload {
-    fn new(rec: &BookRecord, file: Option<Option<PathBuf>>) -> Self {
+    fn new(rec: &BookRecord, file: Option<Option<PathBuf>>, moyue_anchor: Option<&str>) -> Self {
         let progress = rec.progress.as_ref().filter(|p| p.fraction.is_finite());
         let config = progress.map(|p| {
             let pages = (
-                (p.fraction.clamp(0.0, 1.0) * 10_000.0).round() as u32,
+                ((p.fraction.clamp(0.0, 1.0) * 9_999.0).round() as u32 + 1).min(10_000),
                 10_000,
             );
             let mut cfg = crate::readest::progress_to_db_book_config(&rec.id, p, Some(pages));
-            // Kindle's TXT XPointer is relative to the generated local EPUB.
-            if rec.format == Format::Txt {
+            if cfg.xpointer.is_none() {
+                if let Some(anchor) = moyue_anchor.filter(|xp| is_moyue_anchor(xp)) {
+                    cfg.xpointer = Some(anchor.to_string());
+                }
+            }
+            // Legacy crengine TXT XPointers are relative to a local generated EPUB,
+            // whereas `moyue:/...` anchors are deterministic across devices.
+            if rec.format == Format::Txt && !cfg.xpointer.as_deref().is_some_and(is_moyue_anchor) {
                 cfg.xpointer = None;
             }
             cfg
@@ -597,7 +630,7 @@ impl App {
                     .book(&hash)
                     .is_some_and(|rec| rec.progress.is_none())
                 {
-                    let fraction = (cur as f32 / total as f32).clamp(0.0, 1.0);
+                    let fraction = progress_pair_to_fraction(cur, total);
                     let progress = Progress {
                         // The cloud only reports a fraction; a page locator is
                         // the placeholder the engine cannot place, so the next
@@ -829,6 +862,14 @@ impl App {
             return;
         }
         self.load_moyue_receipts();
+        let open_moyue_anchor = match &mut self.screen {
+            Screen::Reader(r) if r.session.has_book() => {
+                let current = r.session.current;
+                moyue_anchor_for(r.session.book(), current)
+                    .map(|xp| (r.session.id.clone(), xp))
+            }
+            _ => None,
+        };
         let requested = std::mem::take(&mut self.moyue.pending);
         let jobs: Vec<_> = self
             .lib
@@ -843,8 +884,12 @@ impl App {
                 };
                 let changed = rec.progress.is_some()
                     && (manual || sent.and_then(|s| s.progress.as_ref()) != rec.progress.as_ref());
+                let anchor = open_moyue_anchor
+                    .as_ref()
+                    .filter(|(id, _)| id == &rec.id)
+                    .map(|(_, xp)| xp.as_str());
                 (file || changed)
-                    .then(|| Upload::new(rec, file.then(|| self.lib.absolute_path(rec))))
+                    .then(|| Upload::new(rec, file.then(|| self.lib.absolute_path(rec)), anchor))
             })
             .collect();
         if jobs.is_empty() {
@@ -889,10 +934,25 @@ impl App {
     }
 
     pub(crate) fn moyue_reader_sync(&mut self, push: bool) -> Result<(), Error> {
-        let Screen::Reader(r) = &self.screen else {
-            return Ok(());
+        let (hash, progress_opt) = match &mut self.screen {
+            Screen::Reader(r) => {
+                let hash = r.session.id.clone();
+                let progress = if push {
+                    let mut p = r.session.progress(aristotle_library::library::now());
+                    if r.session.has_book() {
+                        let current = r.session.current;
+                        if let Some(xpointer) = moyue_anchor_for(r.session.book(), current) {
+                            p.locator = aristotle_library::Locator::XPointer { xpointer };
+                        }
+                    }
+                    Some(p)
+                } else {
+                    None
+                };
+                (hash, progress)
+            }
+            _ => return Ok(()),
         };
-        let hash = r.session.id.clone();
         if self.net.accounts.moyue_cloud.is_none() {
             self.readest.manual_message = Some(
                 text(
@@ -901,8 +961,7 @@ impl App {
                 )
                 .into(),
             );
-        } else if push {
-            let progress = r.session.progress(aristotle_library::library::now());
+        } else if let Some(progress) = progress_opt {
             self.lib.set_progress(&hash, progress);
             self.moyue.pending.entry(hash).or_insert(false);
             self.kick_moyue_uploads(false);
@@ -1400,7 +1459,7 @@ impl App {
                                                 .filter(|(_, total)| *total > 0)
                                                 .and_then(|(cur, total)| {
                                                     book.location_of(&Position::Fraction(
-                                                        cur as f32 / total as f32,
+                                                        progress_pair_to_fraction(cur, total),
                                                     ))
                                                 })
                                         });
@@ -1647,5 +1706,62 @@ mod tests {
             Some("new-access".to_string())
         );
         assert!(matches!(app.screen, Screen::Library { .. }));
+    }
+
+    #[test]
+    fn progress_pair_to_fraction_maps_1_based_pairs_without_off_by_one() {
+        assert_eq!(progress_pair_to_fraction(1, 1), 0.0);
+        assert_eq!(progress_pair_to_fraction(1, 160), 0.0);
+        assert_eq!(progress_pair_to_fraction(160, 160), 1.0);
+        let ch150 = progress_pair_to_fraction(150, 160);
+        assert_eq!((ch150 * 160.0).round() as usize, 149);
+        assert_eq!(
+            (progress_pair_to_fraction(1, 160) * 160.0).round() as usize,
+            0
+        );
+        assert_eq!(
+            (progress_pair_to_fraction(160, 160) * 160.0)
+                .round()
+                .min(159.0) as usize,
+            159
+        );
+    }
+
+    #[test]
+    fn upload_preserves_moyue_txt_anchor_and_drops_legacy_crengine_txt_xpointer() {
+        let mut rec = BookRecord {
+            id: "txt-hash-1".into(),
+            path: "novel.txt".into(),
+            size: 1024,
+            mtime: 100,
+            added: 100,
+            format: Format::Txt,
+            meta: Default::default(),
+            progress: Some(Progress {
+                locator: aristotle_library::Locator::XPointer {
+                    xpointer: "moyue:/body/DocFragment[150]/p[1]/text().0".into(),
+                },
+                fraction: 149.0 / 160.0,
+                page: None,
+                updated: 200,
+                source: Some("aristotle".into()),
+            }),
+            annotations: Vec::new(),
+            annotation_tombstones: Vec::new(),
+        };
+        let upload = Upload::new(&rec, None, None);
+        let cfg = upload.config.expect("config");
+        assert_eq!(
+            cfg.xpointer.as_deref(),
+            Some("moyue:/body/DocFragment[150]/p[1]/text().0")
+        );
+        assert_eq!(cfg.progress.as_deref(), Some("[9313, 10000]"));
+
+        // Legacy crengine TXT XPointer (without `moyue:` prefix) must still be stripped.
+        rec.progress.as_mut().unwrap().locator = aristotle_library::Locator::XPointer {
+            xpointer: "/body/DocFragment[150]/p[1]/text().0".into(),
+        };
+        let legacy = Upload::new(&rec, None, None);
+        assert_eq!(legacy.config.expect("config").xpointer, None);
     }
 }

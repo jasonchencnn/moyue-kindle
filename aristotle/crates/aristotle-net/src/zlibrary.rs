@@ -1721,8 +1721,10 @@ mod tests {
         assert_eq!(fallback[0].url, FALLBACK_ENTRIES[0].1);
     }
 
-    /// Example entry list payload (whitespace compacted).
-    const DEPLOYED_ENTRIES_JSON: &str = r#"{"updated_at":"2026-12-12T02:41:00Z","ttl_seconds":300,"source":"mirror-probe","entries":[
+    /// The exact entry list deployed at `/var/www/moyue-zlibrary/entries.json`
+    /// on `oracle-ip2` (FIX-20261212-ZLIB-CN-MIRRORS; whitespace compacted,
+    /// fields and values identical).
+    const DEPLOYED_ENTRIES_JSON: &str = r#"{"updated_at":"2026-12-12T02:41:00Z","ttl_seconds":300,"source":"oracle-ip2-probe","entries":[
 {"id":"zh-1lib-sk","name":"Z-Library 中文 (1lib.sk)","url":"https://zh.1lib.sk","status":"online","latency_ms":318,"checked_at":"2026-12-12T02:41:00Z"},
 {"id":"zh-z-library-sk","name":"Z-Library 中文 (z-library.sk)","url":"https://zh.z-library.sk","status":"online","latency_ms":310,"checked_at":"2026-12-12T02:41:00Z"},
 {"id":"zh-z-lib-sk","name":"Z-Library 中文 (z-lib.sk)","url":"https://zh.z-lib.sk","status":"online","latency_ms":326,"checked_at":"2026-12-12T02:41:00Z"},

@@ -376,6 +376,46 @@ impl WeightSynthesis {
     }
 }
 
+/// Build a glyph coverage lookup table for black-and-white text mode.
+///
+/// On low-PPI e-ink screens (e.g. Kindle 8 at 167 PPI, where 10pt/9pt CJK em is
+/// 21–23 px), unhinted area rasterization spreads subpixel strokes across
+/// adjacent pixel rows at 35%–70% coverage, leaving text washed-out gray.
+/// Snapping core stroke coverage (`>= 90`, matching the 0.3.17 `<= 165` e-ink
+/// ink threshold) to pure black while keeping a smooth gamma ramp for edge
+/// pixels restores crisp black stems without destroying anti-aliasing or
+/// harming embedded photographic images (`Content::Image`).
+fn bw_coverage_lut(force_bw: bool, dpi: u32, em: f32) -> Option<[u8; 256]> {
+    if !force_bw {
+        return None;
+    }
+    let mut lut = [0u8; 256];
+    if dpi <= 212 || em <= 28.0 {
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = if i <= 16 {
+                0
+            } else if i >= 90 {
+                255
+            } else {
+                let t = (i - 16) as f32 / (90 - 16) as f32;
+                (t.powf(0.85) * 254.0).round().clamp(1.0, 254.0) as u8
+            };
+        }
+    } else {
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = if i == 0 {
+                0
+            } else if i >= 220 {
+                255
+            } else {
+                let t = i as f32 / 220.0;
+                (t.powf(0.78) * 254.0).round().clamp(1.0, 254.0) as u8
+            };
+        }
+    }
+    Some(lut)
+}
+
 struct Canvas<'a> {
     buffer: &'a mut GrayBuffer,
     clip: Rect,
@@ -402,12 +442,23 @@ impl<'a> Canvas<'a> {
     /// The ink a glyph or a border stroke is painted with.
     ///
     /// In black-and-white text mode a pale or coloured ink is drawn with pure
-    /// black so it stays legible on e-ink. Only the ink changes: the coverage
-    /// the rasterizer hands over is left alone, which is what keeps the glyph
-    /// edges smooth.
+    /// black so it stays legible on e-ink.
     fn ink(&self, gray: u8) -> u8 {
         if self.force_bw {
             0
+        } else {
+            gray
+        }
+    }
+
+    /// Background fill gray in black-and-white text mode.
+    ///
+    /// Pale callout/quote box tints (`>= 224`, e.g. `#EAEAEA`) are bleached to
+    /// pure white `255` so 16-level e-ink screens stay clean, while darker
+    /// backgrounds and embedded images (`Content::Image`) remain untouched.
+    fn background(&self, gray: u8) -> u8 {
+        if self.force_bw && gray >= 224 {
+            255
         } else {
             gray
         }
@@ -427,6 +478,18 @@ impl<'a> Canvas<'a> {
         gray: u8,
         synth: WeightSynthesis,
         opacity: u8,
+    ) {
+        self.mask_with_lut(mask, origin, gray, synth, opacity, None);
+    }
+
+    fn mask_with_lut(
+        &mut self,
+        mask: &Mask,
+        origin: (i32, i32),
+        gray: u8,
+        synth: WeightSynthesis,
+        opacity: u8,
+        coverage_lut: Option<&[u8; 256]>,
     ) {
         let (x, y) = (origin.0 + mask.x, origin.1 + mask.y);
         let clip = self.clip.intersection(&Rect::new(
@@ -449,7 +512,8 @@ impl<'a> Canvas<'a> {
                 let dst_line = row as usize * stride + clip.x as usize;
                 let src = &mask.pixels[src_line..src_line + span];
                 let dst = &mut pixels[dst_line..dst_line + span];
-                for (pixel, &alpha) in dst.iter_mut().zip(src) {
+                for (pixel, &raw_alpha) in dst.iter_mut().zip(src) {
+                    let alpha = coverage_lut.map_or(raw_alpha, |lut| lut[usize::from(raw_alpha)]);
                     if alpha == 255 {
                         *pixel = gray;
                     } else if alpha != 0 {
@@ -513,6 +577,9 @@ impl<'a> Canvas<'a> {
                 if synth.thin_scale < 256 {
                     alpha = ((u32::from(alpha) * synth.thin_scale + 128) >> 8) as u8;
                 }
+                if let Some(lut) = coverage_lut {
+                    alpha = lut[usize::from(alpha)];
+                }
                 if alpha != 0 {
                     let alpha = if opacity == 255 {
                         alpha
@@ -567,7 +634,7 @@ impl<'a> Canvas<'a> {
         let border = shape.border.iter().any(|v| *v > 0.0);
         if !border && radius == 0.0 && picture.is_none() {
             if let Some(gray) = shape.background {
-                self.buffer.fill_rect(bounds, gray);
+                self.buffer.fill_rect(bounds, self.background(gray));
             }
             return;
         }
@@ -582,7 +649,7 @@ impl<'a> Canvas<'a> {
                     0.0
                 };
                 if let Some(gray) = shape.background {
-                    self.blend(x, y, gray, (outer * 255.0).round() as u8);
+                    self.blend(x, y, self.background(gray), (outer * 255.0).round() as u8);
                 }
                 if let Some((picture, (image, invert))) = picture {
                     let tile = picture.tile;
@@ -633,6 +700,9 @@ impl<'a> Canvas<'a> {
     }
 
     fn box_shadow(&mut self, area: Area, radius: f32, shadow: crate::css::Shadow) {
+        if self.force_bw && shadow.gray >= 224 {
+            return;
+        }
         let spread = shadow.spread;
         let blur = shadow.blur;
         let shaded = Area {
@@ -974,6 +1044,7 @@ pub(crate) fn paint(
                 let font_index = font_index.expect("resolved font index");
                 let slant = *italic && !font.italic;
                 let em = size.clamp(1.0, 512.0);
+                let coverage_lut = bw_coverage_lut(force_bw, config.settings.dpi, em);
                 for glyph in glyphs {
                     let key = GlyphKey {
                         face: font.id,
@@ -1039,7 +1110,14 @@ pub(crate) fn paint(
                             }
                         }
                     }
-                    canvas.mask(mask, origin, effective_gray, synth, 255);
+                    canvas.mask_with_lut(
+                        mask,
+                        origin,
+                        effective_gray,
+                        synth,
+                        255,
+                        coverage_lut.as_ref(),
+                    );
                 }
             }
             Content::Image(key) => match resources.images.decode(resources.book, key) {

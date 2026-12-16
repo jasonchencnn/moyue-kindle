@@ -4,11 +4,21 @@
 # USB drive; the release workflow, CI and tools/host/install-extensions.sh
 # all use it.
 #
-# usage: tools/package.sh tree DIR
+# usage: tools/package.sh [--no-tts] [--model ID] <command>
+#        tools/package.sh tree DIR
 #        tools/package.sh zip [FILE]
 #        tools/package.sh ota [FILE]
 #        tools/package.sh source [FILE]
 #        tools/package.sh version
+#
+#   --no-tts  Strip TTS (听书) static assets from the tree and require an app
+#             bundle built without the `tts` feature (also MOYUE_TTS=0 or
+#             ENABLE_TTS=0). A bundle built with TTS is refused for a no-TTS
+#             package instead of silently shipping the TTS runtime.
+#   --model ID  Model id from scripts/kindle-models.json or
+#             scripts/kobo-models.json (also MOYUE_MODEL / MODEL_ID /
+#             TARGET_MODEL / MODEL). Models without Bluetooth automatically
+#             disable TTS and use the no-TTS rules above.
 #
 #   tree    Lays out DIR (which must not exist yet) as the root of the drive:
 #             DIR/aristotle/             the app bundle of tools/build-render.sh
@@ -45,6 +55,7 @@
 set -eu
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+ROOT=$(cd "$REPO/.." && pwd)
 . "$REPO/tools/env.sh"
 DEFAULT_BUNDLE=${APP_BUNDLE:+no}
 APP_BUNDLE=${APP_BUNDLE:-$ARISTOTLE_CACHE/render/aristotle-device.tar.gz}
@@ -55,9 +66,170 @@ print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])'
 EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$REPO" log -1 --format=%ct 2>/dev/null || echo 315532800)}
 
 usage() {
-    echo "usage: $0 tree DIR | zip [FILE] | ota [FILE] | source [FILE] | version" >&2
+    echo "usage: $0 [--no-tts] [--model ID] tree DIR | zip [FILE] | ota [FILE] | source [FILE] | version" >&2
     exit 1
 }
+
+# tts_normalized VALUE: print 1 or 0 for the boolean spellings; print
+# nothing for anything else.
+tts_normalized() {
+    case $(printf '%s' "$1" | tr '[:upper:]' '[:lower:]') in
+        1|true|yes|on) echo 1 ;;
+        0|false|no|off) echo 0 ;;
+    esac
+}
+
+# model_has_bluetooth ID: print 1 or 0 from the model registries. A
+# `has_bluetooth` (or `bluetooth`) field wins when present; the current
+# registries predate it, so the hardware table from
+# aristotle-screen/src/model.rs is the fallback. Unknown ids are refused.
+model_has_bluetooth() {
+    python3 - "$ROOT" "$1" <<'EOF'
+import json
+import sys
+from pathlib import Path
+
+root, model_id = Path(sys.argv[1]), sys.argv[2].strip().lower()
+kindle_non_bt = {"pw1", "pw2", "pw3", "voyage", "ko1", "kt2"}
+kobo_bt = {
+    "kobo-libra-colour", "kobo-clara-colour", "kobo-clara-bw",
+    "kobo-elipsa-2e", "kobo-clara-2e", "kobo-libra-2", "kobo-sage",
+}
+kobo_non_bt = {
+    "kobo-elipsa", "kobo-clara-hd", "kobo-forma", "kobo-libra-h2o",
+    "kobo-nia", "kobo-aura-h2o-ed2-v2", "kobo-aura-ed2-v2",
+    "kobo-aura-one", "kobo-aura-h2o-ed2-v1", "kobo-aura-ed2-v1",
+    "kobo-glo-hd", "kobo-touch-2", "kobo-aura-h2o", "kobo-aura",
+    "kobo-aura-hd", "kobo-glo", "kobo-mini", "kobo-touch",
+}
+entry = None
+platform = None
+for filename, name in (("kindle-models.json", "kindle"),
+                       ("kobo-models.json", "kobo")):
+    path = root / "scripts" / filename
+    if not path.is_file():
+        continue
+    try:
+        data = json.loads(path.read_text())
+    except ValueError:
+        continue
+    for item in data.get("models", []):
+        if item.get("id") == model_id:
+            entry, platform = item, name
+            break
+    if entry is not None:
+        break
+if entry is None:
+    sys.exit(2)
+for field in ("has_bluetooth", "bluetooth"):
+    if field in entry and entry[field] is not None:
+        print(1 if entry[field] else 0)
+        sys.exit(0)
+if platform == "kindle":
+    print(0 if model_id in kindle_non_bt else 1)
+elif model_id in kobo_bt:
+    print(1)
+elif model_id in kobo_non_bt:
+    print(0)
+else:
+    sys.exit(2)
+EOF
+}
+
+# bundle_tts_state DIR: print 1 if the extracted app bundle carries TTS.
+# `TTS-ENABLED` written by tools/build-render.sh is authoritative; older
+# bundles without it fall back to the TTS worker thread name in the binary.
+bundle_tts_state() {
+    _tts_root=$1
+    if [ -f "$_tts_root/aristotle/TTS-ENABLED" ]; then
+        _tts_value=$(head -n 1 "$_tts_root/aristotle/TTS-ENABLED" |
+            tr -d ' \t\r\n')
+        case $_tts_value in
+            0) printf '0\n'; return 0 ;;
+            1) printf '1\n'; return 0 ;;
+        esac
+    fi
+    if [ -f "$_tts_root/aristotle/aristotle" ] &&
+        LC_ALL=C grep -aqE 'tts-player|听书设置' \
+            "$_tts_root/aristotle/aristotle" 2>/dev/null; then
+        printf '1\n'
+    else
+        printf '0\n'
+    fi
+}
+
+# strip_tts_assets DIR: remove TTS-named static assets/scripts from the
+# extracted layout, keeping the TTS-ENABLED marker we write afterwards.
+strip_tts_assets() {
+    for _tts_dir in "$1/aristotle" "$1/extensions/aristotle"; do
+        [ -d "$_tts_dir" ] || continue
+        find "$_tts_dir" -depth -iname '*tts*' ! -name 'TTS-ENABLED' \
+            -exec rm -rf {} + 2>/dev/null || true
+    done
+}
+
+TTS_REQUEST=${MOYUE_TTS-${ENABLE_TTS-}}
+TTS_FLAG=
+TARGET_MODEL=${MOYUE_MODEL-${MODEL_ID-${TARGET_MODEL-${DEVICE_MODEL-${MODEL-}}}}}
+if [ -z "$TARGET_MODEL" ] && [ -n "${TARGET:-}" ]; then
+    # Accept a model id in TARGET, but not a Rust target triple.
+    case $TARGET in
+        *-unknown-*|*-linux-*|*-apple-*|*-android-*) ;;
+        *) TARGET_MODEL=$TARGET ;;
+    esac
+fi
+if [ -n "$TARGET_MODEL" ]; then
+    TARGET_MODEL=$(printf '%s' "$TARGET_MODEL" | tr '[:upper:]' '[:lower:]')
+fi
+MODE=
+ARG=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --no-tts) TTS_FLAG=0; shift ;;
+        --tts) TTS_FLAG=1; shift ;;
+        --model=*) TARGET_MODEL=${1#--model=}; shift ;;
+        --model)
+            [ $# -ge 2 ] || usage
+            TARGET_MODEL=$2
+            shift 2
+            ;;
+        tree|zip|ota|source|version)
+            [ -z "$MODE" ] || usage
+            MODE=$1
+            shift
+            ;;
+        -*) usage ;;
+        *)
+            [ -z "$ARG" ] || usage
+            ARG=$1
+            shift
+            ;;
+    esac
+done
+[ -n "$MODE" ] || usage
+if [ -n "$TTS_FLAG" ]; then
+    TTS=$TTS_FLAG
+elif [ -n "$TTS_REQUEST" ]; then
+    TTS=$(tts_normalized "$TTS_REQUEST")
+    [ -n "$TTS" ] || {
+        echo "MOYUE_TTS/ENABLE_TTS must be 1 or 0" >&2
+        exit 1
+    }
+else
+    TTS=1
+fi
+if [ -n "$TARGET_MODEL" ]; then
+    MODEL_BT=$(model_has_bluetooth "$TARGET_MODEL") || {
+        echo "unknown model: $TARGET_MODEL (expected an id from scripts/kindle-models.json or scripts/kobo-models.json)" >&2
+        exit 1
+    }
+    if [ "$MODEL_BT" = 0 ]; then
+        if [ "$TTS" = 1 ] && [ -n "$TTS_FLAG" ]; then
+            echo "note: TTS is disabled for $TARGET_MODEL (no Bluetooth)" >&2
+        fi
+        TTS=0
+    fi
+fi
 
 # lay_out DIR [app-required]
 lay_out() {
@@ -71,6 +243,12 @@ lay_out() {
         if [ "$DEFAULT_BUNDLE" != no ] &&
             [ "$(cat "$1/aristotle/RENDER-ENGINE" 2>/dev/null || true)" != moyue-engine ]; then
             echo "default app bundle needs moyue-engine; rebuild with tools/build-render.sh device" >&2
+            exit 1
+        fi
+        _bundle_tts=$(bundle_tts_state "$1")
+        if [ "$TTS" = 0 ] && [ "$_bundle_tts" = 1 ]; then
+            _why=${TARGET_MODEL:+" for model $TARGET_MODEL"}
+            echo "app bundle was built with TTS, but this package disables TTS${_why}; rebuild with: ENABLE_TTS=0 tools/build-render.sh device (or --no-tts)" >&2
             exit 1
         fi
         echo "app: $APP_BUNDLE"
@@ -100,6 +278,12 @@ lay_out() {
         chmod 755 "$1/aristotle/moyue-entry.sh"
         printf '%s\n' "$VERSION" > "$1/aristotle/VERSION"
     fi
+    if [ "$TTS" = 0 ]; then
+        strip_tts_assets "$1"
+        if [ -d "$1/aristotle" ]; then
+            printf '0\n' > "$1/aristotle/TTS-ENABLED"
+        fi
+    fi
 }
 
 work() {
@@ -127,17 +311,16 @@ for name in set(files.split(b"\0")) - {b""}:
 EOF
 }
 
-case ${1:-} in
+case $MODE in
     version)
         echo "$VERSION"
         ;;
     tree)
-        [ $# -eq 2 ] || usage
-        lay_out "$2"
+        [ -n "$ARG" ] || usage
+        lay_out "$ARG"
         ;;
     zip)
-        [ $# -le 2 ] || usage
-        OUT=${2:-$PACKAGE_DIR/$PRODUCT-$VERSION.zip}
+        OUT=${ARG:-$PACKAGE_DIR/$PRODUCT-$VERSION.zip}
         mkdir -p "$(dirname "$OUT")"
         work
         lay_out "$WORK/root" app-required
@@ -168,8 +351,7 @@ EOF
         ls -l "$OUT"
         ;;
     ota)
-        [ $# -le 2 ] || usage
-        OUT=${2:-$PACKAGE_DIR/$PRODUCT-$VERSION-ota.tar.gz}
+        OUT=${ARG:-$PACKAGE_DIR/$PRODUCT-$VERSION-ota.tar.gz}
         mkdir -p "$(dirname "$OUT")"
         work
         lay_out "$WORK/root" app-required
@@ -212,8 +394,7 @@ EOF
         ls -l "$OUT"
         ;;
     source)
-        [ $# -le 2 ] || usage
-        OUT=${2:-$PACKAGE_DIR/$PRODUCT-$VERSION-source.tar.gz}
+        OUT=${ARG:-$PACKAGE_DIR/$PRODUCT-$VERSION-source.tar.gz}
         mkdir -p "$(dirname "$OUT")"
         P=$PRODUCT-$VERSION
         SOURCE_WORKTREE=${SOURCE_WORKTREE:-0}
@@ -411,5 +592,4 @@ EOF
         mv -f "$WORK/out.tar.gz" "$OUT"
         ls -l "$OUT"
         ;;
-    *) usage ;;
 esac

@@ -48,6 +48,42 @@ EXTENSION = ROOT / "kual/device-probe"
 DEVICE_EXTENSION = ROOT / "aristotle/device/extension"
 MODEL_REGISTRY = ROOT / "scripts/kobo-models.json"
 
+# Bluetooth capability tables kept in step with KoboModel::has_bluetooth in
+# aristotle/crates/aristotle-screen/src/model.rs. A registry entry's
+# `has_bluetooth` field wins when present; these sets cover the current
+# 25-model registry and keep older registries self-consistent.
+KOBO_BLUETOOTH_MODELS = frozenset({
+    "kobo-libra-colour",
+    "kobo-clara-colour",
+    "kobo-clara-bw",
+    "kobo-elipsa-2e",
+    "kobo-clara-2e",
+    "kobo-libra-2",
+    "kobo-sage",
+})
+KOBO_NON_BLUETOOTH_MODELS = frozenset({
+    "kobo-elipsa",
+    "kobo-clara-hd",
+    "kobo-forma",
+    "kobo-libra-h2o",
+    "kobo-nia",
+    "kobo-aura-h2o-ed2-v2",
+    "kobo-aura-ed2-v2",
+    "kobo-aura-one",
+    "kobo-aura-h2o-ed2-v1",
+    "kobo-aura-ed2-v1",
+    "kobo-glo-hd",
+    "kobo-touch-2",
+    "kobo-aura-h2o",
+    "kobo-aura",
+    "kobo-aura-hd",
+    "kobo-glo",
+    "kobo-mini",
+    "kobo-touch",
+})
+TTS_MARKER = "aristotle/TTS-ENABLED"
+TTS_BINARY_NEEDLES = (b"tts-player", "听书设置".encode("utf-8"))
+
 CENTER_DIR = ".adds/moyue-device-probe"
 NICKELMENU_DIR = ".adds/nm"
 KO_READER_RUNTIME = "/mnt/onboard/.adds/koreader"
@@ -215,6 +251,72 @@ def firmware_model_numbers(model):
 def model_products(model):
     """Return every product codename accepted for a registry entry."""
     return _model_values(model, "product", "products")
+
+
+def model_has_bluetooth(model):
+    """Whether a registry model has a Bluetooth radio."""
+    for field in ("has_bluetooth", "bluetooth"):
+        if field in model and model[field] is not None:
+            return bool(model[field])
+    model_id = model.get("id")
+    if model_id in KOBO_BLUETOOTH_MODELS:
+        return True
+    if model_id in KOBO_NON_BLUETOOTH_MODELS:
+        return False
+    raise PackageError(f"model {model_id} does not record has_bluetooth")
+
+
+def requested_tts(explicit):
+    """Resolve --tts/--no-tts or MOYUE_TTS/ENABLE_TTS into True/False/None."""
+    if explicit is not None:
+        return bool(explicit)
+    for name in ("MOYUE_TTS", "ENABLE_TTS"):
+        value = os.environ.get(name)
+        if value is None or not value.strip():
+            continue
+        lowered = value.strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off"):
+            return False
+        raise PackageError(f"{name} must be 1 or 0, not {value!r}")
+    return None
+
+
+def model_tts_enabled(model, explicit=None):
+    """TTS is on only for Bluetooth models and never forced on non-BT ones."""
+    requested = requested_tts(explicit)
+    if not model_has_bluetooth(model):
+        return False
+    return True if requested is None else requested
+
+
+def binary_has_tts(path):
+    """Best-effort check for the TTS runtime in the application binary."""
+    marker = path.parent / "TTS-ENABLED"
+    if marker.is_file():
+        lines = marker.read_text(errors="replace").strip().splitlines()
+        if lines and lines[0].strip() in ("0", "1"):
+            return lines[0].strip() == "1"
+    overlap = max(len(needle) for needle in TTS_BINARY_NEEDLES) - 1
+    tail = b""
+    try:
+        with path.open("rb") as handle:
+            while True:
+                chunk = handle.read(1 << 20)
+                if not chunk:
+                    return False
+                data = tail + chunk
+                if any(needle in data for needle in TTS_BINARY_NEEDLES):
+                    return True
+                tail = data[-overlap:]
+    except OSError as error:
+        raise PackageError(f"cannot read the application binary: {error}") from None
+
+
+def is_tts_asset(name):
+    """Whether an archive path is a static TTS asset, config or script."""
+    return any("tts" in part.lower() for part in Path(name).parts)
 
 
 def kobo_model_display_gsubs():
@@ -461,7 +563,7 @@ def read_version(explicit):
     raise PackageError("cannot determine the package version; pass --version")
 
 
-def app_files(args, model, version):
+def app_files(args, model, version, tts_enabled=True):
     """Return the (archive name, source path) pairs of the application package."""
     files = [
         ("aristotle/aristotle", Path(args.app)),
@@ -500,6 +602,9 @@ def app_files(args, model, version):
             raise PackageError(f"the license directory has a symlink: {path}")
         if path.is_file():
             files.append((f"aristotle/licenses/{path.relative_to(licenses).as_posix()}", path))
+    if not tts_enabled:
+        files = [(name, path) for name, path in files if not is_tts_asset(name)]
+    files.append((TTS_MARKER, None))
     return files
 
 
@@ -512,7 +617,14 @@ def build_app(args, out_dir, models):
     if not firmware or not re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){1,5}", firmware):
         raise PackageError(f"invalid firmware version: {firmware}")
     version = read_version(args.version)
-    check_elf(Path(args.app), "application")
+    tts_enabled = model_tts_enabled(model, getattr(args, "tts", None))
+    app_path = Path(args.app)
+    check_elf(app_path, "application")
+    if not tts_enabled and binary_has_tts(app_path):
+        raise PackageError(
+            f"model {model['id']} has no Bluetooth and TTS is disabled, but "
+            "the application binary was built with TTS; rebuild it with "
+            "ENABLE_TTS=0 (or tools/build-render.sh device --no-tts)")
     check_elf(Path(args.renderer), "renderer")
     source = Path(args.source)
     if not source.is_file():
@@ -543,6 +655,7 @@ def build_app(args, out_dir, models):
         "extensions/aristotle/menu.json": menu,
         "extensions/aristotle/guard.sh": guard,
         "extensions/aristotle/nickelmenu.conf": NICKELMENU_APP_CONFIG,
+        TTS_MARKER: f"{1 if tts_enabled else 0}\n",
     }
     executable = {
         "aristotle/aristotle",
@@ -556,7 +669,7 @@ def build_app(args, out_dir, models):
 
     entries = []
     with tarfile.open(target, "w:gz") as tar:
-        for name, path in app_files(args, model, version):
+        for name, path in app_files(args, model, version, tts_enabled):
             if name in generated:
                 data = generated[name].encode("utf-8")
                 info = tarfile.TarInfo(name)
@@ -596,6 +709,7 @@ def build_app(args, out_dir, models):
         "firmware_exact": [firmware],
         "version": version,
         "build": build,
+        "tts": tts_enabled,
         "package": target.name,
         "sha256": sha256_bytes(target.read_bytes()),
         "size": target.stat().st_size,
@@ -660,6 +774,11 @@ def main(argv=None):
     app.add_argument("--source", required=True, help="the matching source archive")
     app.add_argument("--out", required=True, help="output file or directory")
     app.add_argument("--version", default="", help="package version")
+    tts = app.add_mutually_exclusive_group()
+    tts.add_argument("--no-tts", dest="tts", action="store_false", default=None,
+                     help="strip TTS (听书) from the package; also MOYUE_TTS=0 / ENABLE_TTS=0")
+    tts.add_argument("--tts", dest="tts", action="store_true",
+                     help="keep TTS where the model has Bluetooth (the default)")
 
     args = parser.parse_args(argv)
     try:

@@ -1066,11 +1066,59 @@ impl Session {
     }
 
     /// Update the live device status drawn in the reader's bars.
-    /// Drops cached pages only when the displayed status actually changed.
+    /// Redraws only the header/footer strips on cached pages in-place so
+    /// clock/battery/Wi-Fi updates never clear `self.pages` or trigger
+    /// full-page re-rasterization.
     pub fn set_bar_status(&mut self, status: aristotle_render::page::DeviceBarStatus) {
-        if self.deco.status != status {
-            self.deco.status = status;
-            self.pages.clear();
+        if self.deco.status == status {
+            return;
+        }
+        self.deco.status = status;
+        self.chrome.set_status(self.deco.status.clone());
+        let Some(book) = self.book.as_mut() else {
+            return;
+        };
+        if book.engine() == Engine::Fixed && self.style.fixed_layout.fullscreen {
+            return;
+        }
+        let degraded = self.degraded;
+        for (location, page_rc) in &mut self.pages {
+            let loc = *location;
+            let next = self.next_of.get(&loc).copied().flatten();
+            let remaining = if degraded {
+                None
+            } else {
+                remaining_line(book, self.deco.secs_per_page, loc, next)
+            };
+            let book_remaining = if degraded {
+                None
+            } else {
+                book_remaining_line(book, self.deco.secs_per_page, loc, next)
+            };
+            let chapter_page = if degraded {
+                None
+            } else {
+                chapter_page_info(book, loc)
+            };
+            let has_footnotes = book.has_page_footnotes(loc);
+            let index = book.index_of(loc);
+            let mut folio = book.folio(index.unwrap_or(0), loc);
+            folio.page = index.map(|i| i + 1);
+            folio.remaining = remaining;
+            folio.progress = book.fraction(loc);
+            folio.degraded = degraded;
+            self.chrome.set_status(self.deco.status.clone());
+            self.chrome.set_page_extras(book_remaining, chapter_page);
+            self.chrome.set_has_footnotes(has_footnotes);
+            let page = Rc::make_mut(page_rc);
+            self.chrome.redraw_bars(page, &folio);
+            let is_bookmarked = self.deco.bookmark_on(loc, next).is_some();
+            if is_bookmarked || self.chrome.config().show_bookmark_ribbon {
+                ribbon(page, is_bookmarked);
+            }
+            if has_footnotes {
+                footnote_badge(page, self.chrome.dpi());
+            }
         }
     }
 

@@ -685,10 +685,15 @@ fn moyue_routes_all_supported_ko2_formats_without_legacy_fallback() {
     ] {
         let mut book = Book::open(path, &style, None)
             .unwrap_or_else(|e| panic!("moyue-engine failed to open {label}: {e:#}"));
+        let expected_engine = if label == "pdf" {
+            Engine::Fixed
+        } else {
+            Engine::Moyue
+        };
         assert_eq!(
             book.engine(),
-            Engine::Moyue,
-            "{label} must route to Engine::Moyue"
+            expected_engine,
+            "{label} must route to {expected_engine:?}"
         );
         assert_eq!(
             book.is_fixed_layout(),

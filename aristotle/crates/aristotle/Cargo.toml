@@ -14,7 +14,12 @@ name = "aristotle"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["tts"]
+# Bluetooth AI audiobook (听书) runtime and screens. Packaging for devices
+# without Bluetooth builds with --no-default-features (tools/build-render.sh
+# --no-tts / MOYUE_TTS=0 / ENABLE_TTS=0) to compile the whole TTS runtime and
+# its settings/player screens out of the binary.
+tts = []
 # HTTPS for progress sync and catalogs (aristotle-net's rustls and ring).
 # tools/build-render.sh turns it on for the device bundle.
 tls = ["aristotle-net/tls"]

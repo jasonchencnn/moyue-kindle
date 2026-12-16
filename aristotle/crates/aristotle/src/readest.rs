@@ -247,11 +247,12 @@ pub fn progress_to_db_book_config(
 ) -> DbBookConfig {
     let xpointer = match &p.locator {
         aristotle_library::Locator::XPointer { xpointer } => {
-            let clean = clean_xpointer(xpointer);
-            if clean.is_empty() {
-                None
+            let trimmed = xpointer.trim();
+            if let Some(body) = trimmed.strip_prefix("moyue:").map(str::trim) {
+                (body.starts_with('/') && body.len() > 1).then(|| format!("moyue:{body}"))
             } else {
-                Some(clean)
+                let clean = clean_xpointer(trimmed);
+                (!clean.is_empty()).then_some(clean)
             }
         }
         _ => None,

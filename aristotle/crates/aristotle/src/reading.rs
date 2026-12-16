@@ -1655,7 +1655,16 @@ impl App {
 
     /// The typeset bottom sheet: gathers installed fonts and current typography settings.
     pub(crate) fn open_typeset(&mut self) -> Result<(), Error> {
-        let (menu_root, book_id, is_fixed, current_fixed, title, author, settings) = {
+        let (
+            menu_root,
+            book_id,
+            is_fixed,
+            current_fixed,
+            title,
+            author,
+            settings,
+            has_embedded_fonts,
+        ) = {
             let Screen::Reader(r) = &mut self.screen else {
                 return Ok(());
             };
@@ -1665,6 +1674,8 @@ impl App {
             let current_fixed = r.session.style.fixed_layout;
             let title = r.session.book().title().unwrap_or("").to_string();
             let author = r.session.book().author().unwrap_or_default();
+            let has_embedded_fonts =
+                !is_fixed && r.session.book().fine_book_locks().has_embedded_fonts;
             (
                 r.menu.root,
                 book_id,
@@ -1673,6 +1684,7 @@ impl App {
                 title,
                 author,
                 r.settings,
+                has_embedded_fonts,
             )
         };
         self.ui.tree.set_hidden(menu_root, true);
@@ -1755,8 +1767,11 @@ impl App {
             underline_scope: self.prefs.underline_scope.min(1),
             fine_typesetting: self.prefs.fine_typesetting,
             embedded_fonts: self.prefs.embedded_fonts,
-            // The font pickers are locked while book CSS keeps its own fonts.
-            fine_locks_fonts: self.prefs.fine_typesetting && self.prefs.embedded_fonts,
+            // The font pickers are locked only when the book actually declares
+            // embedded `@font-face` fonts and fine typesetting keeps them active.
+            fine_locks_fonts: self.prefs.fine_typesetting
+                && self.prefs.embedded_fonts
+                && has_embedded_fonts,
             fine_locks_spacing: false,
             bw_enhance: self.prefs.bw_enhance,
             preview_image: None,
@@ -2066,12 +2081,15 @@ impl App {
                 let Screen::Reader(r) = &mut self.screen else {
                     return Ok(());
                 };
+                let has_embedded_fonts =
+                    !r.session.is_fixed() && r.session.book().fine_book_locks().has_embedded_fonts;
                 let Overlay::Typeset { view } = &mut r.overlay else {
                     return Ok(());
                 };
                 if on != view.fine_typesetting {
                     view.fine_typesetting = on;
-                    view.fine_locks_fonts = view.fine_typesetting && view.embedded_fonts;
+                    view.fine_locks_fonts =
+                        view.fine_typesetting && view.embedded_fonts && has_embedded_fonts;
                     self.prefs.fine_typesetting = on;
                     prefs_changed = true;
                 }
@@ -2081,12 +2099,15 @@ impl App {
                 let Screen::Reader(r) = &mut self.screen else {
                     return Ok(());
                 };
+                let has_embedded_fonts =
+                    !r.session.is_fixed() && r.session.book().fine_book_locks().has_embedded_fonts;
                 let Overlay::Typeset { view } = &mut r.overlay else {
                     return Ok(());
                 };
                 if on != view.embedded_fonts {
                     view.embedded_fonts = on;
-                    view.fine_locks_fonts = view.fine_typesetting && view.embedded_fonts;
+                    view.fine_locks_fonts =
+                        view.fine_typesetting && view.embedded_fonts && has_embedded_fonts;
                     self.prefs.embedded_fonts = on;
                     prefs_changed = true;
                 }

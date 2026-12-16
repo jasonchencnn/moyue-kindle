@@ -512,18 +512,12 @@ start)
     dmcc_stub_on || true
     # Tell the agent's watchdog that the stock GUI is down on purpose.
     mark_takeover || { dmcc_stub_off; exit 1; }
-    # Do not wait for the jobs to finish stopping. Measured on the Oasis 2,
-    # `stop lab126_gui` blocks 10 to 13 s: cvm tears Java down for that long
-    # while the screen has been blank since under a second and nothing draws
-    # any more. Waiting put the first frame of the app 15 s after the KUAL
-    # tap (STARTUP-001); issuing the stop without waiting brings it to 3.5 s.
+    # Stop the stock GUI and wait up to ~15 s for `lab126_gui` and Java `cvm`
+    # to finish shutting down before launching Aristotle. Measured on Oasis 2,
+    # cvm takes 10 to 13 s to exit; launching immediately raced with cvm's
+    # teardown and caused `Screensaver::acquire(true)` (`blanket unload`) to
+    # fail and fall back to `preventScreenSaver=1` (no CPU mem suspend).
     bounded 5 stop -n "$GUI" > /dev/null 2>&1 || bounded 15 stop "$GUI" > /dev/null 2>&1
-    # The stock UI draws a blank screen 0.6 to 1.7 s after the stop, and can
-    # draw its splash once more while cvm goes (measured 4.7 to 5.5 s). Draw
-    # after the first; the app's startup watch repairs the screen if the
-    # second lands on it. A stop that silently failed (no `stop` on PATH
-    # before the PATH above) leaves the job in start/running, and the stock
-    # UI would draw its status bar over ours.
     sleep 1
     case $(job_state "$GUI") in
         stop/*) ;;
@@ -534,6 +528,25 @@ start)
             exit 1
             ;;
     esac
+    gui_wait_max=${ARISTOTLE_GUI_STOP_WAIT:-15}
+    gui_wait=0
+    while [ "$gui_wait" -lt "$gui_wait_max" ]; do
+        gui_stopped=0
+        case $(job_state "$GUI") in
+            stop/waiting | '') gui_stopped=1 ;;
+        esac
+        cvm_alive=0
+        if command -v pidof > /dev/null 2>&1 && pidof cvm > /dev/null 2>&1; then
+            cvm_alive=1
+        elif command -v pgrep > /dev/null 2>&1 && pgrep -x cvm > /dev/null 2>&1; then
+            cvm_alive=1
+        fi
+        if [ "$gui_stopped" = 1 ] && [ "$cvm_alive" = 0 ]; then
+            break
+        fi
+        sleep 1
+        gui_wait=$((gui_wait + 1))
+    done
     governor_start || echo "warning: could not select ondemand governor" >&2
     case $(appmgrd_state) in
         absent | stop/*) ;;

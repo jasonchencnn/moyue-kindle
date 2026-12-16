@@ -45,6 +45,58 @@ const KAF_CHECK_STARTUP: Duration = Duration::from_secs(2);
 const KAF_CHECK_STEADY: Duration = Duration::from_secs(300);
 /// Startup window during which the stock framework may still be shutting down.
 const KAF_STARTUP_WINDOW: Duration = Duration::from_secs(30);
+/// Backoff delays for retrying managed screensaver acquisition after a startup
+/// race with `cvm` shutdown, so the session does not stay locked in
+/// `preventScreenSaver=1` (no CPU suspend).
+const MANAGED_RETRY_BACKOFF: &[Duration] = &[
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(30),
+];
+/// Backoff delays for re-prompting powerd when an idle sleep missed the initial
+/// `goingToScreenSaver` window and fell into soft-sleep without suspend.
+const SOFT_SLEEP_RETRY_BACKOFF: &[Duration] = &[
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
+/// Bounded retry schedule backed by a static backoff table.
+#[derive(Debug)]
+struct RetrySchedule {
+    delays: &'static [Duration],
+    attempt: usize,
+    at: Instant,
+}
+
+impl RetrySchedule {
+    fn new(now: Instant, delays: &'static [Duration]) -> Self {
+        Self {
+            delays,
+            attempt: 0,
+            at: now + delays[0],
+        }
+    }
+
+    /// Returns `true` when the next retry is due. Call [`advance`](Self::advance)
+    /// afterwards to schedule the following attempt or exhaust the schedule.
+    fn is_due(&self, now: Instant) -> bool {
+        now >= self.at
+    }
+
+    /// Advance to the next backoff delay; returns `false` when exhausted.
+    fn advance(&mut self, now: Instant) -> bool {
+        self.attempt += 1;
+        if let Some(&delay) = self.delays.get(self.attempt) {
+            self.at = now + delay;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// The next check for the framework's KAF source.
 ///
@@ -118,6 +170,8 @@ pub struct Sleep {
     touched: bool,
     /// The button pressed for our own timer, waiting for powerd.
     asked_at: Option<Instant>,
+    /// Number of times `powerButton` was retried for the current sleep request.
+    asked_retries: u8,
     /// The screensaver on the panel is powerd's (it will suspend).
     powerd_asleep: bool,
     /// After a wake powerd did not confirm: check its state then.
@@ -125,6 +179,10 @@ pub struct Sleep {
     resync_sent: bool,
     /// The next check for the framework's KAF source.
     kaf: KafCheck,
+    /// Bounded retry schedule when managed screensaver acquisition failed at startup.
+    managed_retry: Option<RetrySchedule>,
+    /// Bounded retry schedule to hand off soft-sleep back to powerd for `mem` suspend.
+    soft_sleep_retry: Option<RetrySchedule>,
 }
 
 impl Sleep {
@@ -135,49 +193,60 @@ impl Sleep {
     /// ARISTOTLE_POWERD=0 retains the non-suspending screensaver fallback.
     pub fn start() -> std::io::Result<Sleep> {
         let wanted = enabled(std::env::var_os("ARISTOTLE_POWERD").as_deref());
-        let (events, screensaver) = if wanted {
+        let now = Instant::now();
+        let (events, screensaver, managed_retry) = if wanted {
             match PowerEvents::listen() {
                 Ok(events) => match Screensaver::acquire(true) {
                     Ok(screensaver) => {
                         perf!("sleep: following powerd's events");
-                        (Some(events), Some(screensaver))
+                        (Some(events), Some(screensaver), None)
                     }
                     Err(error) => {
                         drop(events);
                         eprintln!(
-                            "aristotle: managed screensaver acquire failed ({error}); falling back to app screensaver"
+                            "aristotle: managed screensaver acquire failed ({error}); scheduling retry and falling back temporarily"
                         );
-                        match Screensaver::acquire(false) {
-                            Ok(screensaver) => (None, Some(screensaver)),
+                        let fallback = match Screensaver::acquire(false) {
+                            Ok(screensaver) => Some(screensaver),
                             Err(fallback_err) => {
                                 eprintln!(
                                     "aristotle: fallback screensaver acquire failed ({fallback_err}); continuing unmanaged"
                                 );
-                                (None, None)
+                                None
                             }
-                        }
+                        };
+                        (
+                            None,
+                            fallback,
+                            Some(RetrySchedule::new(now, MANAGED_RETRY_BACKOFF)),
+                        )
                     }
                 },
                 Err(error) => {
                     eprintln!(
-                        "aristotle: powerd event listener unavailable ({error}); falling back to app screensaver"
+                        "aristotle: powerd event listener unavailable ({error}); scheduling retry and falling back temporarily"
                     );
-                    match Screensaver::acquire(false) {
-                        Ok(screensaver) => (None, Some(screensaver)),
+                    let fallback = match Screensaver::acquire(false) {
+                        Ok(screensaver) => Some(screensaver),
                         Err(fallback_err) => {
                             eprintln!(
                                 "aristotle: fallback screensaver acquire failed ({fallback_err}); continuing unmanaged"
                             );
-                            (None, None)
+                            None
                         }
-                    }
+                    };
+                    (
+                        None,
+                        fallback,
+                        Some(RetrySchedule::new(now, MANAGED_RETRY_BACKOFF)),
+                    )
                 }
             }
         } else {
             eprintln!(
                 "aristotle: ARISTOTLE_POWERD=0 disables CPU suspend; touch wakes the fallback"
             );
-            (None, Screensaver::acquire(false).ok())
+            (None, Screensaver::acquire(false).ok(), None)
         };
         Ok(Sleep {
             events,
@@ -185,31 +254,36 @@ impl Sleep {
             screensaver,
             // Restart T1 on the first tick. (Early in a boot the monotonic
             // clock may be below PING_ALWAYS.)
-            last_ping: Instant::now()
-                .checked_sub(PING_ALWAYS)
-                .unwrap_or_else(Instant::now),
+            last_ping: now.checked_sub(PING_ALWAYS).unwrap_or(now),
             touched: false,
             asked_at: None,
+            asked_retries: 0,
             powerd_asleep: false,
             check_at: None,
             resync_sent: false,
-            kaf: KafCheck::new(Instant::now()),
+            kaf: KafCheck::new(now),
+            managed_retry,
+            soft_sleep_retry: None,
         })
     }
 
     /// A Sleep for the host preview: no powerd, nothing changed.
     pub fn none() -> Sleep {
+        let now = Instant::now();
         Sleep {
             events: None,
             lipc: Lipc::start(),
             screensaver: None,
-            last_ping: Instant::now(),
+            last_ping: now,
             touched: false,
             asked_at: None,
+            asked_retries: 0,
             powerd_asleep: false,
             check_at: None,
             resync_sent: false,
-            kaf: KafCheck::new(Instant::now()),
+            kaf: KafCheck::new(now),
+            managed_retry: None,
+            soft_sleep_retry: None,
         }
     }
 
@@ -268,6 +342,7 @@ impl Sleep {
             perf!("sleep: idle time up, pressing powerd's button");
             self.lipc.power_button();
             self.asked_at = Some(now);
+            self.asked_retries = 0;
         }
         false
     }
@@ -278,16 +353,24 @@ impl Sleep {
         self.resync_sent = false;
         self.powerd_asleep = by_powerd;
         self.asked_at = None;
+        self.asked_retries = 0;
+        let now = Instant::now();
+        self.soft_sleep_retry = if !by_powerd && self.managed() {
+            Some(RetrySchedule::new(now, SOFT_SLEEP_RETRY_BACKOFF))
+        } else {
+            None
+        };
         // Ensure the KAF shim is alive once before suspend so the power button
         // wakes the device cleanly without periodic timer wakeups while asleep.
         if self.managed() {
-            self.ensure_kaf(Instant::now());
+            self.ensure_kaf(now);
         }
     }
 
     /// powerd went to its screensaver over one of ours: it may suspend now.
     pub fn powerd_took_over(&mut self) {
         self.powerd_asleep = true;
+        self.soft_sleep_retry = None;
     }
 
     /// Touch wakes only the non-suspending fallback.
@@ -303,6 +386,8 @@ impl Sleep {
         }
         self.powerd_asleep = false;
         self.asked_at = None;
+        self.asked_retries = 0;
+        self.soft_sleep_retry = None;
         self.touched = true;
     }
 
@@ -334,16 +419,36 @@ impl Sleep {
         }
     }
 
-    /// Work due now: restarting powerd's idle timer while awake, and the
-    /// fallbacks when powerd does not answer.
+    /// Work due now: restarting powerd's idle timer while awake, retrying
+    /// managed sleep acquisition after a startup race, and handing off
+    /// soft-sleep back to powerd when a `goingToScreenSaver` window was missed.
     pub fn tick(&mut self, now: Instant, asleep: bool) -> Action {
         if !self.managed() {
+            if !asleep && self.managed_retry.as_ref().is_some_and(|r| r.is_due(now)) {
+                self.try_acquire_managed(now);
+            }
             return Action::None;
         }
-        // The framework's KAF source: without it powerd ignores the power
-        // button (FIX-108). While asleep we do not wake on a timer; `asleep()`
-        // ensures KAF once before suspend.
+        // While asleep under powerd we do not wake on a timer; `asleep()`
+        // ensures KAF once before suspend. If we fell into soft-sleep because
+        // `goingToScreenSaver` missed the 5 s window, retry handing off to
+        // powerd on a bounded backoff so the device still reaches `mem` suspend.
         if asleep {
+            if !self.powerd_asleep
+                && self
+                    .soft_sleep_retry
+                    .as_ref()
+                    .is_some_and(|r| r.is_due(now))
+            {
+                self.ensure_kaf(now);
+                perf!("sleep: retrying powerButton from soft-sleep to enter powerd suspend");
+                self.lipc.power_button();
+                if let Some(retry) = self.soft_sleep_retry.as_mut() {
+                    if !retry.advance(now) {
+                        self.soft_sleep_retry = None;
+                    }
+                }
+            }
             return Action::None;
         }
         if self.kaf.due(now) {
@@ -353,7 +458,18 @@ impl Sleep {
             .asked_at
             .is_some_and(|t| now.duration_since(t) >= SLEEP_WAIT)
         {
+            if self.asked_retries == 0 {
+                // Ensure the KAF shim is up and retry once before falling back
+                // to non-suspending soft-sleep.
+                self.asked_retries = 1;
+                self.asked_at = Some(now);
+                self.ensure_kaf(now);
+                perf!("sleep: powerd missed 5s window; ensuring KAF and retrying powerButton");
+                self.lipc.power_button();
+                return Action::None;
+            }
             self.asked_at = None;
+            self.asked_retries = 0;
             perf!("sleep: powerd ignored the button; screensaver without suspend");
             return Action::Sleep;
         }
@@ -376,10 +492,61 @@ impl Sleep {
         Action::None
     }
 
+    /// Retry upgrading from temporary `preventScreenSaver=1` fallback to
+    /// powerd-managed sleep (which allows kernel `mem` suspend).
+    fn try_acquire_managed(&mut self, now: Instant) {
+        if let Some(mut fallback) = self.screensaver.take() {
+            fallback.restore();
+        }
+        match PowerEvents::listen() {
+            Ok(events) => match Screensaver::acquire(true) {
+                Ok(screensaver) => {
+                    self.events = Some(events);
+                    self.screensaver = Some(screensaver);
+                    self.managed_retry = None;
+                    self.kaf = KafCheck::new(now);
+                    self.last_ping = now;
+                    eprintln!(
+                        "aristotle: managed screensaver acquired on retry; CPU suspend enabled"
+                    );
+                    perf!("sleep: following powerd's events (acquired on retry)");
+                    return;
+                }
+                Err(error) => {
+                    drop(events);
+                    eprintln!("aristotle: managed screensaver retry failed ({error})");
+                }
+            },
+            Err(error) => {
+                eprintln!("aristotle: powerd event listener retry failed ({error})");
+            }
+        }
+        self.screensaver = Screensaver::acquire(false).ok();
+        if let Some(retry) = self.managed_retry.as_mut() {
+            if !retry.advance(now) {
+                eprintln!(
+                    "aristotle: managed screensaver retries exhausted; staying in fallback no-suspend mode"
+                );
+                self.managed_retry = None;
+            }
+        }
+    }
+
     /// The next time [`tick`](Self::tick) has work.
     pub fn deadline(&self, asleep: bool) -> Option<Instant> {
-        if !self.managed() || asleep {
-            return None;
+        if !self.managed() {
+            return if asleep {
+                None
+            } else {
+                self.managed_retry.as_ref().map(|r| r.at)
+            };
+        }
+        if asleep {
+            return if !self.powerd_asleep {
+                self.soft_sleep_retry.as_ref().map(|r| r.at)
+            } else {
+                None
+            };
         }
         let kaf = self.kaf.at;
         let ping = self.last_ping
@@ -475,5 +642,36 @@ mod tests {
         // Next check should be KAF_CHECK_STEADY (300s) later, not 2s.
         assert!(!check.due(after_window + Duration::from_secs(60)));
         assert!(check.due(after_window + KAF_CHECK_STEADY));
+    }
+
+    #[test]
+    fn retry_schedule_backs_off_and_exhausts() {
+        let start = Instant::now();
+        let mut sched = RetrySchedule::new(start, MANAGED_RETRY_BACKOFF);
+        assert!(!sched.is_due(start + Duration::from_secs(1)));
+        let mut t = start + Duration::from_secs(2);
+        assert!(sched.is_due(t));
+        for &delay in &MANAGED_RETRY_BACKOFF[1..] {
+            assert!(sched.advance(t));
+            assert!(!sched.is_due(t + delay - Duration::from_millis(1)));
+            t += delay;
+            assert!(sched.is_due(t));
+        }
+        assert!(!sched.advance(t));
+    }
+
+    #[test]
+    fn soft_sleep_retry_schedule_is_bounded() {
+        let start = Instant::now();
+        let mut sched = RetrySchedule::new(start, SOFT_SLEEP_RETRY_BACKOFF);
+        let mut t = start + Duration::from_secs(15);
+        assert!(sched.is_due(t));
+        assert!(sched.advance(t));
+        t += Duration::from_secs(30);
+        assert!(sched.is_due(t));
+        assert!(sched.advance(t));
+        t += Duration::from_secs(60);
+        assert!(sched.is_due(t));
+        assert!(!sched.advance(t));
     }
 }

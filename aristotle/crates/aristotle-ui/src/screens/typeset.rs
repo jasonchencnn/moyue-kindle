@@ -1115,9 +1115,23 @@ fn chip_button(
     t.add(node, [center])
 }
 
+/// Unified bottom sheet / modal height: 46% of screen height in device pixels.
+///
+/// Keeps all reader bottom sheets (Typeset, Fixed Typeset, Translate, Dict)
+/// anchored to a consistent sub-half-screen height across DPIs.
+pub fn unified_sheet_height(screen_h: i32) -> i32 {
+    (screen_h * 46 / 100).max(1)
+}
+
 /// Builds the minimalist horizontal tab bar with a 3px active underline,
 /// 1px bottom hairline divider, and right-aligned `×` close button.
-fn build_tab_bar(t: &mut Tree, st: &Styles, active: usize, tab_bar_h: i32) -> (NodeId, NodeId) {
+fn build_tab_bar(
+    t: &mut Tree,
+    st: &Styles,
+    active: usize,
+    tab_bar_h: i32,
+    close_w: i32,
+) -> (NodeId, NodeId) {
     let tab_labels = match aristotle_i18n::language() {
         lang if lang.starts_with("zh") => ["字体", "间距", "版式", "辅助"],
         lang if lang.starts_with("pl") => ["Czcionki", "Odstępy", "Układ", "Więcej"],
@@ -1162,7 +1176,7 @@ fn build_tab_bar(t: &mut Tree, st: &Styles, active: usize, tab_bar_h: i32) -> (N
     let close_center = t.align(0.5, 0.5, close_text);
     let close_btn = t.add(
         Node::new(Kind::Fixed {
-            w: Some(64),
+            w: Some(close_w),
             h: Some(inner_h),
         })
         .action(action::COLLAPSE)
@@ -1184,10 +1198,10 @@ fn minimal_stepper(
     value_text: &str,
     down_action: ActionId,
     up_action: ActionId,
+    step_btn_w: i32,
     value_w: i32,
     height: i32,
 ) -> NodeId {
-    let step_btn_w = 48;
     let step_btn = |t: &mut Tree, label: &str, act: ActionId| {
         let txt = t.label(label, st.font_sm().bold().gray(INK));
         let center = t.align(0.5, 0.5, txt);
@@ -1219,7 +1233,10 @@ fn minimal_stepper(
     )
 }
 
-/// Builds a compact pill toggle switch using `on_action` / `off_action`.
+/// Builds a pill toggle switch using `on_action` / `off_action`.
+///
+/// The visual pill stays proportional while the outer interactive node spans
+/// the full row height and `120` ref px width for comfortable tapping.
 fn toggle_switch(
     t: &mut Tree,
     st: &Styles,
@@ -1228,8 +1245,8 @@ fn toggle_switch(
     off_action: ActionId,
     height: i32,
 ) -> NodeId {
-    let pill_h = height.min(44);
-    let pill_w = 108;
+    let pill_h = (height * 60 / 100).clamp(56, 68);
+    let pill_w = 120;
     let (bg, fg, label, act) = if on {
         (INK, PAPER, format!("{} ●", tr(Msg::TypesetOn)), off_action)
     } else {
@@ -1241,17 +1258,25 @@ fn toggle_switch(
         )
     };
     let txt = t.label(&label, st.font_xs().bold().gray(fg));
-    let center = t.align(0.5, 0.5, txt);
-    t.add(
+    let txt_center = t.align(0.5, 0.5, txt);
+    let pill = t.add(
         Node::new(Kind::Fixed {
             w: Some(pill_w),
             h: Some(pill_h),
         })
         .bg(bg)
-        .border(2, INK, pill_h / 2)
+        .border(2, INK, pill_h / 2),
+        [txt_center],
+    );
+    let pill_center = t.align(0.5, 0.5, pill);
+    t.add(
+        Node::new(Kind::Fixed {
+            w: Some(pill_w),
+            h: Some(height),
+        })
         .action(act)
         .feedback(Feedback::Invert),
-        [center],
+        [pill_center],
     )
 }
 
@@ -1265,7 +1290,7 @@ fn segmented_pills(
     weights: &[u16],
     height: i32,
 ) -> NodeId {
-    let inner_h = (height - 4).max(32);
+    let inner_h = (height - 8).max(32);
     let buttons: Vec<NodeId> = names
         .iter()
         .enumerate()
@@ -1292,8 +1317,8 @@ fn segmented_pills(
             )
         })
         .collect();
-    let row = t.add(Node::row(4).cross(Cross::Center), buttons);
-    let pad = t.pad(Insets::vh(2, 2), row);
+    let row = t.add(Node::row(8).cross(Cross::Center), buttons);
+    let pad = t.pad(Insets::vh(4, 4), row);
     t.add(
         Node::new(Kind::Fixed {
             w: None,
@@ -1321,6 +1346,7 @@ fn compact_font_row(
     font_base_action: ActionId,
     prev_action: ActionId,
     next_action: ActionId,
+    nav_btn_w: i32,
     height: i32,
 ) -> NodeId {
     let lbl = t.label(label_text, st.font_xs().gray(INK_2));
@@ -1342,7 +1368,7 @@ fn compact_font_row(
         let prev_txt = t.label("‹", st.font_sm().bold().gray(fg));
         let prev_center = t.align(0.5, 0.5, prev_txt);
         let mut prev_node = Node::new(Kind::Fixed {
-            w: Some(40),
+            w: Some(nav_btn_w),
             h: Some(height),
         });
         if has_prev {
@@ -1398,7 +1424,7 @@ fn compact_font_row(
         let next_txt = t.label("›", st.font_sm().bold().gray(fg));
         let next_center = t.align(0.5, 0.5, next_txt);
         let mut next_node = Node::new(Kind::Fixed {
-            w: Some(40),
+            w: Some(nav_btn_w),
             h: Some(height),
         });
         if has_next {
@@ -1562,52 +1588,52 @@ pub fn build_typeset_screen_for_size(
         )
     };
 
-    // 3. Bottom sheet (<= 1/3 screen height, 4 sub-menu tabs)
+    // 3. Bottom sheet (unified 46% screen height, 4 sub-menu tabs, comfortable touch targets)
     let reference_height = (size.h as f32 * 300.0 / dpi).round() as i32;
-    let max_sheet_h = (reference_height / 3).max(240);
+    let sheet_h_dev = unified_sheet_height(size.h);
+    let sheet_h_ref = (sheet_h_dev as f32 * 300.0 / dpi).round() as i32;
     let landscape = size.w > size.h;
-    let tight = compact || landscape || reference_height <= 1520;
+    let large_portrait = !landscape && reference_height >= 1600;
 
     let top_pad = if landscape {
-        6
-    } else if tight {
-        10
-    } else {
-        14
-    };
-    let bottom_pad = if landscape {
-        8
-    } else if tight {
         12
+    } else if large_portrait {
+        20
     } else {
         16
     };
-    let tab_bar_h = if landscape {
-        44
-    } else if tight {
-        54
+    let bottom_pad = if landscape {
+        14
+    } else if large_portrait {
+        24
     } else {
-        58
+        20
+    };
+    let tab_bar_h = if landscape { 80 } else { 96 };
+    let close_btn_w = if landscape { 88 } else { 100 };
+    let row_gap_px = if landscape {
+        14
+    } else if large_portrait {
+        22
+    } else {
+        18
     };
     let row_h = if landscape {
-        42
-    } else if tight {
-        50
+        // Reserve 44 ref px for the optional embedded-font hint in landscape.
+        let avail = (sheet_h_ref - top_pad - bottom_pad - tab_bar_h - 4 * row_gap_px - 44) / 4;
+        avail.clamp(72, 96)
+    } else if large_portrait {
+        106
     } else {
-        58
+        96
     };
-    let row_gap_px = if landscape {
-        6
-    } else if tight {
-        10
-    } else {
-        14
-    };
-    let stepper_value_w = if compact { 92 } else { 112 };
-    let col_gap = if compact { 16 } else { 28 };
+    let step_btn_w = if landscape { 80 } else { 96 };
+    let font_nav_w = if landscape { 80 } else { 92 };
+    let stepper_value_w = if compact { 96 } else { 104 };
+    let col_gap = if compact { 16 } else { 24 };
     let tab = active_tab();
 
-    let (tab_bar, collapse_btn) = build_tab_bar(t, st, tab, tab_bar_h);
+    let (tab_bar, collapse_btn) = build_tab_bar(t, st, tab, tab_bar_h, close_btn_w);
 
     let make_row_label = |t: &mut Tree, text: &str, width: i32| {
         let l = t.label(text, st.font_xs().gray(INK_2));
@@ -1621,7 +1647,7 @@ pub fn build_typeset_screen_for_size(
             let lbl = make_row_label(t, label, lw);
             let sp = t.spacer(1);
             let val_w = stepper_value_w.max(m.width(value, &st.font_xs().bold()) + 20);
-            let stp = minimal_stepper(t, st, value, down, up, val_w, row_h);
+            let stp = minimal_stepper(t, st, value, down, up, step_btn_w, val_w, row_h);
             t.add(Node::row(8).cross(Cross::Center).flex(1), [lbl, sp, stp])
         };
 
@@ -1645,6 +1671,7 @@ pub fn build_typeset_screen_for_size(
                 action::CJK_FONT_BASE,
                 action::PREV_CJK_PAGE,
                 action::NEXT_CJK_PAGE,
+                font_nav_w,
                 row_h,
             );
             let latin_row = compact_font_row(
@@ -1660,6 +1687,7 @@ pub fn build_typeset_screen_for_size(
                 action::LATIN_FONT_BASE,
                 action::PREV_LATIN_PAGE,
                 action::NEXT_LATIN_PAGE,
+                font_nav_w,
                 row_h,
             );
             let size_item = stepper_row_item(
@@ -1694,7 +1722,7 @@ pub fn build_typeset_screen_for_size(
                 action::EMBEDDED_FONTS_BASE + 1,
                 row_h,
             );
-            let add_font_h = if landscape { row_h } else { row_h.max(64) };
+            let add_font_h = if landscape { row_h } else { row_h.max(96) };
             let add_font_text = tr(Msg::ReaderFontAdd);
             let add_font_w = 160.max(m.width(add_font_text, &st.font_xs().bold()) + 32);
             let add_lbl = t.label(add_font_text, st.font_xs().bold().gray(INK));
@@ -1829,7 +1857,7 @@ pub fn build_typeset_screen_for_size(
             let row1 = t.add(Node::row(col_gap).cross(Cross::Center), [fine_col, bw_col]);
 
             let writing_text = tr(Msg::TypesetWritingMode);
-            let writing_lw = label_width(&mut m, writing_text, 88);
+            let writing_lw = label_width(&mut m, writing_text, 120);
             let writing_lbl = make_row_label(t, writing_text, writing_lw);
             let writing_names = [tr(Msg::TypesetHorizontal), tr(Msg::TypesetVertical)];
             let writing_seg = segmented_pills(
@@ -1841,13 +1869,13 @@ pub fn build_typeset_screen_for_size(
                 &[1, 1],
                 row_h,
             );
-            let writing_col = t.add(
-                Node::row(10).cross(Cross::Center).flex(1),
+            let row2 = t.add(
+                Node::row(12).cross(Cross::Center),
                 [writing_lbl, writing_seg],
             );
 
             let script_text = tr(Msg::TypesetScript);
-            let script_lw = label_width(&mut m, script_text, 88);
+            let script_lw = label_width(&mut m, script_text, 120);
             let script_lbl = make_row_label(t, script_text, script_lw);
             let script_names = [
                 tr(Msg::TypesetScriptSimplified),
@@ -1862,17 +1890,10 @@ pub fn build_typeset_screen_for_size(
                 &[1, 1],
                 row_h,
             );
-            let script_col = t.add(
-                Node::row(10).cross(Cross::Center).flex(1),
-                [script_lbl, script_seg],
-            );
-            let row2 = t.add(
-                Node::row(col_gap).cross(Cross::Center),
-                [writing_col, script_col],
-            );
+            let row3 = t.add(Node::row(12).cross(Cross::Center), [script_lbl, script_seg]);
 
             let orient_text = tr(Msg::DeviceSettingsHwOrientation);
-            let orient_lw = label_width(&mut m, orient_text, 108);
+            let orient_lw = label_width(&mut m, orient_text, 120);
             let orient_lbl = make_row_label(t, orient_text, orient_lw);
             let orient_names = if aristotle_i18n::language().starts_with("zh") {
                 ["竖 0°", "倒 180°", "横 90°", "横 270°"]
@@ -1889,8 +1910,8 @@ pub fn build_typeset_screen_for_size(
                 &[1, 1, 1, 1],
                 row_h,
             );
-            let row3 = t.add(Node::row(12).cross(Cross::Center), [orient_lbl, orient_seg]);
-            vec![row1, row2, row3]
+            let row4 = t.add(Node::row(12).cross(Cross::Center), [orient_lbl, orient_seg]);
+            vec![row1, row2, row3, row4]
         }
         _ => {
             // Tab 3: 辅助 (文字下划线样式/范围 + 添加字体入口)
@@ -1931,7 +1952,7 @@ pub fn build_typeset_screen_for_size(
             );
             let row2 = t.add(Node::row(12).cross(Cross::Center), [scope_lbl, scope_seg]);
 
-            let add_font_h = if landscape { row_h } else { row_h.max(64) };
+            let add_font_h = if landscape { row_h } else { row_h.max(96) };
             let add_font_text = tr(Msg::ReaderFontAdd);
             let add_lbl = t.label(add_font_text, st.font_xs().bold().gray(INK));
             let add_arrow = t.label("›", st.font_sm().bold().gray(INK_2));
@@ -1956,22 +1977,27 @@ pub fn build_typeset_screen_for_size(
         }
     };
 
-    let mut sheet_children = Vec::with_capacity(tab_rows.len() * 2 + 1);
+    let mut sheet_children = Vec::with_capacity(tab_rows.len() * 2 + 2);
     sheet_children.push(tab_bar);
     for row in tab_rows {
         sheet_children.push(t.gap(1, row_gap_px));
         sheet_children.push(row);
     }
-    let sheet_content = t.add(Node::column(0).cross(Cross::Stretch), sheet_children);
+    sheet_children.push(t.spacer(1));
+    let sheet_content = t.add(
+        Node::column(0).cross(Cross::Stretch).flex(1),
+        sheet_children,
+    );
     let sheet_pad = t.pad(
         Insets::new(top_pad, pad_x, bottom_pad, pad_x),
         sheet_content,
     );
-    let _ = max_sheet_h;
-    let sheet_node = t.add(
-        Node::column(0).bg(CARD).top_border(0, CARD, 32),
-        [sheet_pad],
+    let sheet_pad_wrap = t.add(Node::column(0).cross(Cross::Stretch).flex(1), [sheet_pad]);
+    let sheet_bg = t.add(
+        Node::column(0).bg(CARD).top_border(0, CARD, 32).flex(1),
+        [sheet_pad_wrap],
     );
+    let sheet_node = t.fixed_pixels(None, Some(sheet_h_dev), Some(sheet_bg));
 
     // Full screen layout: column of [top_bar, preview_area, sheet_node]
     let root = t.add(
@@ -2065,8 +2091,42 @@ fn build_fixed_typeset_screen(
     );
 
     // 3. Sheet header: "漫画与版式" + "收起".
+    let reference_height = (size.h as f32 * 300.0 / dpi).round() as i32;
+    let sheet_h_dev = unified_sheet_height(size.h);
+    let sheet_h_ref = (sheet_h_dev as f32 * 300.0 / dpi).round() as i32;
+    let landscape = size.w > size.h;
+    let large_portrait = !landscape && reference_height >= 1600;
+    let fixed_top_pad = if landscape {
+        12
+    } else if large_portrait {
+        18
+    } else {
+        12
+    };
+    let fixed_bottom_pad = if landscape {
+        14
+    } else if large_portrait {
+        22
+    } else {
+        14
+    };
+    let hb = if landscape { 72 } else { 88 };
+    let sheet_row_gap = if landscape { 14 } else { 20 };
+    let chip_h = if landscape {
+        let avail = (sheet_h_ref - fixed_top_pad - fixed_bottom_pad - hb - 5 * sheet_row_gap) / 5;
+        avail.clamp(60, 88)
+    } else if large_portrait {
+        96
+    } else {
+        88
+    };
+    let header_h = if compact_vert {
+        spec.font_header_h.min(34)
+    } else {
+        spec.font_header_h
+    };
+
     let collapse_text = tr(Msg::TypesetCollapse);
-    let hb = spec.header_button_h;
     let collapse_btn = chip_button(t, st, collapse_text, action::COLLAPSE, false, None, hb, 1);
     let collapse_w = 140.max((chip_widths(&mut m, collapse_text, false).1 * 6 + 4) / 5);
     let collapse_fixed = t.fixed(Some(collapse_w), Some(hb), Some(collapse_btn));
@@ -2077,22 +2137,6 @@ fn build_fixed_typeset_screen(
         Node::row(0).cross(Cross::Center),
         [sheet_title, header_spacer, collapse_fixed],
     );
-
-    let sheet_row_gap = if compact_vert {
-        spec.row_gap.min(10)
-    } else {
-        spec.row_gap + 2
-    };
-    let chip_h = if compact_vert {
-        spec.row_h.min(64)
-    } else {
-        spec.row_h.min(72)
-    };
-    let header_h = if compact_vert {
-        spec.font_header_h.min(34)
-    } else {
-        spec.font_header_h
-    };
 
     let make_label = |t: &mut Tree, text: &str, width: i32| {
         let l = t.label(text, st.font_xs());
@@ -2324,8 +2368,9 @@ fn build_fixed_typeset_screen(
     let g3 = t.gap(1, sheet_row_gap);
     let g4 = t.gap(1, sheet_row_gap);
     let g5 = t.gap(1, sheet_row_gap);
+    let tail_sp = t.spacer(1);
     let sheet_content = t.add(
-        Node::column(0).cross(Cross::Stretch),
+        Node::column(0).cross(Cross::Stretch).flex(1),
         [
             sheet_header_row,
             g1,
@@ -2338,16 +2383,19 @@ fn build_fixed_typeset_screen(
             toggle_row_2,
             g5,
             orient_row,
+            tail_sp,
         ],
     );
     let sheet_pad = t.pad(
-        Insets::new(spec.top_pad, pad_x, spec.bottom_pad, pad_x),
+        Insets::new(fixed_top_pad, pad_x, fixed_bottom_pad, pad_x),
         sheet_content,
     );
-    let sheet_node = t.add(
-        Node::column(0).bg(CARD).top_border(0, CARD, 32),
-        [sheet_pad],
+    let sheet_pad_wrap = t.add(Node::column(0).cross(Cross::Stretch).flex(1), [sheet_pad]);
+    let sheet_bg = t.add(
+        Node::column(0).bg(CARD).top_border(0, CARD, 32).flex(1),
+        [sheet_pad_wrap],
     );
+    let sheet_node = t.fixed_pixels(None, Some(sheet_h_dev), Some(sheet_bg));
 
     let root = t.add(
         Node::column(0).cross(Cross::Stretch).bg(PAPER),
@@ -2367,8 +2415,13 @@ fn build_fixed_typeset_screen(
 mod tests {
     use super::*;
 
+    static TEST_TAB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn add_font_is_a_visible_touch_target() {
+        let _guard = TEST_TAB_LOCK.lock().unwrap();
+        let prev = active_tab();
+        set_active_tab(0);
         for lang in ["en", "zh"] {
             aristotle_i18n::with_language(lang, || {
                 let mut tree = Tree::new();
@@ -2388,9 +2441,10 @@ mod tests {
                     .find(|&id| ui.tree.node(id).action == Some(action::ADD_FONT))
                     .unwrap();
                 let rect = ui.tree.rect(node);
-                assert!(rect.w >= 64 && rect.h >= 64 && ui.bounds().contains_rect(&rect));
+                assert!(rect.w >= 96 && rect.h >= 96 && ui.bounds().contains_rect(&rect));
             });
         }
+        set_active_tab(prev);
     }
 
     #[test]
@@ -2592,7 +2646,10 @@ mod tests {
 
         assert_eq!(top_rect.h, 96);
         assert!(preview_rect.h > 300);
-        assert!(sheet_rect.h > 0 && sheet_rect.h <= 1680 / 3);
+        assert_eq!(
+            sheet_rect.h,
+            unified_sheet_height(st.density.px(SCREEN_HEIGHT))
+        );
         assert_eq!(top_rect.h + preview_rect.h + sheet_rect.h, 1680);
     }
 
@@ -2648,6 +2705,7 @@ mod tests {
 
     #[test]
     fn test_tab_state_and_action_mapping() {
+        let _guard = TEST_TAB_LOCK.lock().unwrap();
         let prev = active_tab();
         set_active_tab(0);
         assert_eq!(active_tab(), 0);
@@ -2666,13 +2724,23 @@ mod tests {
     }
 
     #[test]
-    fn test_reflowable_sheet_height_within_one_third_screen() {
+    fn test_reflowable_and_fixed_sheet_height_unified_46_percent() {
+        let _guard = TEST_TAB_LOCK.lock().unwrap();
         let prev = active_tab();
-        let screens = [(1072_i32, 1448_i32, 300_u16), (1264, 1680, 300)];
+        let screens = [
+            (600_i32, 800_i32, 167_u16),
+            (1072_i32, 1448_i32, 300_u16),
+            (1264, 1680, 300),
+        ];
         let view = TypesetView::default();
+        let fixed_view = TypesetView {
+            fixed_layout: true,
+            ..TypesetView::default()
+        };
         for (w, h, dpi) in screens {
             let screen = crate::geom::Screen::new(w as u32, h as u32, dpi).unwrap();
             let st = Styles::new(FamilyId(0)).with_density(screen.density);
+            let expected_h = unified_sheet_height(h);
             for tab in 0..TAB_COUNT {
                 set_active_tab(tab);
                 let mut t = Tree::new();
@@ -2683,13 +2751,25 @@ mod tests {
                 let mut layout_text = crate::text::TextEngine::new(crate::text::Fonts::embedded());
                 t.layout(Rect::new(0, 0, w, h), &mut layout_text);
                 let sheet_rect = t.rect(t.node(root).children[2]);
-                assert!(
-                    sheet_rect.h > 0 && sheet_rect.h <= h / 3,
-                    "screen {w}x{h} tab {tab}: sheet height {} exceeds 1/3 ({})",
-                    sheet_rect.h,
-                    h / 3
+                assert_eq!(
+                    sheet_rect.h, expected_h,
+                    "screen {w}x{h}@{dpi} tab {tab}: sheet height {} != unified {}",
+                    sheet_rect.h, expected_h
                 );
             }
+            let mut t = Tree::new();
+            let mut text = crate::text::TextEngine::new(crate::text::Fonts::embedded());
+            let (root, _) =
+                build_typeset_screen_for_size(&mut t, &mut text, &st, &fixed_view, Size::new(w, h));
+            t.set_root(root);
+            let mut layout_text = crate::text::TextEngine::new(crate::text::Fonts::embedded());
+            t.layout(Rect::new(0, 0, w, h), &mut layout_text);
+            let sheet_rect = t.rect(t.node(root).children[2]);
+            assert_eq!(
+                sheet_rect.h, expected_h,
+                "screen {w}x{h}@{dpi} fixed: sheet height {} != unified {}",
+                sheet_rect.h, expected_h
+            );
         }
         set_active_tab(prev);
     }

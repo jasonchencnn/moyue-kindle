@@ -14,10 +14,15 @@
 #                              (tools/bundle-licenses.py)
 #   $OUT/SOURCE.txt            where the corresponding source is
 #
-# usage: tools/build-render.sh [device|host]
+# usage: tools/build-render.sh [device|host] [--no-tts|--tts]
 #
-#   device  armv7-unknown-linux-musleabihf, for the PW4 (default)
-#   host    x86_64-unknown-linux-musl, for preview PNGs on the PC
+#   device   armv7-unknown-linux-musleabihf, for the PW4 (default)
+#   host     x86_64-unknown-linux-musl, for preview PNGs on the PC
+#   --no-tts build without the Bluetooth AI audiobook (听书) Cargo feature
+#            (`tts` is on by default; MOYUE_TTS=0 or ENABLE_TTS=0 does the
+#            same), compiling out its runtime, network client calls and UI
+#            screens. Non-Bluetooth device packages use this build.
+#   --tts    build with the `tts` feature (the default)
 #
 # ENGINE=moyue-engine (default) uses the Rust book engine. Legacy builds
 # can explicitly select ENGINE=crengine or ENGINE=plato.
@@ -36,11 +41,30 @@ set -eu
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 . "$REPO/tools/env.sh"
-WHAT=${1:-device}
+# TTS defaults on so Bluetooth-capable device builds and host tests keep the
+# 听书 feature; MOYUE_TTS=0 / ENABLE_TTS=0 or --no-tts strips it.
+TTS=${MOYUE_TTS:-${ENABLE_TTS:-1}}
+WHAT=
+for arg in "$@"; do
+    case $arg in
+        device|host)
+            [ -z "$WHAT" ] || { echo "usage: $0 [device|host] [--no-tts|--tts]" >&2; exit 1; }
+            WHAT=$arg
+            ;;
+        --no-tts) TTS=0 ;;
+        --tts) TTS=1 ;;
+        *) echo "usage: $0 [device|host] [--no-tts|--tts]" >&2; exit 1 ;;
+    esac
+done
+WHAT=${WHAT:-device}
+case $TTS in
+    1|true|TRUE|yes|YES|on|ON) TTS=1 ;;
+    0|false|FALSE|no|NO|off|OFF) TTS=0 ;;
+    *) echo "MOYUE_TTS/ENABLE_TTS must be 1 or 0" >&2; exit 1 ;;
+esac
 case $WHAT in
     device) TARGET=armv7-unknown-linux-musleabihf PFX=arm DEFAULT_BUILD=main ;;
     host) TARGET=x86_64-unknown-linux-musl PFX=x86_64 DEFAULT_BUILD=host-x86_64 ;;
-    *) echo "usage: $0 [device|host]" >&2; exit 1 ;;
 esac
 ENGINE=${ENGINE:-moyue-engine}
 case $ENGINE in
@@ -155,13 +179,18 @@ case $APP_ENGINE in
     moyue-engine) APP_FEATURE_LIST="moyue-engine${APP_FEATURE_LIST:+,$APP_FEATURE_LIST}" ;;
 esac
 
-# cargo PACKAGES FEATURES: one build of the given packages with the given
-# features. The features are pkg/feature, one list for both crates.
+# cargo PACKAGES FEATURES [EXTRA_FLAGS]: one build of the given packages with
+# the given features. The features are pkg/feature, one list for both crates.
 cargo_build() {
     cargo_pkgs=$1
     cargo_feats=$2
+    cargo_extra=${3:-}
     set -- --config "$REPO/.cargo/config.toml" --release --target "$TARGET" \
         --manifest-path "$REPO/Cargo.toml" $cargo_pkgs
+    # shellcheck disable=SC2086 # cargo_extra is a single flag such as --no-default-features
+    if [ -n "$cargo_extra" ]; then
+        set -- "$@" $cargo_extra
+    fi
     if [ -n "$cargo_feats" ]; then
         set -- "$@" --features "$cargo_feats"
     fi
@@ -182,20 +211,31 @@ done
 app_feats=""
 for f in $(printf %s "$APP_FEATURE_LIST" | tr ',' ' '); do
     [ -n "$f" ] || continue
+    [ "$f" = tts ] && continue
     app_feats="${app_feats:+$app_feats,}aristotle/$f"
 done
+if [ "$TTS" = 1 ]; then
+    app_feats="${app_feats:+$app_feats,}aristotle/tts"
+    app_extra=""
+else
+    # The app's default feature is `tts`; turn defaults off for this package
+    # only so a no-TTS build really compiles the TTS modules out. The split
+    # build below keeps aristotle-render's own default `hal` feature intact.
+    app_extra=--no-default-features
+fi
 
 # The renderer and the app are built together when they use the same
-# engine. When they do not, they need two builds: cargo unifies a
-# package's features across the packages that depend on it, so one build
-# would give the app the renderer's crengine feature too.
-if [ "$ENGINE" = "$APP_ENGINE" ]; then
+# engine and the app keeps its default features. When they do not, they
+# need two builds: cargo unifies a package's features across the packages
+# that depend on it, so one build would give the app the renderer's crengine
+# feature too.
+if [ "$ENGINE" = "$APP_ENGINE" ] && [ "$TTS" = 1 ]; then
     both_feats=$render_feats
     [ -z "$app_feats" ] || both_feats="${both_feats:+$both_feats,}$app_feats"
     cargo_build "-p aristotle-render -p aristotle" "$both_feats"
 else
     cargo_build "-p aristotle-render" "$render_feats"
-    cargo_build "-p aristotle" "$app_feats"
+    cargo_build "-p aristotle" "$app_feats" "$app_extra"
 fi
 [ "$CARGO_CMD" = build ] || exit 0
 
@@ -219,6 +259,9 @@ rm -rf "$OUT/data"
 mkdir -p "$OUT/data/fonts" "$OUT/data/serif" "$OUT/data/css" "$OUT/data/hyphenation-patterns"
 cp "$CARGO_TARGET_DIR/$TARGET/release/aristotle-render" "$OUT/aristotle-render"
 cp "$CARGO_TARGET_DIR/$TARGET/release/aristotle" "$OUT/aristotle"
+# Record whether this app binary carries the `tts` feature so packaging can
+# verify that bundles for devices without Bluetooth were built without it.
+printf '%s\n' "$TTS" > "$OUT/TTS-ENABLED"
 
 # Fonts. With FONT_SUBSET=latin-greek, Literata (the body font) and Noto Sans
 # (CSS sans-serif) keep Latin with all its extensions, Greek with polytonic,
@@ -349,6 +392,12 @@ if [ -d "$ARISTOTLE_CACHE/dicts" ]; then
     cp -R "$ARISTOTLE_CACHE/dicts/." "$OUT/data/dicts/"
 fi
 
+# No static TTS assets ship with the device bundle today; keep it that way
+# if any TTS-named files are ever dropped into data/.
+if [ "$TTS" = 0 ]; then
+    find "$OUT/data" -depth -iname '*tts*' -exec rm -rf {} + 2>/dev/null || true
+fi
+
 # Licences. The patterns' authors and licences are in the headers of their
 # hyph-utf8 master files, at the commit kl-hyphenate's README names; the
 # bundle ships those files.
@@ -413,7 +462,7 @@ if [ "$WHAT" = device ]; then
     cp "$REPO/device/app/run-aristotle.sh" "$REPO/device/app/takeover.sh" "$REPO/device/app/open-kual.sh" \
         "$REPO/device/extension/guard.sh" "$OUT/"
     bundle_tar "$APP_BUNDLE.part" ./aristotle ./data ./run-aristotle.sh ./takeover.sh \
-        ./open-kual.sh ./guard.sh ./licenses ./SOURCE.txt ./RENDER-ENGINE
+        ./open-kual.sh ./guard.sh ./licenses ./SOURCE.txt ./RENDER-ENGINE ./TTS-ENABLED
     mv -f "$APP_BUNDLE.part" "$APP_BUNDLE"
     ls -l "$BUNDLE" "$APP_BUNDLE"
 fi

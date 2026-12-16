@@ -21,10 +21,11 @@ use crate::wake;
 /// The state the worker shares with the app.
 struct Shared {
     mode: AtomicU8,
+    paused: AtomicBool,
     stop: AtomicBool,
     /// When the last poll was made: the next one is an interval after it.
     last_poll: Mutex<Instant>,
-    /// Set to make the worker recompute its deadline (a mode change).
+    /// Set to make the worker recompute its deadline (a mode or pause change).
     notified: Mutex<bool>,
     condvar: Condvar,
 }
@@ -36,6 +37,12 @@ impl Shared {
 
     fn set_mode(&self, mode: UsbMode) {
         if self.mode.swap(code(mode), Ordering::AcqRel) != code(mode) {
+            self.nudge();
+        }
+    }
+
+    fn set_paused(&self, paused: bool) {
+        if self.paused.swap(paused, Ordering::AcqRel) != paused {
             self.nudge();
         }
     }
@@ -55,6 +62,13 @@ impl Shared {
                 return true;
             }
             *notified = false;
+            if self.paused.load(Ordering::Acquire) {
+                notified = self
+                    .condvar
+                    .wait(notified)
+                    .unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
             let last = *self.last_poll.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             let due = last + poll_interval(self.mode());
@@ -112,6 +126,7 @@ impl UsbWatch {
         let (tx, rx) = wake::channel();
         let shared = Arc::new(Shared {
             mode: AtomicU8::new(code(mode)),
+            paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             // Poll once at startup, then on the interval: the app already
             // queried volumd, and this repeats the check off the loop.
@@ -151,6 +166,12 @@ impl UsbWatch {
     /// Tell the watch which mode the app is in: the poll cadence follows.
     pub fn set_mode(&self, mode: UsbMode) {
         self.shared.set_mode(mode);
+    }
+
+    /// Pause periodic `volumd` polling while the device is asleep so the
+    /// thread blocks with zero wakeups until the device wakes.
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.set_paused(paused);
     }
 
     /// A poll that disagreed with the mode it was made in.
@@ -207,5 +228,28 @@ mod tests {
         let (mode, polled) = reported.expect("the watch reports the transition");
         assert_eq!(mode, UsbMode::Disconnected);
         assert_eq!(reconcile(mode, polled), Some(UsbEvent::DriveModeStarted));
+    }
+
+    #[test]
+    fn paused_watch_stops_polling_until_resumed() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_worker = calls.clone();
+        let watch = UsbWatch::with_poll(UsbMode::DriveMode, move || {
+            calls_worker.fetch_add(1, Ordering::SeqCst);
+            status(Some(1), Some(false))
+        });
+        watch.set_paused(true);
+        // Let any initial in-flight poll settle, then ensure no more polls happen while paused.
+        thread::sleep(Duration::from_millis(50));
+        let count_while_paused = calls.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(1200));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            count_while_paused,
+            "paused usb-watch must not poll while asleep"
+        );
+        watch.set_paused(false);
     }
 }
