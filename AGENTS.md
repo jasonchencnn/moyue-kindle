@@ -1,57 +1,50 @@
-# AGENTS.md — 墨阅 Kindle 原生客户端
+# AGENTS.md — 墨阅（Moyue）全端阅读器开发规范
 
-所有 AI 开发者（主力：`codex` / `agy`；辅助：`qodercli` / `dsh` / `mcode`）进入本仓库先读本文件，再读 `docs/PLAN.md` 的「当前节点」和自己的任务包 `docs/tasks/<任务号>.md`。流程与模型路由见 `docs/WORKFLOW.md`。
+所有人类开发者与 AI 助手（本地：`Antigravity` / `Codex` / `Claude Code`；云端：`Gemini App`）进入本仓库时，先读本文件，再按需查阅 [docs/ENGINEERING-SPEC.md](docs/ENGINEERING-SPEC.md)、[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/sync-contract.md](docs/sync-contract.md)。
 
-## 项目
-- 墨阅 = 开源全端阅读器。本仓库是 **越狱 Kindle 原生客户端**（Rust），以 Aristotle 为底座、crengine 排版、对接 Readest 同步（路线 C，ADR-011）；手机/桌面端在另一个仓库（墨阅，Readest fork）。
-- 许可证 AGPL-3.0-or-later。新增依赖必须与 AGPL 兼容（MIT/Apache/BSD/GPLv2+/GPLv3/AGPL 可以；GPLv2-only、专有不行）。
-- 同步数据格式必须与 Readest / KOReader 兼容，以 `docs/sync-contract.md` 为准。
+## 1. 仓库定位与单一真相源
+- **唯一主仓**：`https://github.com/jasonchencnn/moyue-kindle`（Public，分支 `main`），本地唯一编码工作目录为本仓库。**严禁**再回到旧的孤立本地目录编码或维护独立镜像仓。
+- **项目定位**：以 Rust 共享排版与同步内核为底座的全端开源阅读器，覆盖 **Kindle / Kobo 墨水屏原生端**、**Windows / macOS / Android 桌面与移动端（Flutter）** 及 **墨阅云 / 主题社区服务**。
+- **许可证**：AGPL-3.0-or-later。新增依赖必须与 AGPL 兼容（MIT / Apache-2.0 / BSD / GPLv2+ / GPLv3 / AGPL 可以；GPLv2-only、专有闭源不行）。
+- **同步协议**：以 [docs/sync-contract.md](docs/sync-contract.md) 为准，保持与 Readest / KOReader 兼容。
 
-## 结构
+## 2. 目录结构
 | 目录 | 内容 |
 |---|---|
-| `core/` | 平台无关：书籍哈希、数据模型、合并规则、书库与进度、（C3）Readest 同步客户端 |
-| `engine/` | 排版引擎 FFI：crengine-ng（EPUB/FB2/TXT），依赖 `platform` 的 `GrayBuffer` |
-| `platform/` | 只保留 `GrayBuffer` 等基础类型（ADR-011） |
-| `aristotle/` | Kindle 客户端底座：Aristotle 的 subtree 导入（HAL、UI、书库、app），内含 Plato 子模块；目录内沿用上游代码风格（ADR-012） |
-| `eink/`、`simulator/` | 旧路线占位，停止开发，待删除（ADR-011） |
-| `kual/` | 设备探测 KUAL 扩展 |
-| `docs/` | 方案、计划、决策、协议 |
+| `platform/`、`core/` | 平台无关 Rust 内核：帧缓冲抽象、`partialMD5`、LWW 合并、同步协议、书库与进度模型 |
+| `moyue-engine/`、`engine/` | `moyue-engine` 全端统一纯 Rust 排版引擎；`engine/` 为 `koreader/crengine` FFI 绑定 |
+| `aristotle/`、`kobo/`、`kual/` | Kindle / Kobo 墨水屏原生客户端（HAL、UI、书库、网络）、适配与 KUAL/NickelMenu 扩展；内含 `aristotle/third_party/plato` 子模块 |
+| `moyue-sdk/`、`moyue-sdk-ffi/` | 多端共享 Rust 业务 SDK（SQLite + 同步 + 配对）及 C ABI 动态库封装 |
+| `apps/moyue-app/` | Flutter 3.50.1 桌面端（Windows / macOS）与移动端（Android / iOS）客户端 |
+| `server/`、`web/`、`site/` | 公开后端（`moyue-cloud`、`theme-service`）、Web 下载与主题工坊（`web/`）、GitHub Pages（`site/`） |
+| `scripts/`、`.github/workflows/` | 跨平台构建/打包脚本与 GitHub Actions CI/CD（检查、Win/macOS/Android/E-Ink 打包） |
+| `test-books/`、`docs/` | 轻量自制测试 fixture、架构文档、工程规范与同步契约 |
 
-## 必须遵守
-1. **只做任务包里写明的事。** 发现需要超出范围的改动 → 停下，在任务里说明原因并标 blocked，不要自己扩张。
-2. 每次提交前必须通过：
-   ```
-   cargo fmt --all -- --check
-   cargo clippy --workspace --all-targets -- -D warnings
-   cargo test --workspace
-   ```
-   等价于运行 `scripts/check.sh`。
-3. `unsafe` 只允许出现在 FFI 模块，每处配 `// SAFETY:` 注释说明前提。
-4. 不提交注释掉的代码、调试打印、TODO 无主项（TODO 必须写任务号，如 `TODO(CORE-012)`）。
-5. 公共 API 写 `///` 文档注释；注释密度与周边代码一致，不写废话注释。
-6. 提交信息用 Conventional Commits：`feat(core): ...`、`fix(eink): ...`，subject 英文，body 可中文。
-7. **禁止 `git stash`**（并行 worktree 共享 stash），禁止 `git push`，禁止改写已有历史。
-8. 不要修改 `docs/PLAN.md` 的节点表和 `docs/DECISIONS.md`——这两份由 Leader 维护。过程记录写在 `docs/tasks/<任务号>/notes.md`。
-9. 协议相关改动：先确认 `docs/sync-contract.md` 已覆盖，否则标 blocked 请 Leader 更新契约。
-10. 不在仓库里放密钥、账号、设备序列号。
+## 3. 公开仓红线（必须遵守）
+1. **严格隔离敏感与非源码资产**：严禁向本仓提交 `cf-zlib-worker`、`moyue-source-gateway`、`zlib-portal*`、`docs/xhs/`、大批量任务截图与 agent 日志（`*.jsonl`、`*.err`）、商业计划书、预编译原生库（`*.so`/`*.dylib`/`*.dll`）及超过 5 MB 的二进制资产。
+2. **禁止泄露隐私与本机路径**：不在仓库中放密钥、Token、Cookie、私钥、设备序列号，也不在代码或测试中硬编码开发者本机绝对路径（统一使用 `std::env::temp_dir()`）。
+3. **子模块保持上游可拉取**：`aristotle/third_party/plato` 必须停留在公开上游存在的提交（当前 `6a4fc453`），禁止提交仅本地存在的 submodule commit。
 
-## 分层验收
-- Leader 在任务包预先定义 AC 编号、L0 命令、L1 清单和风险等级，执行方式见 `docs/WORKFLOW.md` 与本机 agent-team 技能。
-- 低风险任务可由 L0 + 独立 L1 自动登记验收完成。L0 失败直接退回；高风险、争议、无法验证或连续两轮返工失败升级 Codex。
-- 报告绑定源码内容及验收标准版本，改动后重新验收。数据、协议、安全、FFI、线程、OTA、HAL 及 UI 视觉按工作流升级，真机体验由 Human 验证。
-- 提交、合并、发布仍按用户授权执行。
+## 4. 严格编码与交付流程
+详细命令与 6 步闭环流程见 [docs/ENGINEERING-SPEC.md](docs/ENGINEERING-SPEC.md)，核心要求如下：
+1. **先同步再分支**：开工前 `git pull --ff-only origin main`；只改任务范围内的文件，不擅自扩张需求。
+2. **代码与跨平台质量**：
+   - `unsafe` 只允许出现在 FFI 边界，每处配 `// SAFETY:` 注释；公共 API 写 `///` 文档注释。
+   - 不提交注释掉的代码、调试打印或无主 TODO（TODO 须附任务号）。
+   - 新增或修改测试必须同时通过 **macOS** 与 **GitHub Ubuntu Linux CI**（无硬编码 macOS 字体或路径假设）。
+3. **本地门禁与云端 CI 强制对齐**：
+   - 提交前须按改动范围跑通本地检查（详细命令见 [docs/ENGINEERING-SPEC.md](docs/ENGINEERING-SPEC.md#step-4提交前本地门禁必过)）。注意 `moyue-sdk` 与 `moyue-sdk-ffi` 需加 `--no-default-features --features moyue-engine`。
+   - 推送后必须确认 GitHub Actions `CI Check`（`.github/workflows/ci-check.yml`）全部 4 个 Job 绿灯通过。
+4. **Git 纪律与多 AI 分工**：
+   - 提交信息用 Conventional Commits（subject 英文，body 可中文）。
+   - **禁止 `git stash`**，禁止未授权 `git push`，禁止改写已推送历史。
+   - 云端 **Gemini App** 负责架构讨论、代码走查与方案评审；本地 Agent 负责编码、本地验证与提交流程；全平台安装包由 `.github/workflows/build-*.yml` 云端生成；Kindle/Kobo 真机体验由 Human 最终验收。
 
-## 测试约定
-- 纯逻辑放 `core`，必须有单元测试。
-- UI/排版改动：在 `simulator` 用无头模式出图，与 `tests/golden/` 黄金图比对；黄金图更新必须在提交说明里写理由。
-- 真机测试由 Human 执行，你只需在任务结果里写清「真机需要验证什么」。
-
-## 交付格式（任务结束时的最终回复）
-```
+## 5. 交付格式（任务结束时的最终回复）
+```text
 完成：<一句话>
 改动文件：<列表>
-验证：<跑了哪些命令，结果>
+验证：<本地与 GitHub Actions CI 运行命令及结果>
 真机待验：<无 / 列表>
 遗留：<无 / 列表>
 ```

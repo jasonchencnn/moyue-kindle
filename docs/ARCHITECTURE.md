@@ -1,69 +1,79 @@
-# 架构
+# 墨阅（Moyue）技术架构
 
-墨阅 Kindle 是**越狱 Kindle 上的原生阅读器**：单个静态 ARM 可执行文件，直接使用 Kindle 的 Linux 内核、帧缓冲和输入设备；通过 KUAL 启动，运行期间接管原厂界面，退出后恢复。
+> 本文档概括仓库当前的 **全端技术体系**；研发流程与门禁规范见 [ENGINEERING-SPEC.md](ENGINEERING-SPEC.md)，同步协议细则见 [sync-contract.md](sync-contract.md) 与 [SYNC.md](SYNC.md)。
 
-## 分层
+---
 
+## 1. 整体技术体系全景
+
+墨阅采用 **Rust 单核驱动 + 多端表现层 + 云端自建服务 + GitHub Actions 自动化交付** 的 Monorepo 架构：
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│                       表现与交互层（按端独立体验）                      │
+├──────────────────────────────┬───────────────────────────────────────┤
+│ 墨水屏原生客户端              │ 桌面与移动端应用（Flutter 3.50.1）     │
+│ aristotle/ · kobo/ · kual/   │ apps/moyue-app/ (Win/macOS/Android)   │
+│  - 高对比无动画 E-Ink UI      │  - Desktop 书房工作台 / Mobile 单手阅读│
+│  - HAL (mxcfb / sunxi / Kobo)│  - 通过 dart:ffi 调用 moyue-sdk-ffi   │
+└──────────────┬───────────────┴───────────────────┬───────────────────┘
+               │                                   │
+               │                       ┌───────────▼───────────┐
+               │                       │ moyue-sdk/ + _ffi/    │
+               │                       │ SQLite(WAL) / C ABI   │
+               │                       └───────────┬───────────┘
+               └───────────────┬───────────────────┘
+                               ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│                       共享 Rust 内核与排版引擎                        │
+│  platform/ (GrayBuffer) · core/ (partialMD5 / LWW 合并 / 同步 / 书库) │
+│  moyue-engine/ (纯 Rust 中文精排引擎) · engine/ (koreader/crengine)   │
+└──────────────────────────────────────────────────────────────────────┘
+                               ▲
+                               │ HTTPS / REST (同步 · 配对 · 主题)
+┌──────────────────────────────┴───────────────────────────────────────┐
+│                        云服务与 Web 前端层                            │
+│  server/moyue-cloud/ (Rust Axum + SQLx) · server/theme-service/ (Node)│
+│  web/downloads/ (多端下载与适配门户) · web/theme-studio-v2/ · site/    │
+└──────────────────────────────────────────────────────────────────────┘
 ```
-┌─────────────────────────────────────────────────────────────┐
-│ KUAL 扩展 (kual/)                                            │
-│   探测机型/固件 → 启动守卫 → 启动/退出、看门狗                  │
-├─────────────────────────────────────────────────────────────┤
-│ aristotle/  Kindle 客户端本体（Aristotle 子树）                │
-│   ┌──────────────┐  ┌──────────────┐  ┌───────────────────┐  │
-│   │ HAL          │  │ UI           │  │ 网络 / 同步        │  │
-│   │ mxcfb 刷新    │  │ 首页/书库/    │  │ Readest API       │  │
-│   │ 输入/旋转     │  │ 阅读/设置/统计 │  │ Wi-Fi 传书        │  │
-│   └──────────────┘  └──────────────┘  └───────────────────┘  │
-│   书库索引 · 书籍解析 · 字体 · i18n · 休眠/前光                 │
-├─────────────────────────────────────────────────────────────┤
-│ engine/  crengine FFI（EPUB/TXT 排版）                        │
-│   koreader/crengine + shim.cpp + 3 个小补丁                  │
-├─────────────────────────────────────────────────────────────┤
-│ core/  平台无关：哈希、模型、合并规则、进度、统计、同步客户端     │
-├─────────────────────────────────────────────────────────────┤
-│ platform/  基础类型（灰度帧缓冲等）                            │
-└─────────────────────────────────────────────────────────────┘
-        ↓ 静态链接          ↓ 设备包
-   armv7 musl 可执行文件   aristotle/ + extensions/aristotle/
-```
 
-| 目录 | 职责 |
-| --- | --- |
-| `core/` | 与平台无关的纯 Rust 逻辑：书籍 `partialMD5` 哈希（与 KOReader/Readest 一致）、书籍/进度/笔记数据模型、字段级 LWW 合并与墓碑、书库索引、阅读统计、`core::sync`。可在任意平台上用 `cargo test` 覆盖。 |
-| `engine/` | `koreader/crengine` 的 Rust 绑定。`engine/fetch.sh` 拉取固定提交并打三个补丁（glyph cache 16 字节对齐修复 armv7 musl SIGBUS、JPEG 使用 IJG 色彩空间、回退字体可清空）。负责分页、渲染、XPointer、目录、词矩形、链接与脚注。 |
-| `platform/` | 只保留跨层基础类型，当前主要是 `GrayBuffer`（灰度帧缓冲）与刷新矩形。 |
-| `aristotle/` | Kindle 客户端本体（Aristotle 子树的修改版）：Zelda 平台 mxcfb 刷新、启动接管、触摸与旋转、UI 屏幕、书库、字体、i18n、网络策略、电源与休眠。 |
-| `kual/` | KUAL 扩展：机型/固件守卫、启动与退出、防砖看门狗。 |
-| `eink/`、`simulator/` | 早期路线的占位 crate，已停止开发，保留仅为 workspace 兼容，计划删除。 |
+### 各模块职责速查
+| 目录 | 定位与职责 |
+|---|---|
+| `core/` | 与平台无关的纯 Rust 逻辑：书籍 `partialMD5` 哈希（与 KOReader/Readest 一致）、书籍/进度/笔记数据模型、字段级 LWW 合并与墓碑、书库索引、`core::sync`。 |
+| `moyue-engine/` | 新一代纯 Rust 全端统一排版引擎，支持 EPUB / TXT / PDF / FB2 / CBZ、RGBA32 彩屏与 Gray8 墨水屏输出、中文标点挤压、竖排、繁简转换、词矩形与 XPointer 定位。 |
+| `engine/` | `koreader/crengine` 的 C++ FFI 绑定（供传统 crengine 路径与对照回归使用）。 |
+| `platform/` | 跨层基础类型（灰度帧缓冲 `GrayBuffer`、刷新矩形等）。 |
+| `aristotle/`、`kobo/`、`kual/` | Kindle（含 Zelda/Rex/Bellagio 等机型）与 Kobo（25 机型）原生阅读器本体、mxcfb/输入/旋转 HAL、KUAL/NickelMenu 启动器与适配中心。 |
+| `moyue-sdk/`、`moyue-sdk-ffi/` | 全端共享业务 SDK（SQLite 本地持久化、书库、同步、扫码配对）及 C ABI 动态库（`moyue_sdk_ffi.dll` / `libmoyue_sdk_ffi.dylib` / `libmoyue_sdk_ffi.so`）。 |
+| `apps/moyue-app/` | Flutter 3.50.1 统一桌面与移动应用，桌面端与移动端分别实现各自专属交互。 |
+| `server/moyue-cloud/` | 自建墨阅云后端（Axum + SQLite/PostgreSQL）：账号 JWT 认证、设备配对、增量同步与云书库存储。 |
+| `server/theme-service/`、`web/`、`site/` | DIY 主题社区服务（6 位作品码）、Web 下载/设备适配门户、Theme Studio v2 编辑器及 GitHub Pages 官网。 |
+| `.github/workflows/`、`scripts/` | 统一质量门禁（`ci-check.yml`）及 Windows / macOS / Android / Kindle+Kobo 全平台云端自动化构建流水线。 |
+| `eink/`、`simulator/` | 早期路线占位 crate，保留以维持根 workspace 兼容。 |
 
-## 一次开书的数据流
+---
 
-1. 书库索引给出文件路径；`aristotle-library` 解析元数据与封面。
-2. `engine` 让 crengine 加载 EPUB/TXT（先设视口与排版参数，再 `LoadDocument`，让缓存命中）。
-3. 排版在 worker 线程执行；改字号时先局部排当前分片（局部重排），空闲 2 秒后补完剩余章节。
-4. 渲染结果写入灰度帧缓冲，HAL 按区域和波形刷新（Oasis 2 全刷用 GC16，避免 GCK16 触发背光压暗）。
-5. 进度以 XPointer 写回索引；阅读统计与笔记按需落盘。
+## 2. 墨水屏端运行与排版数据流
 
-## 同步
+1. **书库与打开**：`aristotle-library` 扫描并解析书籍元数据与封面；支持 `moyue-engine`（默认）及 `koreader/crengine` 两种引擎路径。
+2. **后台排版与局部重排**：排版在 worker 线程执行；调整字号等排版参数时优先重排当前视野附近分片，其余章节在后台补全。
+3. **墨水屏刷新**：渲染结果写入帧缓冲，HAL 按区域和波形刷新（如 Oasis 2 全刷使用 `GC16`）。
+4. **进度与定位**：全端统一使用 XPointer 定位，彻底消除手机、桌面与墨水屏之间的跨端定位漂移。
 
-- **协议**：兼容 Readest `/api/sync`（configs + notes），账号体系与认证沿用 Readest，默认走官方认证中转 `auth-cf.readest.com`。
-- **进度**：存 XPointer（crengine 原生定位），与 KOReader 同源；Readest 使用 CFI，两端通过 Readest 的映射逻辑互通。
-- **合并**：标量字段与笔记按 `updatedAt` 做字段级 LWW，删除用墓碑；进度使用独立时间戳，避免整行覆盖。
-- **离线优先**：网络失败不影响阅读，恢复后增量推送；队列与自动重试见 `core::sync`。
-- 详细设计与限制见 [SYNC.md](SYNC.md)。
+---
 
-## 构建与发布
+## 3. 同步架构
 
-- 全静态链接：`armv7-unknown-linux-musleabihf`，用 Zig 做 C/C++ 交叉编译器（不依赖设备 glibc 版本）。
-- 设备包 = `aristotle/`（程序、字体、引擎库、许可证、`SOURCE.txt`）+ `extensions/aristotle/`（KUAL 启动器）。
-- 许可证：AGPL-3.0-or-later；发布二进制时同时提供源码包与第三方许可证，清单见 [THIRD_PARTY.md](../THIRD_PARTY.md)。
+- **协议兼容**：兼容 Readest `/api/sync`（`configs` + `notes`），同时支持自建 `server/moyue-cloud`（默认生产网关 `me.chen-cn.top`）与官方 Readest 通道。
+- **合并规则**：标量字段与笔记按 `updatedAt` 做字段级 LWW，删除使用墓碑；进度字段独立计时，避免整行覆盖。
+- **离线优先**：弱网或离线不影响本地阅读与划线，联网后增量推拉与自动重试。
 
-## 关键决策
+---
 
-见 [DECISIONS.md](DECISIONS.md)。其中影响最大的几条：
+## 4. 构建、分发与关键决策
 
-- 以 Aristotle 为底座、用 crengine 替换其引擎（ADR-011 / ADR-012）；
-- 引擎从 crengine-ng 换成 KOReader 的 `koreader/crengine`，启用局部重排（ADR-015）；
-- 设备产物使用全静态 musl，与固件浮点 ABI 无关（ADR-013）；
-- 登录与同步兼容 Readest，默认使用官方认证中转（ADR-014 / ADR-016）。
+- **墨水屏静态交叉编译**：使用 `armv7-unknown-linux-musleabihf` + Zig C/C++ 工具链全静态链接，不依赖 Kindle/Kobo 固件 glibc 版本（ADR-013）。
+- **多端 CI/CD 分发**：Windows x64、macOS arm64、Android arm64（NDK 28.2 + 16 KB ELF 页对齐）及 Kindle/Kobo 设备包均由 `.github/workflows/build-*.yml` 在 GitHub Actions 自动编译打包，并附带 `SHA256SUMS.txt` 与 AGPL-3.0 对应许可证清单（见 [THIRD_PARTY.md](../THIRD_PARTY.md)）。
+- **历史关键决策记录**：详见 [DECISIONS.md](DECISIONS.md)（ADR-011～ADR-017），多端演进补充设计见 [MOYUE-ENGINE-V2-ARCH.md](MOYUE-ENGINE-V2-ARCH.md) 与 [MOYUE-MULTIPLATFORM-ARCH.md](MOYUE-MULTIPLATFORM-ARCH.md)。
