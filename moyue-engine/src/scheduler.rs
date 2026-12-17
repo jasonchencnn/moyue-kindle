@@ -124,9 +124,9 @@ impl Pagination {
         let mut current = self.current.lock().expect("chapter retention");
         let start = current.saturating_sub(NEIGHBOR_RADIUS);
         let end = (*current + NEIGHBOR_RADIUS).min(self.slots.len() - 1);
-        for chapter in start..=end {
+        for (chapter, slot) in self.slots.iter().enumerate().take(end + 1).skip(start) {
             if chapter.abs_diff(index) > NEIGHBOR_RADIUS {
-                self.slots[chapter].write().expect("chapter state").layout = None;
+                slot.write().expect("chapter state").layout = None;
             }
         }
         *current = index;
