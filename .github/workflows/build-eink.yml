@@ -34,8 +34,6 @@ jobs:
   build-eink:
     name: Build Kindle & Kobo ARM Packages
     runs-on: ubuntu-latest
-    env:
-      ARISTOTLE_CACHE: ${{ runner.temp }}/aristotle-cache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -59,6 +57,7 @@ jobs:
           out_dir="${{ runner.temp }}/moyue-eink-dist"
           mkdir -p "$out_dir/kindle" "$out_dir/kobo"
           {
+            echo "ARISTOTLE_CACHE=${{ runner.temp }}/aristotle-cache"
             echo "EINK_TTS_FLAG=$tts_flag"
             echo "EINK_PRODUCT=$product"
             echo "EINK_KOBO_MODEL=$kobo_model"

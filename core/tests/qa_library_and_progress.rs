@@ -140,7 +140,7 @@ fn defect_title_of_returns_empty_string_for_non_utf8_path() {
             !books[0].title.is_empty(),
             "title_of() must not return an empty string for non-UTF-8 names"
         );
-        assert_eq!(books[0].title, gbk_filename.to_string_lossy());
+        assert_eq!(books[0].title, path.file_stem().unwrap().to_string_lossy());
     }
 }
 

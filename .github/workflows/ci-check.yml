@@ -24,6 +24,11 @@ jobs:
         with:
           submodules: true
 
+      - name: Install Linux CJK fonts for rendering tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -79,6 +84,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Linux CJK fonts for rendering tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -155,6 +165,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Install Lua for offline device-center tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lua5.4
+          lua -v
 
       - name: Check and test theme-service
         working-directory: server/theme-service
