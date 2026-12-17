@@ -1,0 +1,123 @@
+{
+  "schema": 1,
+  "updated_at": "2026-11-15T06:19:04.956825Z",
+  "packages": [
+    {
+      "id": "ko2-0.3.1",
+      "model": "ko2",
+      "label": "Kindle Oasis 2",
+      "device_codes": [
+        "0LM",
+        "0LN",
+        "0LP",
+        "0LQ",
+        "0P1",
+        "0P2",
+        "0P6",
+        "0P7",
+        "0P8",
+        "0S1",
+        "0S2",
+        "0S3",
+        "0S4",
+        "0S7",
+        "0SA"
+      ],
+      "firmware_exact": [],
+      "firmware_prefixes": [
+        "5.16"
+      ],
+      "version": "0.3.1",
+      "build": "ko2-20261115-2-layout-transition",
+      "status": "preview",
+      "url": "https://me.chen-cn.top/moyue/downloads/moyue-ko2-0.3.1-build20261115-2.tar.gz",
+      "sha256": "0352d54de4386465bcf70f0de8383f1792372394117a5825655cd0a68d3f8746",
+      "source_url": "https://me.chen-cn.top/moyue/downloads/moyue-0.3.1-build20261115-2-source.tar.gz",
+      "bytes": 13597602,
+      "note": "包含页面布局与启退过渡页修复，重新构建，真机体验待验收。",
+      "date": "2026-11-15"
+    },
+    {
+      "id": "pw4-5.18.1.1.1-0.3.1",
+      "model": "pw4",
+      "label": "Kindle Paperwhite 4",
+      "device_codes": [
+        "0PP",
+        "0T1",
+        "0T2",
+        "0T3",
+        "0T4",
+        "0T5",
+        "0T6",
+        "0T7",
+        "0TJ",
+        "0TK",
+        "0TL",
+        "0TM",
+        "0TN",
+        "102",
+        "103",
+        "16Q",
+        "16R",
+        "16S",
+        "16T",
+        "16U",
+        "16V"
+      ],
+      "firmware_exact": [
+        "5.18.1.1.1"
+      ],
+      "firmware_prefixes": [],
+      "version": "0.3.1",
+      "build": "pw4-20261115-2-layout-transition",
+      "status": "trial",
+      "url": "https://me.chen-cn.top/moyue/downloads/moyue-pw4-0.3.1-build20261115-2.tar.gz",
+      "sha256": "93310d4f14f85f5ca8c4ad8260d92425de3641f3c0bbc04ec48c89f485b1c09a",
+      "source_url": "https://me.chen-cn.top/moyue/downloads/moyue-0.3.1-build20261115-2-source.tar.gz",
+      "bytes": 13597629,
+      "note": "包含页面布局与启退过渡页修复，重新构建，真机体验待验收。",
+      "date": "2026-11-15"
+    },
+    {
+      "id": "pw4-5.13-0.3.1",
+      "model": "pw4",
+      "label": "Kindle Paperwhite 4",
+      "device_codes": [
+        "0PP",
+        "0T1",
+        "0T2",
+        "0T3",
+        "0T4",
+        "0T5",
+        "0T6",
+        "0T7",
+        "0TJ",
+        "0TK",
+        "0TL",
+        "0TM",
+        "0TN",
+        "102",
+        "103",
+        "16Q",
+        "16R",
+        "16S",
+        "16T",
+        "16U",
+        "16V"
+      ],
+      "firmware_exact": [],
+      "firmware_prefixes": [
+        "5.13"
+      ],
+      "version": "0.3.1",
+      "build": "pw4-0.3.1-candidate",
+      "status": "trial",
+      "url": "https://me.chen-cn.top/moyue/ota/ko2/moyue-preview-0.3.1.zip",
+      "sha256": "f5e421b7efd503cc725e147fa3165b3a8b6a47679ad6e3b887b3dcd1f8199a7d",
+      "source_url": "https://me.chen-cn.top/moyue/ota/ko2/moyue-preview-0.3.1-source.tar.gz",
+      "bytes": 14164636,
+      "note": "包内保留该固件的启动支持，本版 PW4 阅读体验待真机验收。",
+      "date": "2026-11-15"
+    }
+  ]
+}

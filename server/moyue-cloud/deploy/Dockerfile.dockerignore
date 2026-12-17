@@ -1,0 +1,15 @@
+# Dockerfile-specific ignore file (BuildKit).
+# 路径相对于构建上下文 server/moyue-cloud/，不是本文件所在目录。
+# 配合 `docker build -f deploy/Dockerfile .` / compose 使用，避免把本机
+# 1GB+ 的 target/ 和备份数据送进 daemon。
+
+target/
+tests/
+objects/
+.env
+*.db
+*.db-shm
+*.db-wal
+deploy/.env
+deploy/data/
+deploy/backups/

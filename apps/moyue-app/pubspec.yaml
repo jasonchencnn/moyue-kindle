@@ -1,0 +1,25 @@
+name: moyue_app
+description: 墨阅的多端阅读客户端。
+version: 0.1.0+1
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  ffi: ^2.1.4
+  flutter:
+    sdk: flutter
+  material_ui: ^1.11.1
+  file_selector: ^1.1.0
+  path_provider: ^2.1.5
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/covers/

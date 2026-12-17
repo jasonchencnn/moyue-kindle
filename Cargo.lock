@@ -270,6 +270,7 @@ dependencies = [
  "cmake",
  "inkread-platform",
  "png",
+ "serde",
  "thiserror",
 ]
 

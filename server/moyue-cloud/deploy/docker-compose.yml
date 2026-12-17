@@ -1,0 +1,61 @@
+# 墨阅云 Docker Compose 部署（SQLite + 本地对象存储）
+#
+# 用法：
+#   cd server/moyue-cloud/deploy
+#   cp .env.example .env && chmod 600 .env
+#   # 编辑 .env：填 MOYUE_JWT_SECRET / MOYUE_STORAGE_SECRET / MOYUE_PUBLIC_ORIGIN
+#   docker compose up -d --build
+#
+# 后端只发布到宿主机回环 127.0.0.1:8080，由 nginx / Caddy 反代对外。
+# 数据卷：moyue-db（SQLite）与 moyue-objects（上传对象），删除前务必确认已备份。
+
+name: moyue-cloud
+
+services:
+  moyue-cloud:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: moyue-cloud:0.1.0
+    container_name: moyue-cloud
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file:
+      - .env
+    environment:
+      # 容器内必须监听 0.0.0.0，端口映射仍只绑定宿主机回环。
+      MOYUE_BIND: "0.0.0.0:8080"
+      # 覆盖 .env.example 中面向原生 systemd 的路径。
+      DATABASE_URL: "sqlite:///data/db/moyue-cloud.db?mode=rwc"
+      MOYUE_OBJECT_ROOT: "/data/objects"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - moyue-db:/data/db
+      - moyue-objects:/data/objects
+      # SQLite 热备份输出目录（宿主机路径可随时取走）。
+      # 首次启动前须让 uid 10001 可写：见 DEPLOY.md 的 install/chown 步骤。
+      - ./backups:/backup
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 512
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  moyue-db:
+  moyue-objects:

@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "updated_at": "2026-11-20",
+  "install_hint": "解压后将 .ttf / .otf 文件复制到 Kindle 根目录的 fonts/（/mnt/us/fonts/）或 Kobo 根目录的 fonts/（/mnt/onboard/fonts/），在阅读页点击「Aa 排版」即可切换。",
+  "fonts": [
+    {
+      "id": "lxgw-wenkai-lite",
+      "name": "霞鹜文楷 Lite",
+      "en_name": "LXGW WenKai Lite",
+      "version": "v1.530",
+      "style": "现代楷书",
+      "recommend": "小说、散文、随笔（墨水屏最受欢迎，Lite 版体积减半、翻页更快）",
+      "weights": "Regular + Medium",
+      "license": "SIL OFL-1.1",
+      "bytes": 16516605,
+      "sha256": "43473fce8fdb08be59afc082b5fdc1f050bff417321e44ef8f7c4b77b3fafc11",
+      "url": "https://me.chen-cn.top/moyue/downloads/fonts/moyue-font-lxgw-wenkai-lite-v1.530.zip",
+      "files": [
+        "LXGWWenKaiLite-Regular.ttf",
+        "LXGWWenKaiLite-Medium.ttf"
+      ]
+    },
+    {
+      "id": "source-han-serif-cn",
+      "name": "思源宋体 CN",
+      "en_name": "Source Han Serif CN",
+      "version": "2.003R",
+      "style": "印刷宋体",
+      "recommend": "长篇小说、经典文学、人文社科（出版级横细竖粗，搭配「精排」清晰耐看）",
+      "weights": "Regular + Bold",
+      "license": "SIL OFL-1.1",
+      "bytes": 20271461,
+      "sha256": "3741b90e177253fceeeb4000707a5b5495a1cf71f393e3b40d37f517461e92bd",
+      "url": "https://me.chen-cn.top/moyue/downloads/fonts/moyue-font-source-han-serif-cn-2.003R.zip",
+      "files": [
+        "SourceHanSerifCN-Regular.otf",
+        "SourceHanSerifCN-Bold.otf"
+      ]
+    },
+    {
+      "id": "source-han-sans-cn",
+      "name": "思源黑体 CN",
+      "en_name": "Source Han Sans CN",
+      "version": "2.005R",
+      "style": "现代黑体",
+      "recommend": "技术书籍、商业财经、小字号阅读（无衬线高对比度，低分辨率墨水屏也锐利）",
+      "weights": "Regular + Bold",
+      "license": "SIL OFL-1.1",
+      "bytes": 14841117,
+      "sha256": "ee2694ff511686935c29d8656ce4d6a8c3a4bb78dcc3eb77a63cfa602e8184ba",
+      "url": "https://me.chen-cn.top/moyue/downloads/fonts/moyue-font-source-han-sans-cn-2.005R.zip",
+      "files": [
+        "SourceHanSansCN-Regular.otf",
+        "SourceHanSansCN-Bold.otf"
+      ]
+    },
+    {
+      "id": "zhuque-fangsong",
+      "name": "朱雀仿宋",
+      "en_name": "Zhuque Fangsong",
+      "version": "v0.212",
+      "style": "古典仿宋",
+      "recommend": "古籍、诗词、传统文学（专为中文古籍设计，搭配墨阅「竖排」韵味十足）",
+      "weights": "Regular",
+      "license": "SIL OFL-1.1",
+      "bytes": 5965752,
+      "sha256": "caa170154f81677016f0b20ae01d626862e83b0997d2a01a706ce980620ae45e",
+      "url": "https://me.chen-cn.top/moyue/downloads/fonts/moyue-font-zhuque-fangsong-v0.212.zip",
+      "files": [
+        "ZhuqueFangsong-Regular.ttf"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>山月钟 · 墨阅主题工作室</title>
+<link rel="stylesheet" href="style.css"><link rel="stylesheet" href="demo.css">
+<header><strong>墨阅</strong><span>主题工作室</span></header>
+<main class="spread">
+  <section class="intro">
+    <h1>山月钟</h1>
+    <p>十二枚时标、两根指针和一笔签名，都可以在画板上单独修改。点一下表盘下方的签名，试试它的阅读动作。</p>
+    <a class="primary" href="http://127.0.0.1:8773/">进入主题编辑器 ↗</a>
+    <details><summary>如何修改与预览</summary>
+      <ol><li>进入主题编辑器，在图层里选中指针，双击进入路径编辑。</li><li>用钢笔绘制或粘贴 SVG。点「功能绑定与预览」给图层指定数据与动作。</li><li>选择画板后可预览并导出主题。编辑草稿保存在当前浏览器。</li></ol>
+      <label>可粘贴到画板的异形 SVG<textarea readonly rows="3" onclick="this.select()">&lt;svg xmlns="http://www.w3.org/2000/svg" width="80" height="60" viewBox="0 0 80 60"&gt;&lt;path d="M2 55 Q10 5 25 24 T55 18 L78 2 70 38 42 29 19 57Z" fill="#343b34"/&gt;&lt;/svg&gt;</textarea></label>
+    </details>
+    <label class="open-file">打开我的主题 JSON<input id="file" type="file" accept=".json"></label>
+    <p role="status" id="status"></p>
+  </section>
+  <section class="preview" aria-label="可交互的主题预览"><div id="stage"></div></section>
+</main>
+<script src="preview.js"></script>
+<script>
+const stage = document.getElementById('stage');
+const statusLine = document.getElementById('status');
+let loadedFile = false;
+fetch('example.json').then(r => r.json()).then(theme => {
+  if (!loadedFile) renderTheme(stage, theme);
+}).catch(() => { if (!loadedFile) statusLine.textContent = '示例读取失败，可打开本地主题 JSON。'; });
+document.getElementById('file').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    if (file.size > 16000000) throw Error('主题超过 16 MB。');
+    const theme = JSON.parse(await file.text());
+    renderTheme(stage, theme);
+    loadedFile = true;
+    statusLine.textContent = '已打开 ' + theme.name;
+  } catch (err) { statusLine.textContent = err.message; }
+};
+</script></html>

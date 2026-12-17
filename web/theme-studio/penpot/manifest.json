@@ -1,0 +1,12 @@
+{
+  "name": "墨阅主题绑定",
+  "description": "把 Penpot 图层绑定到墨阅时钟与阅读动作，导出可预览的画板。",
+  "code": "plugin.js",
+  "permissions": [
+    "content:read",
+    "content:write",
+    "allow:downloads"
+  ],
+  "version": 2,
+  "icon": "icon.svg"
+}

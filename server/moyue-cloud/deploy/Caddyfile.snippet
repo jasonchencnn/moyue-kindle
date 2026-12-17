@@ -1,0 +1,31 @@
+# 墨阅云 Caddy 反向代理片段
+#
+# 用法：将下面的 handle 粘贴到现有站点块中，放在兜底 file_server 之前。
+#
+# 标准 Caddy 不含 HTTP 限流模块。生产环境在前置网关配置以下两条独立规则，
+# 或使用带限流模块的 Caddy，在对应 handle 内、reverse_proxy 前应用规则。
+# 按可信的客户端 IP 计数，超限返回 HTTP 429：
+#   /auth/v1/*          每 IP 10 请求/秒，突发 20
+#   /api/device/pair/*  每 IP 20 请求/秒，突发 40
+# 经前置网关限流时，限制回源访问，避免客户端绕过网关。
+#
+# Caddy 的 handle 按路径特异性匹配，/api/* 不会截走 /moyue/ota/*。
+# Caddy 默认不限制请求体大小，因此 200 MiB EPUB 可直接通过；如需硬限，
+# 可在 Caddy v2.10+ 的 handle 内加实验性 request_body { max_size 209715200 }。
+
+# 供外部探活与 smoke-test.sh 使用；如果站点已有 /health，可删掉本块。
+handle /health {
+    reverse_proxy 127.0.0.1:8080
+}
+
+handle /auth/v1/* {
+    reverse_proxy 127.0.0.1:8080
+}
+
+handle /api/device/pair/* {
+    reverse_proxy 127.0.0.1:8080
+}
+
+handle /api/* {
+    reverse_proxy 127.0.0.1:8080
+}

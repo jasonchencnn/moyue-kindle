@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <radialGradient id="paper" cx="46%" cy="38%" r="68%">
+      <stop offset="0%" stop-color="#FAF7F0"/>
+      <stop offset="68%" stop-color="#F4EFE3"/>
+      <stop offset="100%" stop-color="#E7DFCE"/>
+    </radialGradient>
+    <linearGradient id="ink" x1="18%" y1="15%" x2="85%" y2="88%">
+      <stop offset="0%" stop-color="#222222"/>
+      <stop offset="100%" stop-color="#111111"/>
+    </linearGradient>
+    <linearGradient id="seal" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E3542D"/>
+      <stop offset="100%" stop-color="#C83E1B"/>
+    </linearGradient>
+    <filter id="drop" x="-12%" y="-10%" width="124%" height="126%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#1A150E" flood-opacity="0.22"/>
+    </filter>
+    <clipPath id="squircle">
+      <rect x="100" y="100" width="824" height="824" rx="185" ry="185"/>
+    </clipPath>
+  </defs>
+
+  <!-- macOS HIG Rounded AppIcon Plate -->
+  <rect x="100" y="100" width="824" height="824" rx="185" ry="185" fill="url(#paper)" filter="url(#drop)"/>
+  <g clip-path="url(#squircle)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#paper)"/>
+    <!-- Inner subtle top highlight & border -->
+    <rect x="103" y="103" width="818" height="818" rx="182" ry="182" fill="none" stroke="#FFFFFF" stroke-opacity="0.7" stroke-width="5"/>
+    <rect x="101" y="101" width="822" height="822" rx="184" ry="184" fill="none" stroke="#171717" stroke-opacity="0.10" stroke-width="3"/>
+
+    <!-- Emblem scaled cleanly inside macOS plate -->
+    <g transform="translate(100, 100) scale(0.8047)">
+      <path d="M 526 174
+               C 316 176, 174 332, 174 522
+               C 174 714, 326 848, 520 848
+               C 644 848, 742 798, 804 718
+               C 726 774, 628 804, 528 796
+               C 368 784, 258 666, 258 512
+               C 258 354, 372 224, 526 174 Z"
+            fill="url(#ink)"/>
+      <path d="M 332 326
+               C 396 344, 456 376, 496 420
+               L 496 672
+               C 448 632, 390 606, 320 594
+               C 302 510, 306 414, 332 326 Z"
+            fill="url(#ink)"/>
+      <path d="M 528 420
+               C 584 360, 668 318, 774 304
+               L 774 584
+               C 672 596, 590 628, 528 672 Z"
+            fill="url(#ink)"/>
+      <path d="M 812 346 L 812 622 C 708 632, 616 664, 542 720"
+            fill="none" stroke="url(#ink)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M 340 634 C 398 652, 448 678, 488 716"
+            fill="none" stroke="url(#ink)" stroke-width="22" stroke-linecap="round"/>
+
+      <g transform="translate(744, 744)">
+        <rect x="0" y="0" width="104" height="104" rx="18" fill="url(#seal)"/>
+        <rect x="11" y="11" width="82" height="82" rx="11" fill="none" stroke="#FAF7F0" stroke-opacity="0.9" stroke-width="5"/>
+        <rect x="28" y="25" width="48" height="26" rx="3" fill="none" stroke="#FAF7F0" stroke-width="5.5"/>
+        <line x1="52" y1="25" x2="52" y2="79" stroke="#FAF7F0" stroke-width="5.5" stroke-linecap="round"/>
+        <line x1="27" y1="62" x2="77" y2="62" stroke="#FAF7F0" stroke-width="5.5" stroke-linecap="round"/>
+        <line x1="31" y1="77" x2="73" y2="77" stroke="#FAF7F0" stroke-width="6" stroke-linecap="round"/>
+      </g>
+    </g>
+  </g>
+</svg>

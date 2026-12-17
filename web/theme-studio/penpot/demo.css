@@ -1,0 +1,14 @@
+:root{color:#292d2b;background:#f2f1eb;font-family:system-ui,sans-serif}
+header{display:flex;gap:16px;align-items:baseline;padding:22px clamp(24px,6vw,100px);border-bottom:1px solid #cecec6}
+header strong,.intro h1{font-family:"Songti SC","STSong",serif}
+header strong{font-size:26px}header span{font-size:13px;color:#5e635c}
+.spread{max-width:1080px;min-height:75vh;display:grid;grid-template-columns:1fr 1fr;gap:clamp(40px,8vw,128px);align-items:center;padding:54px 32px}
+.intro h1{font-size:clamp(48px,6vw,86px);letter-spacing:.08em;font-weight:500;margin:0 0 20px}
+.intro>p{max-width:32ch;color:#545950;font-size:16px;line-height:1.95}
+.primary{display:inline-block;border-radius:5px;background:#2e4139;color:white;padding:12px 21px;text-decoration:none;margin:13px 0 22px}
+details{border-top:1px solid #cecec6;padding-top:15px;line-height:1.8}summary{cursor:pointer}ol{padding-left:20px}li{margin-bottom:8px}
+.open-file{margin-top:18px;font-size:13px;color:#525950}.open-file input{background:transparent}
+#status:empty{display:none}.preview{padding:clamp(14px,2vw,25px);background:#555a54;border-radius:22px;box-shadow:0 14px 34px #30393022}
+#stage{aspect-ratio:360/460;background:#faf9f4;overflow:hidden}.board{margin:0;outline:0}#stage>h2,#stage>p,#stage>button{margin:24px}.layer button:hover,.layer button:focus-visible{opacity:1;color:transparent;background:transparent;border:1px dashed #888}
+@media(max-width:720px){.spread{grid-template-columns:1fr;padding:22px;gap:24px}.preview{width:min(100%,350px);margin:auto;grid-row:1}.intro h1{font-size:40px}.intro>p{max-width:none}}
+details label{margin:12px 0}details textarea{font:12px/1.5 ui-monospace,monospace;padding:8px;border:1px solid #c9c6d0;border-radius:5px;resize:vertical}

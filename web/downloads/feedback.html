@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="向墨阅开发者提交 Kindle 试装反馈。链接中的专用令牌只用于本次反馈，提交前会从地址栏清除。">
+<title>试用反馈 - 墨阅 Kindle</title>
+<link rel="stylesheet" href="./style.css">
+<script src="./feedback.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#feedback-form">跳到反馈表单</a>
+<header class="header wrap">
+ <a class="brand" href="./" aria-label="墨阅设备列表"><span class="brand-mark" aria-hidden="true">墨</span><span>墨阅 <small>Kindle</small></span></a>
+ <nav aria-label="页面导航"><a href="./">设备列表</a><a href="feedback.html" aria-current="page">反馈</a></nav>
+</header>
+<main class="wrap feedback-main">
+ <section class="intro feedback-intro" aria-labelledby="feedback-title">
+  <h1 id="feedback-title">试用反馈</h1>
+  <p>选择问题分类，补充设备上的实际表现。</p>
+ </section>
+
+ <noscript><p class="error">请启用 JavaScript 提交反馈。</p></noscript>
+ <p id="feedback-error" class="form-error feedback-error" role="alert" aria-live="assertive" tabindex="-1" hidden></p>
+
+ <form id="feedback-form" class="feedback-form" novalidate autocomplete="off">
+  <fieldset id="feedback-categories" class="feedback-categories" tabindex="-1">
+   <legend>问题分类</legend>
+   <div class="category-grid">
+    <label class="category-option" for="category-white-screen">
+     <input type="radio" id="category-white-screen" name="category" value="white_screen" required>
+     <span>白屏</span>
+    </label>
+    <label class="category-option" for="category-touch">
+     <input type="radio" id="category-touch" name="category" value="touch" required>
+     <span>触摸</span>
+    </label>
+    <label class="category-option" for="category-layout">
+     <input type="radio" id="category-layout" name="category" value="layout" required>
+     <span>布局</span>
+    </label>
+    <label class="category-option" for="category-launch">
+     <input type="radio" id="category-launch" name="category" value="launch" required>
+     <span>无法启动</span>
+    </label>
+    <label class="category-option" for="category-other">
+     <input type="radio" id="category-other" name="category" value="other" required>
+     <span>其他</span>
+    </label>
+    <label class="category-option" for="category-works">
+     <input type="radio" id="category-works" name="category" value="works" required>
+     <span>正常</span>
+    </label>
+   </div>
+  </fieldset>
+
+  <div class="form-field">
+   <label for="feedback-message" class="form-label">问题描述（选填）</label>
+   <textarea id="feedback-message" name="message" rows="7" maxlength="2000" aria-describedby="feedback-message-hint feedback-count" placeholder="例如：打开书后翻两页白屏，按电源键休眠再唤醒恢复；Oasis 2，5.16.2.1.1。"></textarea>
+   <p id="feedback-message-hint" class="field-hint">最多 2000 字。请勿填写账号、序列号或密钥。</p>
+   <p id="feedback-count" class="field-hint feedback-count" aria-live="polite">0 / 2000</p>
+  </div>
+
+  <div class="form-actions">
+   <button type="submit" id="feedback-submit" class="button">提交反馈</button>
+  </div>
+ </form>
+
+ <p id="feedback-status" class="feedback-status" role="status" aria-live="polite" hidden></p>
+
+ <section id="feedback-receipt-box" class="feedback-receipt" aria-labelledby="feedback-receipt-heading" hidden>
+  <h2 id="feedback-receipt-heading" tabindex="-1">反馈已提交</h2>
+  <p>请保留回执编号，开发者可用它查找这次反馈。</p>
+  <p class="receipt-line">回执编号：<code id="feedback-receipt"></code></p>
+  <p><a class="button secondary" href="./">返回设备列表</a></p>
+ </section>
+
+ <details class="feedback-help">
+  <summary>反馈会发送到哪里？</summary>
+  <p>反馈发送到墨阅自建的 <code>/moyue/device/feedback</code> 接口，不使用第三方表单或二维码服务。页面从链接的 # 片段读取专用令牌，随后立即用 history.replaceState 清除，令牌只保存在当前页面的内存中。</p>
+  <p>令牌只能提交反馈，不能读取设备报告或日志。链接有效期 7 天；过期后请在 Kindle 适配中心重新获取。</p>
+ </details>
+</main>
+<footer class="footer wrap"><span>墨阅 Kindle 客户端</span><span>AGPL-3.0-or-later</span><a href="./">设备列表</a></footer>
+</body>
+</html>

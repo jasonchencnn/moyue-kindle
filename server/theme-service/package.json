@@ -1,0 +1,16 @@
+{
+  "name": "moyue-theme-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight theme sharing backend for 墨阅: six-digit work codes, 24h draft tokens, gallery and apply counters.",
+  "license": "AGPL-3.0-or-later",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test test/theme-service.test.mjs",
+    "check": "node --check src/validate.mjs && node --check src/store.mjs && node --check src/index.mjs"
+  }
+}

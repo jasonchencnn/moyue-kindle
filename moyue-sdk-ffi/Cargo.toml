@@ -1,0 +1,26 @@
+[package]
+name = "moyue-sdk-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace]
+resolver = "2"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["moyue-engine"]
+crengine = ["moyue-sdk/crengine"]
+moyue-engine = ["moyue-sdk/moyue-engine"]
+
+[dependencies]
+base64 = "0.22"
+moyue-sdk = { path = "../moyue-sdk", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

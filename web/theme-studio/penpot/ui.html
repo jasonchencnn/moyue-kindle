@@ -1,0 +1,7 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>墨阅主题绑定</title><link rel="stylesheet" href="style.css">
+<main><h1>墨阅主题绑定</h1><button id="sample">创建时钟与签名示例</button>
+<h2 id="shape">选择一个图层</h2>
+<form id="form"><label>内容来源<select id="source"><option value="static">设计稿外观</option><option value="time">当前时间（文字）</option><option value="quote">名句（文字）</option><option value="currentTitle">当前书名（文字）</option><option value="historyTitle">最近阅读（文字）</option><option value="libraryCount">书库数量（文字）</option><option value="hour">时针（向上为零点）</option><option value="minute">分针（向上为零点）</option></select></label>
+<div class="pair" id="pivot" hidden><label>旋转中心 X %<input id="px" type="number" min="0" max="100" required></label><label>旋转中心 Y %<input id="py" type="number" min="0" max="100" required></label></div>
+<label>点按动作<select id="action"><option value="none">仅展示</option><option value="resume">继续阅读</option><option value="library">打开书库</option><option value="history">打开阅读记录</option></select></label><button id="apply">保存图层绑定</button></form><div class="pair transfer"><button id="copyBinding">记住当前绑定</button><button id="pasteBinding" disabled>赋给新图层</button></div>
+<hr><button id="export">导出当前画板</button><p role="status" id="status"></p><section id="result" hidden><button id="download">下载主题 JSON</button><div id="stage"></div></section></main><script src="preview.js"></script><script src="ui.js"></script></html>

@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="查看 Kindle 或 Kobo 型号的墨阅适配包、固件范围、安装包大小、SHA-256、来源和安装入口。">
+<title>设备下载 - 墨阅 Kindle 与 Kobo</title>
+<link rel="stylesheet" href="./style.css">
+<script src="./downloads.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#device-detail">跳到设备版本</a>
+<header class="header wrap">
+ <a class="brand" href="./" aria-label="墨阅设备列表"><span class="brand-mark" aria-hidden="true">墨</span><span>墨阅 <small>Kindle &amp; Kobo</small></span></a>
+ <nav aria-label="页面导航"><a href="./">设备列表</a><a href="manual.html">使用说明书</a><a href="./#fonts">字体下载</a><a href="#adapt">Kindle 适配</a><a href="#kobo-adapt">Kobo 适配</a><a href="#guide-wrap">安装说明</a><a href="feedback.html">反馈</a></nav>
+</header>
+<main class="wrap">
+ <section id="device-detail" class="device-detail" aria-live="polite">
+  <p class="loading">正在读取设备版本…</p>
+ </section>
+
+ <section class="adapt" id="adapt" aria-labelledby="adapt-title">
+  <span class="section-symbol" aria-hidden="true">适</span>
+  <h2 id="adapt-title">Kindle 适配中心</h2>
+  <p>在 Kindle 运行适配中心采集属性，用 USB 连接电脑取出报告（.txt），在此上传查询适配。适配中心需要已安装的 KOReader 运行时，打开方式可选 KUAL 或 SH Integration。</p>
+  <a class="button secondary" href="/moyue/downloads/moyue-center-kual-2.1.2.zip" download>适配中心 · KUAL 入口</a>
+  <a class="button secondary" href="/moyue/downloads/moyue-center-standalone-2.1.2.zip" download>适配中心 · 独立书库入口</a>
+  <p id="adapt-runtime" class="adapt-runtime" hidden></p>
+
+  <form id="adapt-form" class="adapt-form" novalidate>
+   <div class="form-field">
+    <label for="adapt-file" class="form-label">上传 Kindle / Kobo 设备报告文件（UTF-8 纯文本，最大 32 KiB）</label>
+    <input type="file" id="adapt-file" name="report" accept=".txt,text/plain" aria-describedby="adapt-file-hint" required>
+    <p id="adapt-file-hint" class="field-hint">仅接受墨阅适配中心导出的报告，不要上传其他文件。</p>
+   </div>
+   <div class="form-field form-consent">
+    <label class="checkbox-label" for="adapt-consent">
+     <input type="checkbox" id="adapt-consent" required>
+     <span>同意将设备信息上传到开发者 Oracle，用于机型匹配与试装验证</span>
+    </label>
+   </div>
+   <div class="form-actions">
+    <button type="submit" id="adapt-submit" class="button">提交设备报告</button>
+   </div>
+   <p id="adapt-form-error" class="form-error" role="alert" aria-live="polite" hidden></p>
+  </form>
+
+  <div id="adapt-status" class="adapt-status" hidden>
+   <div class="adapt-status-top">
+    <h3 id="adapt-status-heading">设备适配状态</h3>
+    <span id="adapt-state-badge" class="release-status"></span>
+   </div>
+   <p id="adapt-status-message" class="status-message" role="status" aria-live="polite"></p>
+   <ol id="adapt-steps" class="adapt-steps" aria-label="设备适配进度" hidden>
+    <li>排队等待</li>
+    <li>分析适配</li>
+    <li>编译构建</li>
+    <li>自动测试</li>
+    <li>安装包就绪</li>
+   </ol>
+   <p id="adapt-notice" class="adapt-notice" role="status" aria-live="polite" aria-atomic="true" hidden></p>
+   <div id="adapt-ready-box" class="adapt-ready-box" hidden>
+    <a id="adapt-download-link" class="button" download>下载匹配安装包</a>
+    <details class="checks" open>
+     <summary>安装包校验信息</summary>
+     <code id="adapt-sha256"></code>
+     <button type="button" id="adapt-copy-sha">复制 SHA-256</button>
+    </details>
+   </div>
+   <div class="adapt-status-actions">
+    <time id="adapt-status-updated" class="status-updated"></time>
+    <button type="button" id="adapt-refresh" class="button secondary button-small">手动刷新</button>
+    <button type="button" id="adapt-reset" class="button-link">提交其他报告</button>
+   </div>
+   <p id="adapt-status-error" class="form-error" role="alert" aria-live="polite" hidden></p>
+  </div>
+
+  <p class="small">支持 Kindle 与 Kobo 设备报告。报告和验证进度保存在 Oracle，重新上传同一报告可找回进度。</p>
+  <details><summary>适配会经过哪些阶段？</summary><p>匹配已有包、等待适配、适配中、构建中、测试中、安装包就绪。只显示实际阶段。</p><p>当前未知配置会进入等待适配，生成新包后需验证设备上的阅读体验。</p></details>
+ </section>
+
+ <section class="adapt kobo-adapt" id="kobo-adapt" aria-labelledby="kobo-adapt-title">
+  <span class="section-symbol kobo-symbol" aria-hidden="true">K</span>
+  <h2 id="kobo-adapt-title">Kobo 适配中心</h2>
+  <p>首批适配 Kobo Clara HD（N249）与 Libra 2（N418）。在此下载设备信息采集工具，按包内说明在 Kobo 上运行，采集适配所需的型号、固件和屏幕信息。</p>
+  <div id="kobo-tools" class="kobo-tools" aria-live="polite"><p class="tool-pending">正在读取 Kobo 工具状态…</p></div>
+  <a class="button secondary" href="#adapt-form">上传 Kobo 设备报告</a>
+  <p id="kobo-runtime" class="adapt-runtime" hidden></p>
+  <p class="small">在设备上运行适配中心即可上传并查看进度，也可取出 report.txt 后使用本页报告上传入口。</p>
+  <div class="driver-matrix-wrap">
+   <h3>Kobo 机型与底层驱动适配表</h3>
+   <p class="small">不同代际 Kobo 使用不同显示驱动（EPDC / HWTCON / Sunxi）；未出包机型上传 <code>report.txt</code> 后，系统将自动交由 DeepSeek 结合驱动参考表尝试适配与构建。</p>
+   <table class="driver-matrix">
+    <thead>
+     <tr>
+      <th>驱动平台 / 代际</th>
+      <th>代表机型（固件号 / 代号）</th>
+      <th>刷新 ABI 与像素格式</th>
+      <th>当前状态</th>
+     </tr>
+    </thead>
+    <tbody>
+     <tr>
+      <td><strong>i.MX EPDC v2</strong><br><small>Mark 7 / 9 / 10</small></td>
+      <td>Clara HD (<code>376</code> / <code>nova</code>)、Libra 2 (<code>388</code> / <code>io</code>)、Clara 2E (<code>386</code> / <code>goldfinch</code>)、Libra H₂O (<code>384</code> / <code>storm</code>)、Forma (<code>377</code>/<code>380</code> / <code>frost</code>)、Nia (<code>382</code> / <code>luna</code>)</td>
+      <td><code>mxcfb_update_data_v2</code> (72 B, ioctl <code>0x2E</code>/<code>0x2F</code>), 8 bpp, NTX 波形</td>
+      <td>Clara HD / Libra 2 已出试装包；同平台其他机型可提交自动适配</td>
+     </tr>
+     <tr>
+      <td><strong>MTK HWTCON 彩屏</strong><br><small>Mark 12 / 13 · Kaleido 3</small></td>
+      <td>Libra Colour (<code>390</code> / <code>monza</code>)、Clara Colour (<code>393</code> / <code>spaColour</code>)</td>
+      <td><code>HwtConUpdateData</code> (36 B, ioctl <code>0x2E</code>/<code>0x2F</code>), 32/16 bpp, <code>GCC16</code>/<code>GLRC16</code></td>
+      <td>支持提交 <code>report.txt</code> 触发自动适配（需补齐 HWTCON 彩屏后端）</td>
+     </tr>
+     <tr>
+      <td><strong>MTK HWTCON 黑白</strong><br><small>Mark 11 / 12</small></td>
+      <td>Clara BW (<code>391</code>/<code>395</code> / <code>spaBW</code>)、Elipsa 2E (<code>389</code> / <code>condor</code>)</td>
+      <td><code>HwtConUpdateData</code> (36 B, ioctl <code>0x2E</code>/<code>0x2F</code>), 8/16/32 bpp, <code>GLR16</code>/<code>A2</code></td>
+      <td>支持提交 <code>report.txt</code> 触发自动适配（需补齐 HWTCON 后端）</td>
+     </tr>
+     <tr>
+      <td><strong>Allwinner Sunxi + ION</strong><br><small>Mark 8</small></td>
+      <td>Sage (<code>383</code> / <code>cadmus</code>)、Elipsa (<code>387</code> / <code>europa</code>)</td>
+      <td><code>DISP_EINK_UPDATE2</code> (<code>0x0406</code>) / <code>0x4014</code> + <code>/dev/ion</code>, 8 bpp</td>
+      <td>支持提交 <code>report.txt</code> 触发自动适配（需 Sunxi 后端）</td>
+     </tr>
+     <tr>
+      <td><strong>i.MX EPDC v1</strong><br><small>Mark 3 – 6</small></td>
+      <td>Aura ONE (<code>373</code>/<code>381</code>)、Aura H₂O (<code>370</code>/<code>374</code>)、Glo HD (<code>371</code>)、Touch / Mini</td>
+      <td><code>mxcfb_update_data_v1</code> (48 B, ioctl <code>0x2E</code> + <code>u32 0x2F</code>), 8/16 bpp</td>
+      <td>支持提交 <code>report.txt</code> 触发自动适配（需 EPDC v1 后端）</td>
+     </tr>
+    </tbody>
+   </table>
+  </div>
+  <details><summary>Kobo 适配范围</summary><p>首批为 Clara HD 与 Libra 2，型号代码分别为 N249 与 N418；其他 Kobo 型号（含 Libra Colour、Clara BW/Colour、Sage、Elipsa 2E 等）可通过本页上传 <code>report.txt</code> 进入自动适配队列。</p><p>当前安装包只匹配已支持机型与固件，自动适配生成的试装包需真机验证。</p></details>
+ </section>
+
+ <div id="guide-wrap">
+ <section id="guide" class="guide" aria-labelledby="guide-title">
+  <h2 id="guide-title">装进 Kindle，开始阅读</h2>
+  <div class="guide-grid">
+   <div><h3>确认设备</h3><p>Kindle 已越狱并能打开 KUAL 或 SH Integration。在系统“设备信息”中确认固件，与下载包标注的范围核对。</p></div>
+   <div><h3>选择入口包</h3><p>KUAL 包从 KUAL 菜单启动。独立入口包需要设备已启用 SH Integration，安装后脚本会出现在书库；没有 SH Integration 时请使用 KUAL 包。</p></div>
+   <div><h3>复制与校验</h3><p>先备份书籍和 <code>.aristotle</code> 数据。退出阅读器，将 KUAL 包解压后的 <code>aristotle</code> 与 <code>extensions</code> 合并复制到 Kindle 根目录，并核对页面显示的 SHA-256。</p></div>
+  </div>
+ </section>
+
+ <section id="guide-kobo" class="guide" aria-labelledby="guide-kobo-title" hidden>
+  <h2 id="guide-kobo-title">装进 Kobo，开始阅读</h2>
+  <div class="guide-grid">
+   <div><h3>确认设备</h3><p>在 Kobo 设备信息中确认型号与固件。首批为 Clara HD（N249）与 Libra 2（N418）；其他型号以适配中心说明为准，网页不猜测固件范围。</p></div>
+   <div><h3>准备 NickelMenu</h3><p>Kobo 入口包通过 NickelMenu 启动，不依赖 KUAL。安装前请确认 NickelMenu 已可用；仅模拟验证的包不能当作真机可用。</p></div>
+   <div><h3>备份与安装</h3><p>先备份书籍和 <code>.kobo</code>、<code>.adds</code> 目录。按包内说明把文件合并到 Kobo 存储根目录，退出阅读器后再复制，并核对页面显示的 SHA-256。</p></div>
+  </div>
+ </section>
+ </div>
+</main>
+<footer class="footer wrap"><span>墨阅电子书客户端</span><span>AGPL-3.0-or-later · 各版本附对应源码</span><a href="/moyue/downloads/moyue-service-source-20261117-kobo3.tar.gz">服务与采集工具源码</a><a href="feedback.html">试用反馈</a></footer>
+</body>
+</html>

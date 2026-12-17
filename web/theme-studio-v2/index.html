@@ -1,0 +1,671 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>墨阅 · 百变主题工坊 &amp; 作品展示站 v2</title>
+  <link rel="stylesheet" href="./studio.css" />
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">墨</span>
+          <div class="brand-text">
+            <h1>墨阅 · 百变主题工坊 <span class="badge-v2">v2</span></h1>
+            <p class="subtitle">四页全自由墨水屏画布 · AI 辅助创作 · 6 位作品码直达 Kindle</p>
+          </div>
+        </div>
+
+        <nav class="main-nav" role="tablist" aria-label="主视图切换">
+          <button id="nav-studio" class="nav-pill active" type="button" role="tab" aria-selected="true">主题工坊</button>
+          <button id="nav-gallery" class="nav-pill" type="button" role="tab" aria-selected="false">作品展示站</button>
+        </nav>
+      </div>
+
+      <div class="toolbar-group" id="studio-toolbar">
+        <label class="ctrl-inline" title="切换预览机型（发布前始终同时校验最小机型 600×800@167）">
+          <span>机型</span>
+          <select id="device-select">
+            <option value="basic_600">600×800 @167 DPI (最小基准)</option>
+            <option value="pw4_1072" selected>1072×1448 @300 DPI (PW4/5)</option>
+            <option value="ko2_1264">1264×1680 @300 DPI (Oasis 2/3)</option>
+          </select>
+        </label>
+
+        <div class="segmented" role="group" aria-label="横竖屏切换">
+          <button id="orient-portrait" class="seg-btn active" type="button">竖屏</button>
+          <button id="orient-landscape" class="seg-btn" type="button">横屏</button>
+        </div>
+
+        <label class="toggle-chip" title="模拟 Kindle 16 级灰阶真机视觉">
+          <input id="toggle-gray16" type="checkbox" checked />
+          <span>16 级灰阶</span>
+        </label>
+
+        <label class="toggle-chip" title="按 16 级灰阶反色模拟墨水屏夜间阅读（黑底白字）">
+          <input id="toggle-night-invert" type="checkbox" />
+          <span>夜间反色</span>
+        </label>
+
+        <label class="toggle-chip" title="高亮显示 9mm 触控安全热区与违规告警">
+          <input id="toggle-safe-targets" type="checkbox" checked />
+          <span>9mm 热区</span>
+        </label>
+
+        <label class="toggle-chip" title="拖拽元素时自动对齐中线与相邻边缘">
+          <input id="toggle-snap" type="checkbox" checked />
+          <span>吸附线</span>
+        </label>
+
+        <div class="toolbar-sep"></div>
+
+        <button id="btn-undo" class="icon-btn" type="button" title="撤销 (Ctrl/Cmd+Z)" disabled>撤销</button>
+        <button id="btn-redo" class="icon-btn" type="button" title="重做 (Ctrl/Cmd+Shift+Z)" disabled>重做</button>
+        <button id="btn-play" class="play-btn" type="button">▶ 一键试玩</button>
+      </div>
+    </header>
+
+    <!-- VIEW 1: 3-Column Studio Workspace -->
+    <main class="workspace" id="studio-workspace">
+      <!-- LEFT COLUMN: Pages + Contextual Page Controls + Tokens + Asset Drawer -->
+      <aside class="panel panel-left">
+        <section class="panel-section">
+          <h2 class="section-title">四大页面自由编辑</h2>
+          <div class="page-tabs" id="page-tabs">
+            <button type="button" class="page-tab active" data-page="home">首页</button>
+            <button type="button" class="page-tab" data-page="library">书库</button>
+            <button type="button" class="page-tab" data-page="reader">阅读页</button>
+            <button type="button" class="page-tab" data-page="quick_panel">下拉快捷栏</button>
+          </div>
+        </section>
+
+        <!-- Collapsible Current-Page Layer List -->
+        <details class="panel-section layer-panel" id="layer-panel" open>
+          <summary class="section-title collapsible-summary">
+            <span>当前页图层列表</span>
+            <span id="layer-count-badge" class="count-pill">0</span>
+          </summary>
+          <div id="layer-list-host" class="layer-list-host"></div>
+        </details>
+
+        <!-- Official Base Templates Quick Picker -->
+        <details class="panel-section template-picker-section" id="template-picker-section" open>
+          <summary class="section-title collapsible-summary">
+            <span>基础模板一键导入</span>
+            <span id="template-picker-count" class="count-pill">加载中</span>
+          </summary>
+          <div class="template-picker-head">
+            <span id="template-picker-source" class="hint-compact">自动拉取展示站官方基础模板</span>
+            <button id="btn-refresh-templates" type="button" class="mini-btn">刷新</button>
+          </div>
+          <div id="template-picker-status" class="template-picker-status hidden"></div>
+          <div id="template-picker-list" class="template-picker-list"></div>
+        </details>
+
+        <!-- Contextual: Library Single-Card Template Controls -->
+        <section class="panel-section hidden" id="library-template-section">
+          <h2 class="section-title">书库单卡模板 (端侧循环平铺)</h2>
+          <div class="token-grid">
+            <label>
+              <span>排版列数</span>
+              <select id="lib-layout-mode">
+                <option value="grid_2">2 列大封面</option>
+                <option value="grid_3" selected>3 列标准书架</option>
+                <option value="grid_4">4 列密集书架</option>
+                <option value="list">单列书单列表</option>
+              </select>
+            </label>
+            <label>
+              <span>封面框样式</span>
+              <select id="lib-frame-style">
+                <option value="borderless">无边框极简</option>
+                <option value="spine" selected>书脊装帧框</option>
+                <option value="stamp">邮票齿孔框</option>
+                <option value="polaroid">拍立得相框</option>
+              </select>
+            </label>
+          </div>
+          <label class="slider-row" style="margin-top:7px;">
+            <span>卡片间距 <em id="lib-gap-val">16</em> ref px</span>
+            <input id="lib-gap-range" type="range" min="6" max="36" step="2" value="16" />
+          </label>
+          <div class="check-row">
+            <label class="inline-check">
+              <input id="lib-show-author" type="checkbox" checked />
+              <span>显示作者</span>
+            </label>
+            <label class="inline-check">
+              <input id="lib-show-progress" type="checkbox" checked />
+              <span>显示阅读进度</span>
+            </label>
+          </div>
+        </section>
+
+        <!-- Contextual: Reader Safe Zone Info -->
+        <section class="panel-section hidden" id="reader-zone-section">
+          <h2 class="section-title">阅读页安全红线</h2>
+          <p class="hint-compact">
+            中部 <strong>76% 正文翻页区</strong>由 <code>crengine</code> 锁定接管，画布上可自由定制顶部与底部 <strong>12% 菜单带</strong> 按钮及四角微花边装饰（不可将交互动作拖入正文区）。
+          </p>
+        </section>
+
+        <section class="panel-section">
+          <h2 class="section-title">全局风格令牌</h2>
+          <div class="preset-row">
+            <button type="button" class="chip-btn" data-style-preset="journal">手账极简</button>
+            <button type="button" class="chip-btn" data-style-preset="editorial">复古报刊</button>
+            <button type="button" class="chip-btn" data-style-preset="sketch">手绘和纸</button>
+          </div>
+          <div class="token-grid">
+            <label>
+              <span>全局线型</span>
+              <select id="token-line-style">
+                <option value="solid">实线</option>
+                <option value="dashed">虚线</option>
+                <option value="double">双线</option>
+                <option value="dotted">点线</option>
+                <option value="hand_drawn">手绘框</option>
+              </select>
+            </label>
+            <label>
+              <span>边角风格</span>
+              <select id="token-corner-style">
+                <option value="round">圆角</option>
+                <option value="square">直角</option>
+                <option value="chamfer">切角</option>
+              </select>
+            </label>
+            <label>
+              <span>全局线宽</span>
+              <input id="token-stroke-width" type="number" min="2" max="16" step="1" value="3" />
+            </label>
+            <label>
+              <span>纸底灰度</span>
+              <input id="token-paper" type="range" min="12" max="15" step="1" value="15" />
+            </label>
+            <label>
+              <span>阴影风格</span>
+              <select id="token-shadow">
+                <option value="none">无阴影</option>
+                <option value="hard">硬阴影</option>
+              </select>
+            </label>
+            <label>
+              <span>内置字体</span>
+              <select id="token-font">
+                <option value="Literata">Literata</option>
+                <option value="Noto Serif CJK">设备宋体 (CJK)</option>
+              </select>
+            </label>
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <h2 class="section-title">素材抽屉</h2>
+
+          <div class="drawer-sub">线条 · 框 · 贴纸</div>
+          <div class="asset-grid">
+            <button type="button" class="asset-btn" data-asset="line_solid">─ 实线</button>
+            <button type="button" class="asset-btn" data-asset="line_dashed">┄ 虚线</button>
+            <button type="button" class="asset-btn" data-asset="line_double">═ 双线</button>
+            <button type="button" class="asset-btn" data-asset="frame_round">▢ 圆角框</button>
+            <button type="button" class="asset-btn" data-asset="frame_hand">✎ 手绘框</button>
+            <button type="button" class="asset-btn" data-asset="text_plain">T 文字</button>
+            <button type="button" class="asset-btn" data-asset="icon_cat">🐱 猫咪</button>
+            <button type="button" class="asset-btn" data-asset="icon_coffee">☕ 咖啡</button>
+            <button type="button" class="asset-btn" data-asset="icon_star">★ 印章</button>
+          </div>
+
+          <div class="drawer-sub">动态变量</div>
+          <div class="asset-grid cols-3">
+            <button type="button" class="asset-btn" data-asset="var_date">{{date}}</button>
+            <button type="button" class="asset-btn" data-asset="var_battery">{{battery}}</button>
+            <button type="button" class="asset-btn" data-asset="var_quote">{{quote}}</button>
+          </div>
+
+          <!-- Handwritten Signature Pad -->
+          <div class="drawer-sub">手写签名板 (转轻量 SVG Path)</div>
+          <div class="sig-box">
+            <canvas id="signature-canvas" width="260" height="104"></canvas>
+            <div class="sig-meta">
+              <span id="sig-stats">在上方手写签名</span>
+              <div class="sig-actions">
+                <button id="sig-undo" type="button" class="mini-btn">撤销</button>
+                <button id="sig-clear" type="button" class="mini-btn">清空</button>
+                <button id="sig-insert" type="button" class="mini-btn primary">放入画布</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Local Image Upload & 4 E-Ink Dithering Filters -->
+          <div class="drawer-sub">本地图片 · 墨水屏抖动 (≤ 40KB)</div>
+          <div class="dither-box">
+            <label class="file-drop">
+              <input id="image-upload" type="file" accept="image/png,image/jpeg,image/webp" />
+              <span>选择本地 PNG / JPG 图片</span>
+            </label>
+            <div id="dither-workbench" class="dither-workbench hidden">
+              <canvas id="dither-preview" width="180" height="180"></canvas>
+              <div class="dither-controls">
+                <select id="dither-mode">
+                  <option value="atkinson">Atkinson 抖动</option>
+                  <option value="floyd_steinberg">Floyd-Steinberg 抖动</option>
+                  <option value="threshold">黑白线稿 (Threshold)</option>
+                  <option value="gray16">16 级灰度</option>
+                </select>
+                <label class="inline-check">
+                  <input id="dither-remove-white" type="checkbox" checked />
+                  <span>一键去白底</span>
+                </label>
+                <label class="slider-row">
+                  <span>阈值 <em id="dither-threshold-val">140</em></span>
+                  <input id="dither-threshold" type="range" min="40" max="220" value="140" />
+                </label>
+                <div class="dither-footer">
+                  <span id="dither-size-badge" class="size-badge">0 KB / 40 KB</span>
+                  <button id="dither-insert" type="button" class="mini-btn primary">插入画布</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- CENTER COLUMN: Kindle Frame 1:1 Canvas -->
+      <section class="stage-area">
+        <div class="stage-status">
+          <span id="stage-dim-info">1072×1448 @ 300 DPI · 竖屏 · 9mm 最小热区 106px</span>
+          <span id="stage-validation-pill" class="pill pill-ok">校验通过</span>
+        </div>
+
+        <div id="draft-banner" class="draft-banner hidden">
+          <span id="draft-banner-text">💾 已自动恢复本地草稿</span>
+          <div class="draft-banner-actions">
+            <button id="btn-dismiss-draft-banner" type="button" class="mini-btn">继续编辑</button>
+            <button id="btn-clear-draft" type="button" class="mini-btn danger">清除草稿 / 新建空白</button>
+          </div>
+        </div>
+
+        <div id="remix-banner" class="remix-banner hidden">
+          <span id="remix-banner-text">正在基于作品码二创</span>
+          <button id="btn-clear-remix" type="button" class="mini-btn">清除来源标记</button>
+        </div>
+
+        <div id="guard-banner" class="guard-banner hidden">
+          <span id="guard-banner-text"></span>
+          <button id="btn-dismiss-guard" type="button" class="mini-btn">知道了</button>
+        </div>
+
+        <div id="play-banner" class="play-banner hidden">
+          <span class="play-dot"></span>
+          <span id="play-feedback">试玩模式已开启：点击画布中的按钮模拟真机交互</span>
+          <button id="btn-exit-play" type="button" class="mini-btn">退出试玩</button>
+        </div>
+
+        <div class="canvas-viewport" id="canvas-viewport">
+          <div class="kindle-bezel portrait" id="kindle-bezel">
+            <div class="kindle-screen-wrap" id="kindle-screen-wrap">
+              <svg id="studio-svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Kindle 1:1 主题画布"></svg>
+            </div>
+            <div class="kindle-chin">kindle · 墨阅</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN: Properties + AI Assistant + Validation + Publish -->
+      <aside class="panel panel-right">
+        <section class="panel-section prop-section">
+          <h2 class="section-title">元素属性</h2>
+          <div id="inspector-empty" class="empty-hint">
+            点击画布上的任意元素，调整位置尺寸、线型、圆角、灰度、层级或绑定动作。
+          </div>
+
+          <div id="inspector-form" class="inspector-form hidden">
+            <div class="sel-header">
+              <div>
+                <strong id="prop-title">元素名称</strong>
+                <span id="prop-layer-badge" class="layer-tag">slots</span>
+              </div>
+              <span id="prop-lock-badge" class="lock-tag hidden">🔒 安全锁定</span>
+            </div>
+
+            <!-- 1. Position & Size (Hybrid coordinates) -->
+            <div class="prop-card">
+              <div class="prop-card-title">1. 位置与尺寸 (混合坐标)</div>
+              <div class="anchor-row">
+                <div class="anchor-grid" id="prop-anchor-grid" aria-label="九宫格锚点"></div>
+                <div class="coord-inputs">
+                  <label><span>X (0-1000)</span><input id="prop-x" type="number" min="0" max="1000" /></label>
+                  <label><span>Y (0-1000)</span><input id="prop-y" type="number" min="0" max="1000" /></label>
+                  <label><span>宽 (ref px)</span><input id="prop-w" type="number" min="4" max="2000" /></label>
+                  <label><span>高 (ref px)</span><input id="prop-h" type="number" min="4" max="2000" /></label>
+                </div>
+              </div>
+              <div id="prop-mm-hint" class="mm-hint">物理参考尺寸：—</div>
+            </div>
+
+            <!-- 2. Line Style & Width -->
+            <div class="prop-card">
+              <div class="prop-card-title">2. 线型与线宽</div>
+              <div class="two-col">
+                <label>
+                  <span>线型</span>
+                  <select id="prop-line-style">
+                    <option value="solid">实线</option>
+                    <option value="dashed">虚线</option>
+                    <option value="double">双线</option>
+                    <option value="dotted">点线</option>
+                    <option value="hand_drawn">手绘框</option>
+                  </select>
+                </label>
+                <label>
+                  <span>线宽 (≥2)</span>
+                  <input id="prop-stroke-width" type="number" min="2" max="24" />
+                </label>
+              </div>
+            </div>
+
+            <!-- 3. Corner Radius -->
+            <div class="prop-card">
+              <div class="prop-card-title">3. 圆角与边角</div>
+              <div class="two-col">
+                <label>
+                  <span>边角</span>
+                  <select id="prop-corner-style">
+                    <option value="round">圆角</option>
+                    <option value="square">直角</option>
+                    <option value="chamfer">切角</option>
+                  </select>
+                </label>
+                <label>
+                  <span>圆角半径</span>
+                  <input id="prop-radius" type="number" min="0" max="120" />
+                </label>
+              </div>
+            </div>
+
+            <!-- 4. 16-level Grayscale -->
+            <div class="prop-card">
+              <div class="prop-card-title">4. 墨水屏灰度 <span id="prop-gray-val">0 / 15</span></div>
+              <div class="gray-palette" id="prop-gray-palette"></div>
+            </div>
+
+            <!-- 5. Layer & Visibility -->
+            <div class="prop-card">
+              <div class="prop-card-title">5. 层级与显示</div>
+              <div class="layer-btns">
+                <button type="button" class="mini-btn" data-layer-op="up">上移</button>
+                <button type="button" class="mini-btn" data-layer-op="down">下移</button>
+                <button type="button" class="mini-btn" data-layer-op="top">置顶</button>
+                <button type="button" class="mini-btn" data-layer-op="bottom">置底</button>
+              </div>
+              <div class="layer-btns" id="prop-layer-extra">
+                <button id="btn-toggle-layer" type="button" class="mini-btn">切换前景/背景</button>
+                <button id="btn-toggle-hide" type="button" class="mini-btn hidden">隐藏槽位</button>
+                <button id="btn-delete-el" type="button" class="mini-btn danger">删除</button>
+              </div>
+            </div>
+
+            <!-- 6. Text & Bound Action -->
+            <div class="prop-card">
+              <div class="prop-card-title">6. 文案与绑定动作</div>
+              <div id="prop-text-wrap">
+                <input id="prop-text" type="text" placeholder="输入文本或 {{date}} {{battery}} {{quote}}" />
+                <div class="var-chips">
+                  <button type="button" class="var-chip" data-insert-var="{{date}}">+日期</button>
+                  <button type="button" class="var-chip" data-insert-var="{{battery}}">+电量</button>
+                  <button type="button" class="var-chip" data-insert-var="{{quote}}">+一言</button>
+                  <button type="button" class="var-chip" data-insert-var="{{book_title}}">+书名</button>
+                </div>
+              </div>
+              <label id="prop-action-wrap" class="action-select-wrap">
+                <span>绑定动作 (当前页白名单)</span>
+                <select id="prop-action"></select>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <!-- AI Assisted Creation Panel -->
+        <section class="panel-section ai-section" id="ai-panel-section">
+          <div class="section-head-row">
+            <h2 class="section-title" style="margin:0;">AI 辅助创作助手</h2>
+            <span id="ai-mode-badge" class="ai-badge">离线就绪</span>
+          </div>
+          <div class="ai-tabs" id="ai-tabs">
+            <button type="button" class="ai-tab active" data-ai-mode="generate">一句话生成</button>
+            <button type="button" class="ai-tab" data-ai-mode="patch">局部改稿</button>
+            <button type="button" class="ai-tab" data-ai-mode="sticker">线稿贴纸</button>
+          </div>
+          <textarea id="ai-prompt" rows="2" placeholder="例如：复古伦敦报刊风，双线直角框，2列书脊书架…"></textarea>
+          <div class="ai-presets" id="ai-presets"></div>
+          <div class="ai-action-row">
+            <button id="btn-ai-run" type="button" class="btn-primary">✨ 生成预览</button>
+            <button id="btn-ai-undo" type="button" class="mini-btn hidden">撤销 AI 修改</button>
+          </div>
+          <details class="ai-key-details" id="ai-key-details">
+            <summary>高级：自定义 AI Key（仅本次会话有效）</summary>
+            <div class="ai-key-body">
+              <input id="ai-api-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="可选填入 X-AI-Api-Key（仅存内存，不落盘）" />
+              <button id="btn-ai-key-clear" type="button" class="mini-btn">清除</button>
+            </div>
+          </details>
+          <div id="ai-status" class="ai-status hidden"></div>
+
+          <!-- AI Before/After Preview Card -->
+          <div id="ai-preview-card" class="ai-preview-card hidden">
+            <div class="ai-preview-summary" id="ai-preview-summary"></div>
+            <div class="ai-compare-grid" id="ai-compare-grid"></div>
+            <ul class="ai-diff-list" id="ai-diff-list"></ul>
+            <div class="ai-preview-actions">
+              <button id="btn-ai-apply" type="button" class="btn-primary">一键采用</button>
+              <button id="btn-ai-discard" type="button" class="btn-secondary">放弃</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Validation Report -->
+        <section class="panel-section validation-section">
+          <h2 class="section-title">安全校验 (全四页 · 600×800)</h2>
+          <ul id="validation-list" class="validation-list"></ul>
+        </section>
+
+        <!-- Publish & Export Footer -->
+        <section class="panel-section publish-section">
+          <h2 class="section-title">发布与导出</h2>
+          <div class="meta-inputs">
+            <input id="meta-name" type="text" placeholder="主题名称" value="墨阅手账 · 书桌" />
+            <input id="meta-author" type="text" placeholder="作者昵称" value="墨阅工坊" />
+            <input id="service-endpoint" type="url" placeholder="主题服务地址 (留空则同源/离线)" value="" />
+          </div>
+          <button id="btn-publish" type="button" class="btn-primary full-width">发布生成 6 位作品码</button>
+          <button id="btn-create-draft" type="button" class="btn-secondary full-width draft-btn">生成 24h 私有草稿预览码</button>
+          <div class="code-import-row">
+            <input id="import-code-input" type="text" inputmode="numeric" maxlength="7" placeholder="输入 6 位作品码导入 (如 100-001)" />
+            <button id="btn-import-code" type="button" class="btn-secondary">按码导入</button>
+          </div>
+          <div class="draft-autosave-row" id="draft-autosave-row">
+            <span id="draft-save-status" class="draft-save-status">本地自动保存已就绪</span>
+            <button id="btn-clear-local-draft" type="button" class="mini-btn">清除草稿</button>
+          </div>
+          <div id="publish-feedback" class="publish-feedback hidden"></div>
+          <div class="export-row">
+            <button id="btn-export-json" type="button" class="btn-secondary">导出 JSON</button>
+            <label class="btn-secondary file-btn">
+              导入 JSON
+              <input id="input-import-json" type="file" accept="application/json,.json" />
+            </label>
+            <button id="btn-reset-page" type="button" class="btn-secondary">重置当前页</button>
+            <button id="btn-reset-theme" type="button" class="btn-secondary">重置全部</button>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <!-- VIEW 2: Theme Gallery (作品展示站) -->
+    <section class="gallery-view hidden" id="gallery-view" aria-label="墨阅主题作品展示站">
+      <div class="gallery-hero">
+        <div class="gallery-hero-text">
+          <h2>墨阅 · 百变主题作品展示站</h2>
+          <p>精选 Kindle 真机实景四页主题：一键复制 6 位作品码直达墨水屏、一键二创（Remix）或生成小红书 / 朋友圈晒图海报。</p>
+        </div>
+        <div class="gallery-hero-meta">
+          <span id="gallery-source-pill" class="pill pill-ok">离线精选库 (4 套)</span>
+          <button id="btn-gallery-refresh" type="button" class="btn-secondary">刷新榜单</button>
+        </div>
+      </div>
+
+      <div id="gallery-notice" class="gallery-notice hidden" role="status"></div>
+
+      <div class="gallery-controls">
+        <div class="gallery-sort-bar" id="gallery-sort-bar">
+          <button type="button" class="sort-pill active" data-sort="popular">本周热门</button>
+          <button type="button" class="sort-pill" data-sort="latest">最新发布</button>
+          <button type="button" class="sort-pill" data-sort="featured">编辑精选</button>
+          <button type="button" class="sort-pill" data-sort="ai">AI 灵感</button>
+        </div>
+        <input id="gallery-search" class="gallery-search" type="search" placeholder="搜索主题名、作者、标签或 6 位作品码…" />
+      </div>
+
+      <div class="gallery-tag-bar" id="gallery-tag-bar"></div>
+      <div class="gallery-grid" id="gallery-grid"></div>
+    </section>
+  </div>
+
+  <!-- Publish Work Code Modal -->
+  <div id="publish-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-title">主题已发布 · 6 位作品码</h3>
+        <button id="modal-close" type="button" class="mini-btn">关闭</button>
+      </div>
+      <div class="code-display" id="modal-code">000-000</div>
+      <p id="modal-mode-note" class="modal-note">在 Kindle 端「主题工坊」输入以上 6 位数字即可直接拉取并应用。</p>
+      <div class="modal-actions-stack">
+        <button id="modal-open-poster" type="button" class="btn-primary full-width">📸 一键生成晒图海报 (3:4 小红书 / 9:16 朋友圈)</button>
+        <div class="modal-actions">
+          <button id="modal-copy" type="button" class="btn-secondary">一键复制作品码</button>
+          <button id="modal-download-service-json" type="button" class="btn-secondary">下载服务端包 JSON</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 24h Private Draft Token Modal -->
+  <div id="draft-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="draft-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="draft-modal-title">24h 私有草稿预览码</h3>
+        <button id="draft-modal-close" type="button" class="mini-btn">关闭</button>
+      </div>
+      <div class="code-display draft-token-display" id="draft-modal-token">----------------</div>
+      <p id="draft-modal-note" class="modal-note">高熵临时预览令牌有效期 24 小时，仅用于真机调试，不会出现在公开作品展示站。</p>
+      <div class="modal-actions">
+        <button id="draft-modal-copy" type="button" class="btn-primary">一键复制预览令牌</button>
+        <button id="draft-modal-download" type="button" class="btn-secondary">下载草稿 JSON</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Gallery Theme Detail Modal -->
+  <div id="gallery-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="detail-title">主题详情</h3>
+          <div id="detail-sub" class="detail-sub"></div>
+        </div>
+        <button id="detail-close" type="button" class="mini-btn">关闭</button>
+      </div>
+      <div class="detail-body">
+        <div class="detail-preview-col">
+          <div class="detail-preview-controls">
+            <div class="detail-page-tabs" id="detail-page-tabs">
+              <button type="button" class="mini-btn active" data-detail-page="home">首页</button>
+              <button type="button" class="mini-btn" data-detail-page="library">书库</button>
+              <button type="button" class="mini-btn" data-detail-page="reader">阅读页</button>
+              <button type="button" class="mini-btn" data-detail-page="quick_panel">下拉快捷栏</button>
+            </div>
+            <label class="toggle-chip detail-night-chip" title="按 16 级灰阶反色模拟墨水屏夜间模式（黑底白字）">
+              <input id="detail-toggle-night" type="checkbox" />
+              <span>夜间反色</span>
+            </label>
+          </div>
+          <div class="mini-kindle-bezel large">
+            <div class="mini-kindle-screen" id="detail-svg-host"></div>
+            <div class="kindle-chin">kindle · 墨阅</div>
+          </div>
+        </div>
+        <div class="detail-info-col">
+          <div class="code-display compact" id="detail-code">482-917</div>
+          <p id="detail-desc" class="detail-desc"></p>
+          <div id="detail-tags" class="detail-tags"></div>
+          <div id="detail-remix-credit" class="detail-credit hidden"></div>
+          <div class="detail-actions">
+            <button id="detail-copy-code" type="button" class="btn-primary full-width">一键复制 6 位作品码</button>
+            <button id="detail-like" type="button" class="btn-secondary full-width like-btn">♡ 点赞支持 (0)</button>
+            <button id="detail-remix" type="button" class="btn-secondary full-width">🎨 基于此二创（Remix）</button>
+            <button id="detail-poster" type="button" class="btn-secondary full-width">📸 生成真机晒图海报</button>
+            <button id="detail-report" type="button" class="btn-secondary full-width report-btn">🚩 举报此作品</button>
+            <div id="detail-report-feedback" class="detail-report-feedback hidden" role="status"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Share Poster Generator Modal -->
+  <div id="poster-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="poster-title">
+    <div class="modal-card modal-poster">
+      <div class="modal-head">
+        <h3 id="poster-title">真机场景晒图海报生成器</h3>
+        <button id="poster-close" type="button" class="mini-btn">关闭</button>
+      </div>
+      <div class="poster-body">
+        <div class="poster-preview-col">
+          <canvas id="poster-canvas" width="1080" height="1440"></canvas>
+        </div>
+        <div class="poster-controls-col">
+          <div class="poster-field">
+            <span>海报比例</span>
+            <div class="segmented full" id="poster-ratio-group">
+              <button type="button" class="seg-btn active" data-ratio="xhs_3_4">3:4 小红书</button>
+              <button type="button" class="seg-btn" data-ratio="moments_9_16">9:16 朋友圈</button>
+            </div>
+          </div>
+          <div class="poster-field">
+            <span>场景模板</span>
+            <div class="scene-chips" id="poster-scene-group">
+              <button type="button" class="chip-btn active" data-scene="desk_warm">暖光书桌</button>
+              <button type="button" class="chip-btn" data-scene="ink_gallery">美术馆展签</button>
+              <button type="button" class="chip-btn" data-scene="midnight_read">深夜台灯</button>
+            </div>
+          </div>
+          <div class="poster-field">
+            <span>展示页面</span>
+            <div class="scene-chips cols-4" id="poster-page-group">
+              <button type="button" class="chip-btn active" data-poster-page="home">首页</button>
+              <button type="button" class="chip-btn" data-poster-page="library">书库</button>
+              <button type="button" class="chip-btn" data-poster-page="reader">阅读</button>
+              <button type="button" class="chip-btn" data-poster-page="quick_panel">快捷栏</button>
+            </div>
+          </div>
+          <div class="poster-field">
+            <span>配套分享文案</span>
+            <textarea id="poster-share-copy" rows="6"></textarea>
+          </div>
+          <div class="poster-actions">
+            <button id="poster-download" type="button" class="btn-primary full-width">下载高清 PNG 海报</button>
+            <button id="poster-copy-text" type="button" class="btn-secondary full-width">一键复制分享文案</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

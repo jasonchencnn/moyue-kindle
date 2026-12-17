@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "updated_at": "2026-12-17T08:10:00Z",
+  "apps": [
+    {
+      "id": "android-arm64",
+      "platform": "android",
+      "name": "Android 客户端",
+      "en_name": "Moyue for Android",
+      "status": "available",
+      "status_label": "可下载",
+      "version": "0.1.5-engv2",
+      "arch": "arm64-v8a",
+      "system_req": "Android 8.0 及以上",
+      "bytes": 32060148,
+      "sha256": "16acee9a297164f959c230d7ca0d0c3b46ef79b08293fda2bc0ec811c90cd78d",
+      "url": "https://me.chen-cn.top/moyue/downloads/moyue-app-0.1.5-engv2-arm64.apk",
+      "note": "0.1.5-engv2 更新：全面同步 Kindle 端最新排版能力（精排插图与完整表格引擎、4 分组排版面板、36pt 大字号上限、字重/缩进/段距/字距/书内嵌字体/简繁转换/竖排/行底引导线/黑白强化与纸色主题联动）。支持本地 EPUB / TXT 阅读与 Readest 云端同步，安装时请允许安装未知来源应用。"
+    },
+    {
+      "id": "macos-arm64",
+      "platform": "macos",
+      "name": "macOS 桌面端",
+      "en_name": "Moyue for macOS",
+      "status": "available",
+      "status_label": "可下载",
+      "version": "0.1.5-engv2",
+      "arch": "Apple Silicon (arm64)",
+      "system_req": "macOS 12 及以上 · M 系列芯片",
+      "bytes": 15682839,
+      "sha256": "a8aa41f5d4ce000afe9883b83819b5adf165b50bc920d395e03943d46eaa9241",
+      "url": "https://me.chen-cn.top/moyue/downloads/moyue-app-0.1.5-engv2-macos-arm64.zip",
+      "note": "0.1.5-engv2 更新：全面同步 Kindle 端最新排版能力（精排插图与完整表格引擎、4 分组排版面板、36pt 大字号上限、字重/缩进/段距/字距/书内嵌字体/简繁转换/竖排/行底引导线/黑白强化与纸色主题联动）。解压后将 Moyue.app 拖入「应用程序」；若提示未签名，请在「系统设置 → 隐私与安全性」中点击仍要打开。"
+    },
+    {
+      "id": "windows-x64",
+      "platform": "windows",
+      "name": "Windows 客户端",
+      "en_name": "Moyue for Windows",
+      "status": "available",
+      "status_label": "可下载",
+      "version": "0.1.5-engv2",
+      "arch": "x86_64",
+      "system_req": "Windows 10 / 11 (64位)",
+      "bytes": 18825605,
+      "sha256": "744ceadd64c7cadebb802ca848401d60108bdc5de0b07eeac67b5ba4a37cdfa8",
+      "url": "https://me.chen-cn.top/moyue/downloads/moyue-app-0.1.5-engv2-windows-x64.zip",
+      "note": "0.1.5-engv2 首发 Windows 64 位桌面端：完整内置纯 Rust moyue-engine 与 Kindle 对齐 4 分组排版面板、系统及用户目录中文字体自动发现、摸鱼无边框置顶/老板键窗口控制与 Readest 云端同步。解压全部文件至同一目录后运行 moyue_app.exe。"
+    },
+    {
+      "id": "ios",
+      "platform": "ios",
+      "name": "iOS 客户端",
+      "en_name": "Moyue for iOS",
+      "status": "coming_soon",
+      "status_label": "暂未发版",
+      "version": "",
+      "arch": "iPhone / iPad",
+      "system_req": "TestFlight / App Store 筹备中",
+      "bytes": 0,
+      "sha256": "",
+      "url": "",
+      "note": "iOS 版本正在适配与上架准备中，暂未发版，敬请期待。"
+    }
+  ]
+}

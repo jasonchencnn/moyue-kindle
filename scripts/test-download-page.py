@@ -211,6 +211,7 @@ class PageStaticTests(unittest.TestCase):
             ".package-simulation", ".release-status.simulated",
             ".package-badges", ".feedback-form", ".category-option",
             ".feedback-status", ".feedback-error", ".feedback-receipt",
+            ".app-platform-badge", ".app-card.platform-windows",
         ):
             self.assertIn(selector, CSS)
         self.assertIn("width:100%", CSS)
@@ -528,6 +529,10 @@ check('设备详情参数和资产 URL 校验', () => {
     'https://me.chen-cn.top/moyue/downloads/a.tar.gz',
     'https://me.chen-cn.top/moyue/downloads/a.tgz',
     'https://me.chen-cn.top/moyue/downloads/a.sh',
+    'https://me.chen-cn.top/moyue/downloads/moyue-app-0.1.0-engv2-arm64.apk',
+    'https://me.chen-cn.top/moyue/downloads/moyue-app-0.1.4-engv2-windows-x64.exe',
+    'https://me.chen-cn.top/moyue/downloads/moyue-app-0.1.4-engv2-windows-x64.msi',
+    'https://me.chen-cn.top/moyue/downloads/moyue-app-0.1.4-engv2-windows-x64.msix',
     'https://me.chen-cn.top/moyue/ota/ko2/a.zip'
   ];
   for (const value of good) page.safeAssetUrl(value);
@@ -542,12 +547,135 @@ check('设备详情参数和资产 URL 校验', () => {
     'https://me.chen-cn.top/moyue/downloads/%2e%2e/a.zip',
     'https://me.chen-cn.top/moyue/downloads//a.zip',
     'https://me.chen-cn.top/moyue/downloads/sub/a.zip',
-    'https://me.chen-cn.top/moyue/downloads/a.exe',
+    'https://me.chen-cn.top/moyue/downloads/a.bat',
+    'https://me.chen-cn.top/moyue/downloads/a.cmd',
+    'https://me.chen-cn.top/moyue/downloads/a.exe?x=1',
+    'https://me.chen-cn.top/moyue/downloads/a.exe/',
     'https://me.chen-cn.top/moyue/downloads/a.zip/',
     'https://me.chen-cn.top/moyue/ota/a.zip',
     'https://me.chen-cn.top/moyue/ota/ko2/sub/a.zip'
   ];
   for (const value of bad) mustThrow(() => page.safeAssetUrl(value));
+});
+check('手机与电脑客户端卡片渲染：android/macos/windows/ios 与 iOS 暂未发版无死链', () => {
+  function makeNode(tag) {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      textContent: '',
+      dataset: {},
+      attributes: {},
+      children: [],
+      hidden: false,
+      setAttribute(name, value) { this.attributes[name] = String(value); },
+      removeAttribute(name) { delete this.attributes[name]; },
+      append(...items) { this.children.push(...items); },
+      addEventListener() {}
+    };
+    return node;
+  }
+  function nodeText(node) {
+    let value = String(node.textContent || '');
+    for (const child of node.children || []) value += '\n' + nodeText(child);
+    return value;
+  }
+  function findByClass(node, className) {
+    if (String(node.className || '').split(/\s+/).includes(className)) return node;
+    for (const child of node.children || []) {
+      const found = findByClass(child, className);
+      if (found) return found;
+    }
+    return null;
+  }
+  function expectPlatformCard(card, platform, badge) {
+    if (!String(card.className || '').split(/\s+/).includes(`platform-${platform}`)) {
+      throw new Error(`${platform} 卡片样式类缺失`);
+    }
+    if (card.attributes['data-platform'] !== platform) throw new Error(`${platform} 平台标记缺失`);
+    const icon = findByClass(card, 'app-platform-badge');
+    if (!icon || nodeText(icon) !== badge) throw new Error(`${platform} 平台徽标错误`);
+  }
+  const prevDoc = global.document;
+  const prevFetch = global.fetch;
+  global.document = {createElement: makeNode};
+  global.fetch = async () => ({ok: false});
+  try {
+    const androidCard = page.renderClientAppCard({
+      id: 'android-arm64',
+      platform: 'android',
+      name: 'Android 客户端',
+      en_name: 'Moyue for Android',
+      status: 'available',
+      version: '0.1.0-engv2',
+      arch: 'arm64-v8a',
+      bytes: 32164609,
+      sha256: SHA,
+      url: 'https://me.chen-cn.top/moyue/downloads/moyue-app-0.1.0-engv2-arm64.apk',
+      note: '测试说明'
+    });
+    expectPlatformCard(androidCard, 'android', 'AND');
+    const serializedAndroid = JSON.stringify(androidCard);
+    if (!serializedAndroid.includes('moyue-app-0.1.0-engv2-arm64.apk')) throw new Error('Android 下载链接缺失');
+    if (!serializedAndroid.includes('夸克备用') || !serializedAndroid.includes(SHA)) throw new Error('夸克备用链接或 SHA-256 缺失');
+
+    const macosCard = page.renderClientAppCard({
+      id: 'macos-arm64',
+      platform: 'macos',
+      name: 'macOS 桌面端',
+      en_name: 'Moyue for macOS',
+      status: 'available',
+      version: '0.1.4-engv2',
+      arch: 'Apple Silicon (arm64)',
+      bytes: 15602636,
+      sha256: SHA,
+      url: 'https://me.chen-cn.top/moyue/downloads/moyue-app-0.1.4-engv2-macos-arm64.zip'
+    });
+    expectPlatformCard(macosCard, 'macos', 'MAC');
+    const serializedMacos = JSON.stringify(macosCard);
+    if (!serializedMacos.includes('moyue-app-0.1.4-engv2-macos-arm64.zip')) throw new Error('macOS 下载链接缺失');
+    if (!serializedMacos.includes('夸克备用') || !serializedMacos.includes(SHA)) throw new Error('macOS 夸克备用链接或 SHA-256 缺失');
+
+    const windowsCard = page.renderClientAppCard({
+      id: 'windows-x64',
+      platform: 'windows',
+      name: 'Windows 客户端',
+      en_name: 'Moyue for Windows',
+      status: 'available',
+      status_label: '可下载',
+      version: '0.1.5-engv2',
+      arch: 'x64',
+      system_req: 'Windows 10 及以上',
+      bytes: 33554432,
+      sha256: SHA,
+      url: 'https://me.chen-cn.top/moyue/downloads/moyue-app-0.1.5-engv2-windows-x64.exe',
+      note: 'Windows x64 安装包'
+    });
+    expectPlatformCard(windowsCard, 'windows', 'WIN');
+    const serializedWindows = JSON.stringify(windowsCard);
+    if (!serializedWindows.includes('moyue-app-0.1.5-engv2-windows-x64.exe')) throw new Error('Windows x64 下载链接缺失');
+    if (!serializedWindows.includes('夸克备用') || !serializedWindows.includes(SHA)) throw new Error('Windows 夸克备用链接或 SHA-256 缺失');
+    const windowsText = nodeText(windowsCard);
+    if (!windowsText.includes('Windows 客户端') || !windowsText.includes('Windows x64 安装包')) throw new Error('Windows 卡片文案缺失');
+    if (!windowsText.includes('x64')) throw new Error('Windows 架构字段缺失');
+    if (!windowsText.includes('v0.1.5-engv2')) throw new Error('Windows 版本字段缺失');
+
+    const iosCard = page.renderClientAppCard({
+      id: 'ios',
+      platform: 'ios',
+      name: 'iOS 客户端',
+      status: 'coming_soon',
+      status_label: '暂未发版',
+      arch: 'iPhone / iPad',
+      url: ''
+    });
+    expectPlatformCard(iosCard, 'ios', 'iOS');
+    const serializedIos = JSON.stringify(iosCard);
+    if (!serializedIos.includes('暂未发版')) throw new Error('iOS 未标明暂未发版');
+    if (serializedIos.includes('"tagName":"A"')) throw new Error('iOS 暂未发版不应生成下载链接');
+  } finally {
+    global.document = prevDoc;
+    global.fetch = prevFetch;
+  }
 });
 check('目录内 Kindle 与 Kobo 型号零包也列出，Kobo 首批代码正确', () => {
   const grouped = page.groupCatalog({schema: 2, updated_at: '2026-11-17T00:00:00Z', packages: []});
@@ -784,6 +912,39 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn("验收命令", body)
         self.assertIn("结果", body)
         self.assertIn("未做", body)
+
+    def test_client_apps_section_and_json_contract(self):
+        self.assertIn('href="#client-apps"', INDEX)
+        self.assertIn("手机 / 电脑", INDEX)
+        for target in ('id="client-apps"', 'id="client-app-list"', 'id="apps-updated"'):
+            self.assertIn(target, INDEX)
+        for selector in (".client-apps-section", ".app-grid", ".app-card", ".app-coming-badge"):
+            self.assertIn(selector, CSS)
+        self.assertIn("initClientApps", JS)
+        self.assertIn("./apps.json", JS)
+        self.assertIn("quarkLink('夸克备用'", JS)
+
+        apps_path = ROOT / "web/downloads/apps.json"
+        self.assertTrue(apps_path.exists())
+        data = json.loads(apps_path.read_text(encoding="utf-8"))
+        self.assertIn("updated_at", data)
+        self.assertIsInstance(data.get("apps"), list)
+        by_id = {item["id"]: item for item in data["apps"]}
+        self.assertEqual(by_id["android-arm64"]["status"], "available")
+        self.assertEqual(by_id["android-arm64"]["version"], "0.1.5-engv2")
+        self.assertEqual(by_id["android-arm64"]["bytes"], 32060148)
+        self.assertTrue(by_id["android-arm64"]["url"].endswith(".apk"))
+        self.assertEqual(by_id["macos-arm64"]["status"], "available")
+        self.assertEqual(by_id["macos-arm64"]["version"], "0.1.5-engv2")
+        self.assertEqual(by_id["macos-arm64"]["bytes"], 15682839)
+        self.assertTrue(by_id["macos-arm64"]["url"].endswith(".zip"))
+        self.assertEqual(by_id["windows-x64"]["status"], "available")
+        self.assertEqual(by_id["windows-x64"]["version"], "0.1.5-engv2")
+        self.assertEqual(by_id["windows-x64"]["bytes"], 18825605)
+        self.assertTrue(by_id["windows-x64"]["url"].endswith(".zip"))
+        self.assertEqual(by_id["ios"]["status"], "coming_soon")
+        self.assertEqual(by_id["ios"]["status_label"], "暂未发版")
+        self.assertEqual(by_id["ios"]["url"], "")
 
 
 if __name__ == "__main__":

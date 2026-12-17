@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="查看墨阅（Moyue）Kindle / Kobo 电子墨水屏设备与 Android、macOS、iOS 客户端的适配包、版本、校验信息和下载入口。">
+<title>墨阅下载中心 - 墨水屏、手机与电脑客户端</title>
+<link rel="stylesheet" href="./style.css">
+<script src="./downloads.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#devices">跳转到设备列表</a>
+<header class="header wrap">
+ <a class="brand" href="/moyue/" aria-label="墨阅下载首页"><span class="brand-mark" aria-hidden="true">墨</span><span>墨阅 <small>全端下载</small></span></a>
+ <nav aria-label="页面导航"><a href="#kindle-devices">Kindle</a><a href="#kobo-devices">Kobo</a><a href="#client-apps">手机 / 电脑</a><a href="manual.html">使用说明书</a><a href="#fonts">字体下载</a><a href="#adapt-callout">适配中心</a><a href="feedback.html">反馈</a></nav>
+</header>
+<main class="wrap">
+ <div id="adapt-banner" class="adapt-banner" hidden>
+  <p id="adapt-banner-text" role="status" aria-live="polite"></p>
+  <a id="adapt-banner-link" href="device.html#adapt-status">查看适配进度</a>
+ </div>
+ <section class="intro" aria-labelledby="title">
+  <h1 id="title">选择你的设备</h1>
+  <p>Kindle 与 Kobo 电子墨水屏设备，按型号查看适配包和下载入口。</p>
+ </section>
+ <section class="devices" id="devices" aria-labelledby="device-title">
+  <div class="section-heading"><h2 id="device-title">设备型号</h2><span id="updated"></span></div>
+  <p class="section-hint">型号后的数量按可下载的机型与固件安装包计算。</p>
+  <div id="device-list" class="device-groups">
+   <section class="device-brand kindle-brand" id="kindle-devices" aria-labelledby="kindle-title">
+    <div class="brand-heading"><h3 id="kindle-title">Kindle</h3><span id="kindle-summary" class="brand-summary">正在读取…</span></div>
+    <p class="brand-hint">越狱 Kindle 的完整已知型号目录，包含尚未发布适配包的型号。</p>
+    <div id="kindle-device-list" class="device-list" aria-live="polite"><p class="loading">正在读取 Kindle 设备…</p></div>
+   </section>
+   <section class="device-brand kobo-brand" id="kobo-devices" aria-labelledby="kobo-title">
+    <div class="brand-heading"><h3 id="kobo-title">Kobo</h3><span id="kobo-summary" class="brand-summary">正在读取…</span></div>
+    <p class="brand-hint">Kobo 电子墨水屏主要型号，首批适配 Kobo Clara HD 与 Libra 2。</p>
+    <div id="kobo-device-list" class="device-list" aria-live="polite"><p class="loading">正在读取 Kobo 设备…</p></div>
+   </section>
+  </div>
+  <noscript><p class="error">请启用 JavaScript 查看设备列表。目录文件为 <code>catalog.json</code>。</p></noscript>
+ </section>
+ <section class="client-apps-section" id="client-apps" aria-labelledby="client-apps-title">
+  <div class="section-heading"><h2 id="client-apps-title">手机与电脑客户端</h2><span id="apps-updated" class="guide-badge">多端同步</span></div>
+  <p class="section-hint">墨阅（Moyue）移动端与桌面端应用，支持与 Kindle / Kobo 墨水屏设备通过 Readest 云端同步阅读进度。</p>
+  <div id="client-app-list" class="app-grid" aria-live="polite"><p class="loading">正在读取客户端列表…</p></div>
+  <noscript><p class="error">请启用 JavaScript 查看客户端列表，或直接查看 <code>apps.json</code>。</p></noscript>
+ </section>
+ <section class="usage-guide" id="usage-guide" aria-labelledby="usage-guide-title">
+  <div class="section-heading"><h2 id="usage-guide-title">完整使用流程</h2><span class="guide-badge">v0.3.19 图文演示</span></div>
+  <p class="section-hint">从选包安装到多渠道书库、精排竖排、查词云同步与 OTA 升级，按以下 6 步即可上手墨阅；需要全功能详解请查阅 <a href="manual.html">完整使用说明书（11 章 / 18 张实机模拟截图）</a>。</p>
+  <ol class="guide-steps">
+   <li class="guide-step">
+    <div class="guide-step-body">
+     <span class="guide-step-num">01</span>
+     <h3>选择适配包并安装到设备</h3>
+     <p>在上方设备列表中点选你的机型，核对设备信息里的固件版本，下载对应入口包：</p>
+     <ul>
+      <li><strong>Kindle（KUAL 入口包）</strong>：解压后将 <code>aristotle</code> 与 <code>extensions</code> 合并复制到 Kindle 根目录，弹出后在 KUAL 中点击「墨阅」启动。</li>
+      <li><strong>Kindle（独立书库入口包）</strong>：需已启用 SH Integration，解压到根目录后直接从 Kindle 原生书库点击「墨阅」启动。</li>
+      <li><strong>Kobo（NickelMenu 入口包）</strong>：解压到 Kobo 根目录（含隐藏目录 <code>.adds</code>），打开 NickelMenu 点击「墨阅」启动。</li>
+     </ul>
+    </div>
+    <figure class="guide-shot">
+     <img src="./guides/guide-home.png" alt="墨阅首页界面：阅读时钟、近期阅读、水墨桌宠与每日一句" loading="lazy" width="536" height="724">
+     <figcaption>首次启动即可看到首页阅读时钟、近期阅读、水墨桌宠与底部每日一句</figcaption>
+    </figure>
+   </li>
+   <li class="guide-step">
+    <div class="guide-step-body">
+     <span class="guide-step-num">02</span>
+     <h3>导入本地书籍（USB 或 Wi-Fi 传书）</h3>
+     <p>墨阅原生支持 EPUB / FB2 / TXT / PDF / MOBI / AZW3 等格式，提供两种便捷导书方式：</p>
+     <ul>
+      <li><strong>Wi-Fi 传书</strong>：在书库点击右上角传书图标，手机或电脑浏览器打开提示的局域网地址（或扫码）即可无线批量上传，无需数据线。</li>
+      <li><strong>USB 拷贝</strong>：连接电脑后将电子书直接拖入设备根目录的 <code>documents/</code> 文件夹，回到书库自动扫描识别。</li>
+     </ul>
+    </div>
+    <figure class="guide-shot">
+     <img src="./guides/guide-wifi.png" alt="墨阅 Wi-Fi 传书界面：显示局域网地址与二维码" loading="lazy" width="536" height="724">
+     <figcaption>局域网内扫码或输入地址即可一键批量上传 EPUB / TXT / PDF 书籍</figcaption>
+    </figure>
+   </li>
+   <li class="guide-step">
+    <div class="guide-step-body">
+     <span class="guide-step-num">03</span>
+     <h3>统一书库来源菜单与云书源直下</h3>
+     <p><code>v0.3.19</code> 将顶部切换统一收口为来源菜单，轻松管理 <strong>本地、墨阅云、坚果云、云书源、Z-Library</strong> 与微信读书：</p>
+     <ul>
+      <li><code>已下载</code> 归入内部筛选栏，一键按来源或阅读状态过滤书籍，书架更清爽。</li>
+      <li>重构后的 <strong>云书源</strong> 支持多源并发搜索、端上整书或自定义章节范围直下，以及统一后台下载器多任务并行。</li>
+     </ul>
+    </div>
+    <figure class="guide-shot">
+     <img src="./guides/guide-library.png" alt="墨阅书库界面：统一来源菜单与本地云端书籍管理" loading="lazy" width="536" height="724">
+     <figcaption>统一顶部来源菜单与内置筛选栏，多渠道书库与后台下载一目了然</figcaption>
+    </figure>
+   </li>
+   <li class="guide-step">
+    <div class="guide-step-body">
+     <span class="guide-step-num">04</span>
+     <h3>精排引擎、竖排古籍、字重合成与查词</h3>
+     <p>阅读时轻触屏幕中央唤出菜单，点击 <strong>Aa 排版</strong> 即可精细调节阅读版式：</p>
+     <ul>
+      <li><code>moyue-engine</code> 优先加载内嵌字体并优化黑白纯黑抗锯齿，支持无粗体字库自动合成字重。</li>
+      <li>支持 <strong>中文精排</strong>、<strong>竖排模式</strong>、实时状态栏与一键全刷去残影；长按正文单词约 380ms 即可呼出多词典查词与音标卡片。</li>
+     </ul>
+    </div>
+    <figure class="guide-shot">
+     <img src="./guides/guide-typeset.png" alt="墨阅排版面板：字体、字号、精排与竖排开关" loading="lazy" width="536" height="724">
+     <figcaption>丰富的墨水屏专属排版项，搭配开源中文字体获得纸书级观感</figcaption>
+    </figure>
+   </li>
+   <li class="guide-step">
+    <div class="guide-step-body">
+     <span class="guide-step-num">05</span>
+     <h3>墨阅云、跨端进度校准与多通道同步</h3>
+     <p>支持在墨水屏端直接注册登录墨阅云，并与 Android / macOS 客户端及微信读书独立同步：</p>
+     <ul>
+      <li>新增跨设备定位校准，Kindle / Kobo 与手机、电脑客户端之间无缝接续阅读进度、书签与笔记。</li>
+      <li>严格隔离不同渠道的同步通道，随时一键拉取或推送云端进度，互不串流干扰。</li>
+     </ul>
+    </div>
+    <figure class="guide-shot">
+     <img src="./guides/guide-sync.png" alt="墨阅阅读菜单与云同步状态" loading="lazy" width="536" height="724">
+     <figcaption>阅读页一键同步云端进度与批注，跨设备精准对齐章节位置</figcaption>
+    </figure>
+   </li>
+   <li class="guide-step">
+    <div class="guide-step-body">
+     <span class="guide-step-num">06</span>
+     <h3>双拼输入、实体键自适应与直连 OTA 升级</h3>
+     <p>进入底部 <strong>我的 → 设置</strong>，按设备硬件与个人习惯深度定制：</p>
+     <ul>
+      <li><strong>硬件自适应</strong>：KO 系列实体翻页键随 4 向屏幕旋转自动反转；无实体键或无蓝牙的机型自动隐藏对应设置项。</li>
+      <li><strong>直连优先 OTA 升级</strong>：优先通过高速直连通道断点续传升级，失败时自动回退边缘节点并支持安全回滚。</li>
+     </ul>
+    </div>
+    <figure class="guide-shot">
+     <img src="./guides/guide-settings.png" alt="墨阅设置页：显示刷新、双拼输入、水墨桌宠与 OTA 更新" loading="lazy" width="536" height="724">
+     <figcaption>集中管理刷新策略、双拼方案、水墨桌宠与在线 OTA 更新</figcaption>
+    </figure>
+   </li>
+  </ol>
+  <div class="guide-manual-cta">
+   <div>
+    <h3>需要更详细的图文教程与故障排查？</h3>
+    <p>完整说明书覆盖 Kindle / Kobo / Android / macOS 安装卸载、云书源直下、Z-Library、坚果云、查词词典、语音听书与常见问题。</p>
+   </div>
+   <a class="button" href="manual.html">阅读完整使用说明书</a>
+  </div>
+ </section>
+
+ <section class="fonts-section" id="fonts" aria-labelledby="fonts-title">
+  <div class="section-heading"><h2 id="fonts-title">常用开源阅读字体包</h2><span id="fonts-updated" class="guide-badge">SIL OFL-1.1 免费商用</span></div>
+  <p class="section-hint" id="fonts-hint">精选四款最适合墨水屏的开源中文字体（楷书 / 宋体 / 黑体 / 仿宋），解压后放入设备根目录 <code>fonts/</code> 文件夹即可在墨阅「Aa 排版」中切换。</p>
+  <div id="font-list" class="font-grid" aria-live="polite"><p class="loading">正在读取字体包列表…</p></div>
+  <noscript><p class="error">请启用 JavaScript 查看字体包列表，或直接查看 <code>fonts.json</code>。</p></noscript>
+ </section>
+
+ <section class="adapt-callout" id="adapt-callout" aria-labelledby="adapt-callout-title">
+  <h2 id="adapt-callout-title">需要其他机型？</h2>
+  <p class="adapt-callout-lead">没有对应安装包？前往适配中心，下载设备信息采集脚本并申请适配。</p>
+  <div class="adapt-callout-actions">
+   <a class="button" href="device.html#adapt">Kindle 适配中心</a>
+   <a class="button secondary kobo-button" href="device.html#kobo-adapt">Kobo 适配中心</a>
+   <div id="home-kobo-tools" class="tool-links" aria-live="polite"><span class="tool-pending">正在读取 Kobo 工具…</span></div>
+  </div>
+  <p class="adapt-callout-note">适配中心可采集设备信息、查询匹配进度，并下载安装包。</p>
+ </section>
+</main>
+<footer class="footer wrap"><span>墨阅电子书客户端</span><span>AGPL-3.0-or-later · 版本页附对应源码</span><a href="/moyue/downloads/moyue-service-source-20261117-kobo3.tar.gz">服务与工具源码</a></footer>
+</body>
+</html>

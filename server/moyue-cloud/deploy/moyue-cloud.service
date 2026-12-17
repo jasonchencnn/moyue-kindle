@@ -1,0 +1,40 @@
+[Unit]
+Description=Moyue Cloud sync service (native binary)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# 动态用户 + StateDirectory：无需手工建用户，/var/lib/moyue-cloud 自动可写。
+DynamicUser=yes
+StateDirectory=moyue-cloud
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/moyue-cloud
+Environment=MOYUE_BIND=127.0.0.1:8080
+Environment=MOYUE_OBJECT_ROOT=/var/lib/moyue-cloud/objects
+# 由 systemd 以 root 读取；文件权限 0600，内容见 deploy/.env.example。
+EnvironmentFile=/etc/moyue-cloud/service.env
+ExecStart=/usr/local/bin/moyue-cloud
+Restart=always
+RestartSec=3s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+UMask=0077
+LimitNOFILE=65536
+
+# 权限收敛：只保留监听回环/出站连接与本地文件所需能力。
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

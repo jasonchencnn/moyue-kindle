@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>百变主题 DIY · 墨阅</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="studio.css">
+  <script type="module" src="studio.mjs"></script>
+</head>
+<body>
+  <header class="app-bar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">墨</span>
+      <div><h1>百变主题 DIY</h1><span>墨阅主题工作室</span></div>
+    </div>
+    <div class="draft">
+      <label for="theme-name">主题</label>
+      <input id="theme-name" maxlength="60" value="书桌" autocomplete="off">
+      <span id="save-state">本地草稿</span>
+    </div>
+    <div class="file-tools">
+      <button id="import-theme">导入主题</button>
+      <button id="export-theme" class="primary">导出主题 <span aria-hidden="true">↓</span></button>
+      <input type="file" id="theme-file" accept=".json,application/json" hidden>
+    </div>
+  </header>
+  <nav class="page-bar" aria-label="主题页面">
+    <div id="page-tabs"></div>
+    <div class="mode" aria-label="操作模式">
+      <button id="edit-mode" aria-pressed="true">编辑</button>
+      <button id="preview-mode" aria-pressed="false">点按预览</button>
+    </div>
+  </nav>
+  <main class="workspace">
+    <aside class="layers pane" aria-label="模块与图层">
+      <div class="pane-heading"><h2>图层</h2><span id="layer-count"></span></div>
+      <div id="layer-tree"></div>
+      <form id="add-layer" class="add-layer">
+        <label class="sr-only" for="shape-type">新图层类型</label>
+        <select id="shape-type">
+          <option value="rectangle">矩形</option><option value="ellipse">椭圆</option>
+          <option value="line">线条</option><option value="text">文字</option><option value="button">按钮</option>
+        </select>
+        <button type="submit">＋ 添加</button>
+      </form>
+    </aside>
+    <section class="stage" aria-label="墨水屏画布">
+      <div class="board-meta"><span id="board-name"></span><span>480 × 640</span></div>
+      <div class="device">
+        <svg id="board" viewBox="0 0 480 640" role="group" aria-label="页面画板"></svg>
+      </div>
+      <div class="canvas-tools">
+        <button id="undo">撤销</button><button id="redo">重做</button>
+        <button id="hotspots" aria-pressed="true">显示热区</button>
+      </div>
+      <p id="hit-warning" role="status" hidden>不同跳转目标的热区有重叠。此预览优先响应上层热区。</p>
+    </section>
+    <aside class="inspector pane" aria-label="图层属性">
+      <div class="pane-heading"><h2>属性</h2></div>
+      <div id="properties"></div>
+    </aside>
+  </main>
+  <footer class="app-footer"><span id="message" role="status" aria-live="polite"></span><span>网页原型 · 设备画面以真机为准</span></footer>
+  <dialog id="svg-dialog">
+    <form id="svg-form">
+      <h2>粘贴 SVG 替换图层</h2>
+      <p>支持路径、基础形状和分组。请先将文字转曲，移除外链与样式。</p>
+      <label class="sr-only" for="svg-source">SVG 源码</label>
+      <textarea id="svg-source" spellcheck="false" required maxlength="24000" rows="8" placeholder="&lt;svg viewBox=&quot;0 0 24 24&quot;&gt;…&lt;/svg&gt;"></textarea>
+      <p id="svg-message" role="alert"></p>
+      <div class="dialog-actions"><button id="cancel-svg" type="button">取消</button><button class="primary">替换图层</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

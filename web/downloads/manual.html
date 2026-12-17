@@ -1,0 +1,595 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="墨阅（Moyue）官方完整使用说明书：覆盖 Kindle / Kobo v0.3.19 与 Android / macOS v0.1.4-engv2 的安装、传书、精排、词典、云书库、快捷控制、OTA 升级与紧急恢复。">
+<title>使用说明书 - 墨阅 Moyue（v0.3.19 / v0.1.4-engv2）</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body class="manual-page">
+<a class="skip" href="#manual-content">跳到正文目录</a>
+<header class="header wrap">
+ <a class="brand" href="./" aria-label="墨阅下载首页"><span class="brand-mark" aria-hidden="true">墨</span><span>墨阅 <small>使用说明书</small></span></a>
+ <nav aria-label="页面导航"><a href="./">全端下载</a><a href="./#client-apps">手机 / 电脑</a><a href="./#fonts">字体下载</a><a href="device.html#adapt">适配中心</a><a href="manual.html" aria-current="page">使用说明书</a><a href="feedback.html">反馈</a></nav>
+</header>
+
+<main class="wrap manual-shell">
+ <section class="manual-hero" aria-labelledby="manual-title">
+  <div class="manual-badges">
+   <span class="guide-badge">墨水屏 v0.3.19</span>
+   <span class="guide-badge kobo-badge">手机 / 电脑 v0.1.4-engv2</span>
+   <span class="manual-updated">更新日期：2026-12-15 · 含 18 张模拟实测截图</span>
+  </div>
+  <h1 id="manual-title">墨阅（Moyue）官方使用说明书</h1>
+  <p class="manual-lead">从选包校验、安装启动，到多渠道书库、纯 Rust <code>moyue-engine</code> v2 精排与竖排、离线词典与 AI 翻译、云书源直连、快捷控制面板、安全 OTA 升级与紧急恢复，一文掌握墨阅全端全部功能。</p>
+  <div class="manual-hero-actions">
+   <a class="button" href="./">前往下载中心选包</a>
+   <a class="button secondary" href="#ch-install">直接查看安装步骤</a>
+   <a class="button secondary" href="#ch-recovery">退出与紧急恢复</a>
+  </div>
+ </section>
+
+ <div class="manual-layout">
+  <aside class="manual-toc" aria-label="说明书目录">
+   <h2>目录导航</h2>
+   <ol>
+    <li><a href="#ch-overview">1. 支持设备与版本总览</a></li>
+    <li><a href="#ch-install">2. 各端安装与首次启动</a></li>
+    <li><a href="#ch-home-library">3. 首页与统一墨阅书库</a></li>
+    <li><a href="#ch-import">4. 导书、字体与词典安装</a></li>
+    <li><a href="#ch-reading">5. 沉浸阅读、按键与精排</a></li>
+    <li><a href="#ch-dict-ai">6. 离线查词与 AI 翻译</a></li>
+    <li><a href="#ch-cloud">7. 多渠道云书库与下载器</a></li>
+    <li><a href="#ch-tools">8. 快捷面板、输入法与听书</a></li>
+    <li><a href="#ch-apps">9. Android 与 macOS 指南</a></li>
+    <li><a href="#ch-ota">10. OTA 升级与卸载恢复</a></li>
+    <li><a href="#ch-faq">11. 常见问题与日志反馈</a></li>
+   </ol>
+  </aside>
+
+  <article id="manual-content" class="manual-article">
+
+   <!-- 第 1 章 -->
+   <section id="ch-overview" class="manual-section">
+    <div class="manual-sec-head"><span class="guide-step-num">01</span><h2>支持设备与版本总览</h2></div>
+    <p>墨阅是由纯 Rust 排版引擎 <code>moyue-engine</code> v2 驱动的跨平台电子书阅读客户端，原生为电子墨水屏（Kindle / Kobo）深度优化，同时提供 Android 与 macOS 客户端实现多端精准进度同步。</p>
+    <div class="manual-table-wrap">
+     <table class="manual-table">
+      <thead>
+       <tr>
+        <th>平台</th>
+        <th>当前最新版本</th>
+        <th>支持范围与运行要求</th>
+        <th>启动 / 安装方式</th>
+       </tr>
+      </thead>
+      <tbody>
+       <tr>
+        <td><strong>Kindle 墨水屏</strong></td>
+        <td><code>v0.3.19</code></td>
+        <td>已适配 39 个机型/固件分支（含 KO2/KO3、PW2–PW5、Kindle 8/10/11、Scribe 等）；需已越狱</td>
+        <td>KUAL 入口包，或启用 SH Integration 后的独立书库入口包</td>
+       </tr>
+       <tr>
+        <td><strong>Kobo 墨水屏</strong></td>
+        <td><code>v0.3.19</code></td>
+        <td>首批支持 Clara HD（N249）与 Libra 2（N418）；其余型号可通过适配中心提交报告自动适配</td>
+        <td>NickelMenu 入口包启动</td>
+       </tr>
+       <tr>
+        <td><strong>Android 手机 / 平板</strong></td>
+        <td><code>v0.1.4-engv2</code></td>
+        <td>Android 8.0 及以上，<code>arm64-v8a</code> 架构（已做 16 KB 页对齐）</td>
+        <td>官网直接下载 APK 安装（提供夸克备用链路）</td>
+       </tr>
+       <tr>
+        <td><strong>macOS 桌面端</strong></td>
+        <td><code>v0.1.4-engv2</code></td>
+        <td>macOS 12 及以上，Apple Silicon（M 系列芯片 <code>arm64</code>）</td>
+        <td>解压 ZIP 拖入「应用程序」</td>
+       </tr>
+       <tr>
+        <td><strong>iOS / iPadOS</strong></td>
+        <td>筹备中</td>
+        <td>TestFlight / App Store 上架准备中</td>
+        <td>暂未发版，请勿将 APK 或 macOS 包用于 iOS</td>
+       </tr>
+      </tbody>
+     </table>
+    </div>
+    <div class="manual-callout">
+     <strong>支持的电子书格式</strong>：原生支持 <strong>EPUB</strong>（含 EPUB3 脚注、内嵌字体与精排样式）、<strong>TXT</strong>（自动识别 UTF-8 / GBK / GB18030）、无 DRM 的 <strong>MOBI / AZW3（KF8）</strong>，以及 <strong>PDF / CBZ</strong>（固定版式自动裁边、适宽/适高与双页模式）。墨阅不包含任何越狱、破解或去 DRM 代码。
+    </div>
+   </section>
+
+   <!-- 第 2 章 -->
+   <section id="ch-install" class="manual-section">
+    <div class="manual-sec-head"><span class="guide-step-num">02</span><h2>各端安装与首次启动指南</h2></div>
+
+    <h3>2.1 Kindle 安装步骤（推荐先备份数据）</h3>
+    <ol class="manual-ol">
+     <li><strong>确认前提条件</strong>：设备需已完成越狱，且能正常打开 <strong>KUAL</strong>（或已安装包含 <strong>SH Integration</strong> 的 Universal Hotfix）。在 Kindle「设置 → 设备信息」中查看当前固件版本号。</li>
+     <li><strong>下载与校验安装包</strong>：在<a href="./#kindle-devices">官网 Kindle 设备列表</a>点选你的机型，核对固件范围后下载对应入口包（官网每个版本均附带直连下载、夸克备用链接及 SHA-256 校验值）。下载后可在电脑终端校验完整性：
+      <pre class="manual-code"><code># macOS / Linux
+shasum -a 256 moyue-*.zip
+
+# Windows (PowerShell)
+Get-FileHash moyue-*.zip -Algorithm SHA256</code></pre>
+     </li>
+     <li><strong>备份旧数据（升级用户必做）</strong>：若设备上已有旧版墨阅，先退出墨阅返回原系统，连接 USB 备份 <code>.aristotle/</code>（阅读进度、设置与索引）、<code>documents/</code>、<code>fonts/</code> 与 <code>dictionaries/</code>。</li>
+     <li><strong>解压合并到 Kindle 根目录</strong>：将下载的 <code>.zip</code> 在电脑上解压，将解压后的文件夹<strong>合并复制到 Kindle U 盘根目录</strong>（与 <code>documents/</code> 同级，切勿把 zip 原文件直接丢进去）：
+      <ul>
+       <li><strong>KUAL 入口包</strong>：包含 <code>aristotle/</code>（主程序与许可证）和 <code>extensions/aristotle/</code>（KUAL 菜单）。</li>
+       <li><strong>独立书库入口包（SH Integration）</strong>：额外包含 <code>documents/墨阅.sh</code> 及封面图标，无需进入 KUAL 即可直接从 Kindle 原生书架点击「墨阅」启动。</li>
+      </ul>
+     </li>
+     <li><strong>安全弹出并启动</strong>：等待文件复制完成后在电脑上「推出磁盘」再拔线。从原生书架点击「墨阅」封面图标，或打开 <strong>KUAL → 墨阅 → 启动墨阅</strong>。首次启动初始化字库与书库会比日常略慢几秒。</li>
+    </ol>
+    <div class="manual-callout warn">
+     <strong>未找到你的 Kindle 机型或固件？</strong> 请勿强行刷入不匹配的包（启动守卫会拦截以保护设备）。请前往 <a href="device.html#adapt">Kindle 适配中心</a>，下载采集工具（<code>moyue-center</code>）在 Kindle 运行，USB 取出生成的 <code>.txt</code> 设备报告上传即可自动匹配或排队适配。
+    </div>
+
+    <h3>2.2 Kobo 安装步骤</h3>
+    <ol class="manual-ol">
+     <li><strong>确认型号与前置条件</strong>：在 Kobo「设置 → 设备信息」核对型号（首批支持 Clara HD <code>N249</code> 与 Libra 2 <code>N418</code>），并确认已安装 <strong>NickelMenu</strong>。</li>
+     <li><strong>备份与解压合并</strong>：连接 USB 先备份书籍及 <code>.kobo/</code>、<code>.adds/</code> 目录；退出阅读器后，将官网下载的 Kobo NickelMenu 入口包解压，按包内目录合并复制到 Kobo 存储根目录并校验 SHA-256。</li>
+     <li><strong>启动墨阅</strong>：安全弹出后，在 Kobo 右下角点击 <strong>NickelMenu → 墨阅</strong> 即可启动。</li>
+     <li><strong>其他 Kobo 机型适配</strong>：Libra Colour、Clara BW / Colour、Sage、Elipsa 2E 等机型可在 <a href="device.html#kobo-adapt">Kobo 适配中心</a> 下载采集工具并上传 <code>report.txt</code> 触发自动适配构建。</li>
+    </ol>
+
+    <h3>2.3 Android 客户端安装（v0.1.4-engv2）</h3>
+    <ol class="manual-ol">
+     <li>在<a href="./#client-apps">官网「手机与电脑客户端」</a>区下载 Android APK（支持 Android 8.0+ 与 <code>arm64-v8a</code>，提供直连与夸克备用）。</li>
+     <li>在手机上直接点击 APK 安装，系统提示时允许「安装未知来源应用」；也可通过电脑执行 <code>adb install -r moyue-app-0.1.4-engv2-arm64.apk</code> 覆盖升级，不会丢失本地书库与排版偏好。</li>
+    </ol>
+
+    <h3>2.4 macOS 桌面端安装（v0.1.4-engv2）</h3>
+    <ol class="manual-ol">
+     <li>在<a href="./#client-apps">官网「手机与电脑客户端」</a>区下载 Apple Silicon（M 系列芯片）ZIP 安装包。</li>
+     <li>在访达中双击解压，将 <code>moyue_app.app</code>（或 <code>Moyue.app</code>）拖入「应用程序」文件夹。</li>
+     <li><strong>首次打开若提示「无法验证开发者」或「已损坏」</strong>（当前版本为 ad-hoc 本地签名、未做 Apple 公证）：请在「系统设置 → 隐私与安全性」底部点击「仍要打开」，或在终端执行一次去隔离属性命令：
+      <pre class="manual-code"><code>xattr -dr com.apple.quarantine /Applications/moyue_app.app</code></pre>
+     </li>
+    </ol>
+   </section>
+
+   <!-- 第 3 章 -->
+   <section id="ch-home-library" class="manual-section">
+    <div class="manual-sec-head"><span class="guide-step-num">03</span><h2>首页与统一墨阅书库</h2></div>
+
+    <h3>3.1 首页：时钟、继续阅读与水墨桌面宠物</h3>
+    <div class="manual-split">
+     <div class="manual-split-text">
+      <p>进入墨阅默认来到「首页」，顶部状态栏常驻实时时钟、下拉快捷面板入口、Wi-Fi 与电量，主体由 5 个可按需开关的组件构成：</p>
+      <ul>
+       <li><strong>阅读时钟卡</strong>：在「设置 → 首页组件 → 时钟样式」中可切换 <strong>4 种样式</strong>（大字+农历、大字+星期、单行精简、关闭）。</li>
+       <li><strong>正在阅读与水墨桌宠</strong>：展示当前阅读书籍、进度条与「继续阅读」按钮。v0.3.18 起新增 <strong>4 款水墨留白风桌面宠物</strong>（垂钓斗笠猫、荷叶龙猫、博士猫头鹰、水墨仙鹤），轻点宠物即可循环切换，也可在设置中隐藏。</li>
+       <li><strong>阅读统计条</strong>：实时显示今日阅读时长、连续阅读天数与本周累计小时。</li>
+       <li><strong>最近阅读</strong>：快速切换近期读过的书，支持多页翻看或点「全部书籍」进入书库。</li>
+       <li><strong>每日一句</strong>：底部展示精选书摘，点击右侧刷新按钮可随机换一句，也可进入名言库自行添加与收藏。</li>
+      </ul>
+     </div>
+     <figure class="manual-fig">
+      <a href="./guides/manual-home.png" target="_blank" rel="noopener"><img src="./guides/manual-home.png" alt="墨阅 v0.3.19 首页模拟测试截图：大字时钟、继续阅读卡片、阅读统计、最近阅读与每日一句" loading="lazy" width="632" height="840"></a>
+      <figcaption>首页（模拟实测截图）：集成大字时钟、继续阅读、阅读统计、最近阅读与每日一句</figcaption>
+     </figure>
+    </div>
+
+    <h3>3.2 统一「墨阅书库」与多渠道顶栏切换</h3>
+    <div class="manual-split reverse">
+     <div class="manual-split-text">
+      <p>v0.3.19 全面统一了书库顶栏的来源切换菜单，并将「已下载」收口到墨阅书库内部筛选条，避免本地与云端视图分裂：</p>
+      <ul>
+       <li><strong>顶部 6 渠道切换条</strong>：一键切换 <strong>墨阅书库</strong>、<strong>Readest</strong>、<strong>微信读书</strong>、<strong>坚果云</strong>、<strong>云书源</strong>、<strong>Z-Library</strong>。未启用的渠道可在「设置 → 书库渠道」关闭隐藏，界面更纯净。</li>
+       <li><strong>右上角工具图标</strong>：依次提供 <code>A-Z</code> 排序切换、云端同步、全库搜索、<strong>统一后台下载器</strong>、Wi-Fi 传书及列表/3×2 网格视图切换。</li>
+       <li><strong>内部子栏与筛选</strong>：按 <strong>书籍 / 书架 / 文件夹 / 系列 / 墨阅云</strong> 浏览，支持在内部筛选全部、在读、未读或已下载；每本书封面角落清晰标注 <strong>本地 / Readest / WeRead / 坚果云</strong> 来源角标。</li>
+       <li><strong>长按书籍操作</strong>：长按任意图书封面或条目可呼出底部操作单，支持查看详情、加入/移出自定义书架、标记已读/未读、查看单书阅读统计或删除本地文件。</li>
+      </ul>
+     </div>
+     <figure class="manual-fig">
+      <a href="./guides/manual-library.png" target="_blank" rel="noopener"><img src="./guides/manual-library.png" alt="墨阅 v0.3.19 书库模拟测试截图：顶栏六渠道切换、书籍书架文件夹系列墨阅云子栏与 3x2 网格封面" loading="lazy" width="632" height="840"></a>
+      <figcaption>墨阅书库（模拟实测截图）：顶栏统一来源菜单、3×2 网格与多渠道来源角标</figcaption>
+     </figure>
+    </div>
+   </section>
+
+   <!-- 第 4 章 -->
+   <section id="ch-import" class="manual-section">
+    <div class="manual-sec-head"><span class="guide-step-num">04</span><h2>导入书籍、自定义字体与离线词典</h2></div>
+
+    <h3>4.1 Wi-Fi 无线传书（推荐，免数据线）</h3>
+    <div class="manual-split">
+     <div class="manual-split-text">
+      <p>点击书库右上角的上传图标，或进入「设置 → Wi-Fi 传书」，即可在局域网内通过手机或电脑浏览器无线上传文件：</p>
+      <ol>
+       <li>确保手机/电脑与 Kindle / Kobo 连接在<strong>同一个 Wi-Fi</strong>。</li>
+       <li>手机直接扫屏幕二维码，或在电脑浏览器输入屏幕显示的局域网地址（例如 <code>http://192.168.1.23:8080</code>）。</li>
+       <li>将电子书拖入网页即可批量发送，墨水屏端实时显示传输进度与已收清单。</li>
+       <li><strong>一页全能传输</strong>：Wi-Fi 传书不仅支持 <strong>EPUB / TXT（含 GBK）/ MOBI / AZW3 / PDF</strong>，还支持直接上传 <strong>TTF / OTF 字体文件</strong> 与 <strong>JPG / PNG 休眠屏图片（≤ 5 MB）</strong>，自动归位到对应目录。</li>
+       <li>传完后点击底部「扫描」立即入库，不用时点击「停止传书」更省电。</li>
+      </ol>
+     </div>
+     <figure class="manual-fig">
+      <a href="./guides/manual-wifi.png" target="_blank" rel="noopener"><img src="./guides/manual-wifi.png" alt="墨阅 Wi-Fi 传书模拟测试截图：局域网地址、二维码、实时接收进度与支持格式列表" loading="lazy" width="632" height="840"></a>
+      <figcaption>Wi-Fi 传书（模拟实测截图）：支持扫码无线传书、传字体与传休眠壁纸</figcaption>
+     </figure>
+    </div>
+
+    <h3>4.2 USB 拷贝目录规范与本地扫描导入</h3>
+    <p>习惯用数据线拷贝的用户，可将文件直接放入设备存储根目录的对应文件夹，拔线后在书库点击「扫描」即可自动识别元数据与原厂阅读进度：</p>
+    <div class="manual-table-wrap">
+     <table class="manual-table">
+      <thead>
+       <tr>
+        <th>资源类型</th>
+        <th>Kindle 存放路径</th>
+        <th>Kobo 存放路径</th>
+        <th>格式说明</th>
+       </tr>
+      </thead>
+      <tbody>
+       <tr>
+        <td><strong>电子书</strong></td>
+        <td><code>/mnt/us/documents/</code>（支持子目录）</td>
+        <td><code>/mnt/onboard/</code>（或自定义书库目录）</td>
+        <td>EPUB、TXT、无 DRM MOBI / AZW3、PDF、CBZ</td>
+       </tr>
+       <tr>
+        <td><strong>自定义字体</strong></td>
+        <td><code>/mnt/us/fonts/</code></td>
+        <td><code>/mnt/onboard/fonts/</code></td>
+        <td><code>.ttf</code> / <code>.otf</code> / <code>.ttc</code>，建议同字族常规+粗体一并放入</td>
+       </tr>
+       <tr>
+        <td><strong>离线词典</strong></td>
+        <td><code>/mnt/us/dictionaries/</code>（同时兼容 KOReader 路径）</td>
+        <td><code>/mnt/onboard/dictionaries/</code> 或 <code>.adds/koreader/data/dict/</code></td>
+        <td>StarDict 格式（<code>.ifo</code> + <code>.idx</code> + <code>.dict.dz</code>）</td>
+       </tr>
+       <tr>
+        <td><strong>自定义休眠图</strong></td>
+        <td><code>/mnt/us/screensavers/</code></td>
+        <td><code>/mnt/onboard/screensavers/</code></td>
+        <td>JPG / JPEG / PNG（单张建议 ≤ 5 MB）</td>
+       </tr>
+      </tbody>
+     </table>
+    </div>
+
+    <h3>4.3 官网精选 4 款免费商用开源阅读字体</h3>
+    <p>墨阅内置思源黑体（中文）与 Literata（西文）。如需更接近纸书的观感，可在<a href="./#fonts">官网字体下载区</a>免费获取以下 4 款 SIL OFL-1.1 开源字体包，解压放入 <code>fonts/</code> 即可在阅读页「Aa 排版」实时切换（支持中文名识别）：</p>
+    <div class="manual-table-wrap">
+     <table class="manual-table">
+      <thead>
+       <tr>
+        <th>字体名称</th>
+        <th>风格与字重</th>
+        <th>推荐阅读题材</th>
+       </tr>
+      </thead>
+      <tbody>
+       <tr>
+        <td><strong>霞鹜文楷 Lite</strong>（v1.530）</td>
+        <td>现代楷书 · Regular + Medium</td>
+        <td>小说、散文、随笔（墨水屏人气最高，Lite 版体积减半、翻页轻快）</td>
+       </tr>
+       <tr>
+        <td><strong>思源宋体 CN</strong>（2.003R）</td>
+        <td>印刷宋体 · Regular + Bold</td>
+        <td>长篇小说、经典文学、人文社科（搭配「中文精排」呈现出版级横细竖粗）</td>
+       </tr>
+       <tr>
+        <td><strong>思源黑体 CN</strong>（2.005R）</td>
+        <td>现代黑体 · Regular + Bold</td>
+        <td>技术书籍、商业财经、小字号或低 DPI 机型（无衬线高对比度，清晰锐利）</td>
+       </tr>
+       <tr>
+        <td><strong>朱雀仿宋</strong>（v0.212）</td>
+        <td>古典仿宋 · Regular</td>
+        <td>古籍、诗词、传统文学（搭配「竖排模式」极具线装古籍韵味）</td>
+       </tr>
+      </tbody>
+     </table>
+    </div>
+   </section>
+
+   <!-- 第 5 章 -->
+   <section id="ch-reading" class="manual-section">
+    <div class="manual-sec-head"><span class="guide-step-num">05</span><h2>沉浸阅读、实体按键与 moyue-engine 精排</h2></div>
+
+    <h3>5.1 阅读手势、状态栏自定义与划线笔记</h3>
+    <div class="manual-split">
+     <div class="manual-split-text">
+      <ul>
+       <li><strong>点击分区与滑动</strong>：默认右侧点击或向左滑为下一页，左侧点击或向右滑为上一页；轻触屏幕<strong>顶部区域</strong>呼出阅读上下菜单栏，菜单关闭时自动清除残影。</li>
+       <li><strong>顶栏与底栏自定义</strong>：在阅读设置中进入「顶栏与底栏」，提供 <strong>完整 / 简约 / 沉浸 / 自定义</strong> 四套预设，支持自由组合书名、章节名、状态组合（Wi-Fi/亮度/电量/时间）、阅读进度条与本章剩余时长，且每分钟与翻页时实时刷新。</li>
+       <li><strong>目录、书签与笔记</strong>：支持二级折叠目录、页码滑动跳转、单页书签；划线高亮与批注会自动同步写入 Kindle 标准的 <code>My Clippings.txt</code> 以及每本书独立的 Markdown 笔记文件（位于 <code>aristotle-notes/</code>）。</li>
+      </ul>
+     </div>
+     <figure class="manual-fig">
+      <a href="./guides/manual-reader-bars.png" target="_blank" rel="noopener"><img src="./guides/manual-reader-bars.png" alt="墨阅阅读页顶栏与底栏自定义模拟测试截图：顶部实时预览条与完整简约沉浸预设" loading="lazy" width="632" height="840"></a>
+      <figcaption>阅读页顶栏与底栏（模拟实测截图）：支持 4 套样式预设与实时预览</figcaption>
+     </figure>
+    </div>
+
+    <h3>5.2 实体翻页键与触摸区域自定义（v0.3.19 新增）</h3>
+    <div class="manual-split reverse">
+     <div class="manual-split-text">
+      <p>针对 Kindle Oasis 2/3、Kobo Libra 2 等配备实体翻页键的机型，v0.3.19 带来了完整的按键自定义与硬件自适应能力：</p>
+      <ul>
+       <li><strong>反转上下翻页键</strong>：自由选择「上键下一页 / 下键上一页」或「上键上一页 / 下键下一页」，并在横竖屏 <strong>0° / 90° / 180° / 270° 四方向旋转</strong>时自动跟随物理握持方向，左右手单手握持都顺手。</li>
+       <li><strong>长按翻页键动作</strong>：支持配置长按切换章节等快捷操作。</li>
+       <li><strong>纯按键防误触</strong>：开启后在阅读页禁用触摸翻页，彻底防止握持边缘误触。</li>
+       <li><strong>触摸翻页区域</strong>：可按单手习惯调节左右点击比例（如左 30% / 右 70% 或左右对半 50%/50%）。</li>
+       <li><strong>硬件能力自适应</strong>：无实体按键机型（如 PW4）会自动隐藏实体按键设置项，界面保持简洁。</li>
+      </ul>
+     </div>
+     <figure class="manual-fig">
+      <a href="./guides/manual-keys.png" target="_blank" rel="noopener"><img src="./guides/manual-keys.png" alt="墨阅按键与触摸区域设置模拟测试截图：反转上下翻页键、长按动作、纯按键防误触与触摸比例" loading="lazy" width="632" height="840"></a>
+      <figcaption>按键与触摸区域（模拟实测截图）：自定义实体键方向、防误触与点击热区</figcaption>
+     </figure>
+    </div>
+
+    <h3>5.3 「Aa 排版」面板：中文精排、竖排与高级微调</h3>
+    <div class="manual-gallery">
+     <figure class="manual-fig">
+      <a href="./guides/manual-typeset.png" target="_blank" rel="noopener"><img src="./guides/manual-typeset.png" alt="墨阅 Aa 排版设置面板模拟测试截图：精排开关、横竖排、中文字体、西文字体、字号字重行距页边距" loading="lazy" width="536" height="724"></a>
+      <figcaption>Aa 排版面板（模拟实测截图）：顶部带正文实时预览，即调即看</figcaption>
+     </figure>
+     <figure class="manual-fig">
+      <a href="./guides/manual-vertical.png" target="_blank" rel="noopener"><img src="./guides/manual-vertical.png" alt="墨阅中文竖排模式模拟测试截图：右至左直排文字与 EPUB3 脚注角标" loading="lazy" width="536" height="724"></a>
+      <figcaption>中文竖排模式（模拟实测截图）：还原传统古籍从右至左直排阅读体验</figcaption>
+     </figure>
+    </div>
+    <p>阅读时点击顶部菜单中的 <strong>Aa 排版</strong>，由 <code>moyue-engine</code> v2 驱动的排版控制全部按单书自动记忆保存：</p>
+    <ul>
+     <li><strong>中文精排与内嵌字体优先级</strong>：开启「精排」后完整保留原书的居中标题、诗歌、引文与图注样式，同时仍允许你自由微调字号、行距、段距、首行缩进与字体；v0.3.19 优化了精排模式下内嵌字体优先级与黑白文字模式的纯黑抗锯齿描边。</li>
+     <li><strong>中 / 西文字体独立指定</strong>：分别选择中文字体与西文字体，外文与数字自动使用西文字体混排。</li>
+     <li><strong>2D 合成字重加粗</strong>：即使字体包只含常规字重（如细横画宋体），也能通过 <code>400–800</code> 字重微调获得扎实清晰、不糊墨的 300 DPI 加粗观感。</li>
+     <li><strong>精细版面参数</strong>：字号、字距、行距、段间距、首行缩进（2 字 / 无）、四边页边距、横排 / 竖排、屏幕四方向旋转、文字下划线 / 整行下划线、OpenCC 一键简繁转换。</li>
+     <li><strong>PDF / CBZ 固定版式专属控制</strong>：支持自动切白边、适宽 / 适高 / 整页缩放、全屏阅读、双页裁切（左到右 / 右到左漫画模式）与夜间保图模式。</li>
+    </ul>
+   </section>
+
+   <!-- 第 6 章 -->
+   <section id="ch-dict-ai" class="manual-section">
+    <div class="manual-sec-head"><span class="guide-step-num">06</span><h2>离线查词、脚注与 AI 大模型翻译</h2></div>
+
+    <div class="manual-gallery">
+     <figure class="manual-fig">
+      <a href="./guides/manual-dict.png" target="_blank" rel="noopener"><img src="./guides/manual-dict.png" alt="墨阅 300DPI 加粗排版与长按选词离线词典弹窗模拟测试截图：显示拼音释义与生词本高亮批注翻译按钮" loading="lazy" width="632" height="840"></a>
+      <figcaption>长按查词弹窗（模拟实测截图）：清晰展示词头、拼音/音标、词典名与快捷操作</figcaption>
+     </figure>
+     <figure class="manual-fig">
+      <a href="./guides/manual-dict-settings.png" target="_blank" rel="noopener"><img src="./guides/manual-dict-settings.png" alt="墨阅词典设置模拟测试截图：词典目录、大模型翻译配置、扫描本地词典与已安装词典列表" loading="lazy" width="632" height="840"></a>
+      <figcaption>词典与 AI 翻译设置（模拟实测截图）：支持本地 StarDict 扫描与 DeepSeek 等大模型配置</figcaption>
+     </figure>
+    </div>
+
+    <ul>
+     <li><strong>顺滑的长按选词体验</strong>：在正文长按任意词语（约 380 ms，内置防滚指容差与标点邻近回退）即可弹出离线释义卡片；支持加入生词本、高亮划线、写批注或发起整句翻译。</li>
+     <li><strong>内置词典 + 多词典一键切换</strong>：墨阅内置离线 ECDICT 英汉词典与音标字体；v0.3.18 修复了音标渲染，并在查词弹窗右上角显示当前词典名称，点击即可在多本本地 StarDict 词典间一键切换。</li>
+     <li><strong>EPUB 脚注弹窗</strong>：点击正文中的注释角标（支持 EPUB3 同页与跨文件脚注）直接以卡片弹窗查看注释，无需跳转打断阅读流。</li>
+     <li><strong>自备 StarDict 词典导入</strong>：将 StarDict 词典文件放入 <code>dictionaries/</code>（或保留在 KOReader 词典目录），进入「设置 → 词典 → 扫描本地词典」即可热重载并设为默认词典，首次查词秒出释义。</li>
+     <li><strong>AI 大模型翻译（手机扫码配对）</strong>：进入「设置 → 词典 → 大模型翻译」，支持用手机浏览器扫描屏幕二维码快捷填入 OpenAI 兼容接口地址（如 DeepSeek、SiliconFlow 等）与 API Key，避免在墨水屏上繁琐输入长密钥；更换服务地址时会自动清空旧密钥保障安全。</li>
+    </ul>
+   </section>
+
+   <!-- 第 7 章 -->
+   <section id="ch-cloud" class="manual-section">
+    <div class="manual-sec-head"><span class="guide-step-num">07</span><h2>多渠道云书库、云书源与统一后台下载器</h2></div>
+
+    <h3>7.1 墨阅云与跨设备精准同步</h3>
+    <div class="manual-split">
+     <div class="manual-split-text">
+      <ul>
+       <li><strong>全端账号注册与登录</strong>：v0.3.18 起，墨水屏端直接支持「墨阅云」新账号注册与登录，也支持用 Android / macOS 客户端扫描墨水屏二维码或输入 <strong>8 位配对码</strong> 一键免密配对登录。</li>
+       <li><strong>统一书库与精准定位</strong>：登录墨阅云后，支持上传本地书籍至云空间、从云端下载书籍、一键拉取/推送阅读进度。v0.3.18 完成了全端定位精校准，彻底消除墨水屏、手机与电脑间的细微页码偏差。</li>
+       <li><strong>退出登录零残留</strong>：退出墨阅云账号后，系统会自动清理云端缓存书目，保证本地书库清爽无残留。</li>
+      </ul>
+     </div>
+     <figure class="manual-fig">
+      <a href="./guides/manual-cloud-moyue.png" target="_blank" rel="noopener"><img src="./guides/manual-cloud-moyue.png" alt="墨阅云书库模拟测试截图：显示云空间配额、同步按钮、上传本地书与云端进度" loading="lazy" width="632" height="840"></a>
+      <figcaption>墨阅云书库（模拟实测截图）：支持云空间管理、一键同步进度与上传本地书</figcaption>
+     </figure>
+    </div>
+
+    <h3>7.2 云书源：书源管理、全源检索与区间直连下载（v0.3.19 重构）</h3>
+    <div class="manual-split reverse">
+     <div class="manual-split-text">
+      <p>v0.3.19 对云书源进行了深度重构，带来更自由的网文与在线追更体验：</p>
+      <ul>
+       <li><strong>书源管理</strong>：点击左上角「书源管理」可启用/停用/删除书源，点击右上角「+ 添加书源」支持扫码或在线导入自定义书源。</li>
+       <li><strong>全源并发检索</strong>：搜索一次即可同时检索全部已启用书源，结果卡片清晰标注所属书源标签。</li>
+       <li><strong>设备直连下载（解除 200 章限制）</strong>：改为设备直连源站下载并封装为本地 EPUB，不再受云端 200 章截断限制。</li>
+       <li><strong>全新下载弹窗与章节追更</strong>：下载弹窗展示最新章节名，支持 <strong>「全部下载」</strong>、<strong>「最新章节下载」</strong> 与 <strong>「第 [ ] 章 —— 第 [ ] 章」自定义区间下载</strong>；已下载的连载书目提供 <strong>「章节更新」</strong> 按钮，一键增量补齐至最新章节且保留原有阅读进度。</li>
+      </ul>
+     </div>
+     <figure class="manual-fig">
+      <a href="./guides/manual-booksource.png" target="_blank" rel="noopener"><img src="./guides/manual-booksource.png" alt="墨阅 v0.3.19 云书源模拟测试截图：书源管理下拉、添加书源、多源并发检索结果与来源标签" loading="lazy" width="632" height="840"></a>
+      <figcaption>云书源（模拟实测截图）：支持多书源并发检索、区间直连下载与一键追更</figcaption>
+     </figure>
+    </div>
+
+    <h3>7.3 Z-Library 端侧直连与坚果云 / Readest / 微信读书</h3>
+    <div class="manual-gallery">
+     <figure class="manual-fig">
+      <a href="./guides/manual-zlibrary.png" target="_blank" rel="noopener"><img src="./guides/manual-zlibrary.png" alt="墨阅 Z-Library 端侧直连模拟测试截图：显示今日剩余额度、搜索框、检索结果与下载立即阅读按钮" loading="lazy" width="632" height="840"></a>
+      <figcaption>Z-Library 端侧直连（模拟实测截图）：支持边缘加速、个人域名自动切换与直连下载</figcaption>
+     </figure>
+     <figure class="manual-fig">
+      <a href="./guides/manual-jianguoyun.png" target="_blank" rel="noopener"><img src="./guides/manual-jianguoyun.png" alt="墨阅坚果云 WebDAV 书库模拟测试截图：显示目录层级、筛选条与书籍下载打开状态" loading="lazy" width="632" height="840"></a>
+      <figcaption>坚果云 WebDAV（模拟实测截图）：支持多级文件夹浏览、离线下载与进度同步</figcaption>
+     </figure>
+    </div>
+    <ul>
+     <li><strong>Z-Library 端侧直连</strong>：内置中国大陆可用的 Cloudflare 边缘加速入口作为首选，登录账号后会自动提取并静默切换你的个人专属域名；支持在登录页下拉切换网址、刷新可用入口或手动添加自定义域名，实时展示今日剩余下载额度。</li>
+     <li><strong>坚果云（WebDAV）</strong>：在坚果云网页版生成「应用密码」填入登录页，即可浏览多级目录、按需下载电子书并同步未下载书目的进度。</li>
+     <li><strong>Readest 与微信读书</strong>：严格按书籍来源隔离同步通道，绝不串流。微信读书渠道默认关闭，需要时可在 <strong>「我的 → 设置 → 书库渠道」</strong> 中手动开启，支持微信扫码登录、整书下载离线阅读及联网后阅读时长补传。</li>
+     <li><strong>统一后台下载器（v0.3.19 新增）</strong>：点击书库顶栏的下载图标即可进入统一后台下载器，集中托管云书源、Z-Library、坚果云、墨阅云与微信读书的全部下载任务——<strong>切换页面或继续看书均不中断下载</strong>，进度条采用局部刷新彻底消除闪屏。</li>
+    </ul>
+   </section>
+
+   <!-- 第 8 章 -->
+   <section id="ch-tools" class="manual-section">
+    <div class="manual-sec-head"><span class="guide-step-num">08</span><h2>快捷控制面板、双拼输入法与进阶工具</h2></div>
+
+    <h3>8.1 全局顶部下拉快捷控制面板</h3>
+    <div class="manual-split">
+     <div class="manual-split-text">
+      <p>在任意界面（首页、书库、阅读页）从屏幕顶部向下滑动，或点击状态栏快捷图标，即可呼出全局快捷控制面板：</p>
+      <ul>
+       <li><strong>前光与自动亮度</strong>：一键开关前光、自动亮度传感器，并用滑块或 <code>- / +</code> 精细调节 24 级亮度（支持暖光的机型在设置中可调暖光色温）。</li>
+       <li><strong>屏幕方向与无线连接</strong>：快速切换竖屏 / 横屏旋转、Wi-Fi、飞行模式与蓝牙。</li>
+       <li><strong>蓝牙硬件自适应（v0.3.19）</strong>：支持蓝牙的机型（如 KO2/KO3/PW4）开启蓝牙后会自动回连已配对耳机，长按蓝牙磁贴直达蓝牙设置；无蓝牙硬件的机型会自动隐藏蓝牙开关。</li>
+       <li><strong>电源操作</strong>：一键触发睡眠、重启或关机（重启/关机带二次确认防误触）。</li>
+      </ul>
+     </div>
+     <figure class="manual-fig">
+      <a href="./guides/manual-quick-panel.png" target="_blank" rel="noopener"><img src="./guides/manual-quick-panel.png" alt="墨阅全局顶部下拉快捷控制面板模拟测试截图：前光亮度滑块、自动亮度、竖屏、Wi-Fi、飞行模式、蓝牙与电源按钮" loading="lazy" width="632" height="840"></a>
+      <figcaption>全局快捷控制面板（模拟实测截图）：任意页面顶部下拉即达</figcaption>
+     </figure>
+    </div>
+
+    <h3>8.2 全库搜索与双拼 / 联想输入法（v0.3.18 升级）</h3>
+    <div class="manual-split reverse">
+     <div class="manual-split-text">
+      <ul>
+       <li><strong>全拼 / 双拼自由切换</strong>：内置中文输入法键盘左上角提供 <strong>全拼 / 小鹤 / 自然</strong> 一键切换，支持多音节词组联想输入与繁简通搜（输入简体「红」也能匹配繁体《紅樓夢》）。</li>
+       <li><strong>单键局部刷新不闪屏</strong>：每个按键触发最小区域局部刷新，打字流畅跟手，告别全屏黑闪。</li>
+       <li><strong>多场景复用</strong>：同一套输入法无缝支持本地全库搜索（按书名/作者）、云书源与 Z-Library 检索、记笔记批注与账号表单输入。</li>
+      </ul>
+     </div>
+     <figure class="manual-fig">
+      <a href="./guides/manual-search-ime.png" target="_blank" rel="noopener"><img src="./guides/manual-search-ime.png" alt="墨阅全库搜索与中文输入法模拟测试截图：顶部搜索结果与底部全拼小鹤自然双拼切换键盘" loading="lazy" width="632" height="840"></a>
+      <figcaption>全库搜索与输入法（模拟实测截图）：支持全拼/小鹤/自然双拼与实时联想</figcaption>
+     </figure>
+    </div>
+
+    <h3>8.3 蓝牙 TTS 听书与更多实用工具</h3>
+    <div class="manual-split">
+     <div class="manual-split-text">
+      <ul>
+       <li><strong>蓝牙 TTS 语音听书</strong>：连接蓝牙耳机后可在阅读菜单开启听书，支持自定义在线 TTS API（如硅基流动等）与音色切换、<code>0.5x–2.0x</code> 语速微调、上/下一段切换，并支持「锁屏不断网」持续后台朗读。（无蓝牙机型自动隐藏 TTS 蓝牙项）</li>
+       <li><strong>自定义休眠屏</strong>：在设置中可选择当前书籍封面、封面+每日一句、封面+我的划线书摘，或从 <code>screensavers/</code> 选择自定义图片单张/轮播显示。</li>
+       <li><strong>PIN 锁屏密码</strong>：支持设置 4 位数字密码保护个人书库隐私。</li>
+       <li><strong>自定义网络代理</strong>：在「设置 → 网络代理」支持配置 HTTP / SOCKS5 代理服务器，方便特殊网络环境下访问云服务或 Z-Library。</li>
+       <li><strong>阅读日历与单书统计</strong>：在底部「我的」页面查看月度阅读打卡日历、每日阅读热力与每本书的累计阅读时长及预计读完时间。</li>
+      </ul>
+     </div>
+     <figure class="manual-fig">
+      <a href="./guides/manual-tts.png" target="_blank" rel="noopener"><img src="./guides/manual-tts.png" alt="墨阅 TTS 语音听书播放器模拟测试截图：锁屏不断网、当前朗读段落、音色切换与语速调节" loading="lazy" width="632" height="840"></a>
+      <figcaption>蓝牙 TTS 听书播放器（模拟实测截图）：支持锁屏不断网、音色与语速微调</figcaption>
+     </figure>
+    </div>
+   </section>
+
+   <!-- 第 9 章 -->
+   <section id="ch-apps" class="manual-section">
+    <div class="manual-sec-head"><span class="guide-step-num">09</span><h2>Android 与 macOS 客户端（v0.1.4-engv2）指南</h2></div>
+    <p>Android 与 macOS 客户端共享同一套纯 Rust <code>moyue-engine</code> v2 排版内核与墨阅云账户体系，让你在通勤手机、办公电脑与床头墨水屏之间无缝接力阅读：</p>
+    <div class="manual-two-col">
+     <div class="manual-card">
+      <h3>Android 移动端特色</h3>
+      <ul>
+       <li><strong>无双闪单帧翻页与多款动画</strong>：支持拟真、覆盖、滑动、淡入与无动画切换；采用单帧位图直出与代际防竞态队列，根治安卓翻页闪烁。</li>
+       <li><strong>本地导书与系统字体</strong>：支持直接导入手机本地 EPUB / TXT 书籍；自动识别 <code>/system/fonts</code> 简体中文字体并支持导入自定义 TTF / OTF / TTC。</li>
+       <li><strong>原生扫码配对墨水屏</strong>：在「同步 / 账号」页点击扫码，直接扫描 Kindle / Kobo 屏幕二维码或输入 8 位配对码即可完成双端账号绑定。</li>
+       <li><strong>分级返回防误退</strong>：系统返回键按「关闭弹层 → 返回书库 → 返回今日 → 2 秒内双击退出」分级响应。</li>
+      </ul>
+     </div>
+     <div class="manual-card">
+      <h3>macOS 桌面端特色</h3>
+      <ul>
+       <li><strong>工具栏即时排版与 5 种纸张配色</strong>：支持石膏白、护眼米、淡竹绿、曜石夜、OLED 纯黑五种配色，字号 16–40 px、行距 1.2–2.4、页边距 16–88 px 按书独立保存。</li>
+       <li><strong>摸鱼 / 隐身模式</strong>：一键切换无标题栏透明悬浮窗口，支持自动反色与任意拖动，退出后自动恢复标准窗口样式。</li>
+       <li><strong>受管书库与 Finder 直达</strong>：导入的书籍统一安全托管在沙盒书库目录，可一键在访达中打开或执行书库对账。</li>
+       <li><strong>多端配对与扩展书源</strong>：内置墨阅云优先视图、扫码/8 位码配对入口，并支持 Z-Library 端侧直连、坚果云与云书源。</li>
+      </ul>
+     </div>
+    </div>
+   </section>
+
+   <!-- 第 10 章 -->
+   <section id="ch-ota" class="manual-section">
+    <div class="manual-sec-head"><span class="guide-step-num">10</span><h2>在线更新（OTA）、安全退出、卸载与紧急恢复</h2></div>
+
+    <h3>10.1 内置安全 OTA 更新</h3>
+    <div class="manual-gallery">
+     <figure class="manual-fig">
+      <a href="./guides/manual-settings.png" target="_blank" rel="noopener"><img src="./guides/manual-settings.png" alt="墨阅系统设置首页模拟测试截图：前光、夜间模式、书库封面、暖光色温、首页组件与返回 Kindle / 打开 KUAL 按钮" loading="lazy" width="632" height="840"></a>
+      <figcaption>系统设置（模拟实测截图）：集中管理屏幕、首页组件、网络、渠道与退出入口</figcaption>
+     </figure>
+     <figure class="manual-fig">
+      <a href="./guides/manual-ota.png" target="_blank" rel="noopener"><img src="./guides/manual-ota.png" alt="墨阅软件更新 OTA 页面模拟测试截图：显示当前版本与最新版本、下载进度条与下载更新按钮" loading="lazy" width="632" height="840"></a>
+      <figcaption>内置软件更新（模拟实测截图）：直连加速优先、SHA-256 校验与失败自动回滚</figcaption>
+     </figure>
+    </div>
+    <ul>
+     <li><strong>更新入口</strong>：进入 <strong>我的 → 设置 → 软件更新</strong>（或在 KUAL 中选择「墨阅 → 检查更新（OTA）」）。</li>
+     <li><strong>直连加速 + 自动回退</strong>：优先走 Oracle 高速直连通道，支持 HTTP Range 断点续传；若遇网络波动会自动切换至 Cloudflare 备用通道。</li>
+     <li><strong>原子替换与绝对安全</strong>：下载完成后严格校验机型、固件与 SHA-256，采用原子替换安装且失败自动回滚；整个过程<strong>绝不触碰</strong>你的书籍、<code>.aristotle/</code> 阅读进度、自定义字体、词典与休眠图。</li>
+    </ul>
+
+    <h3>10.2 退出返回原系统与固件升级前注意</h3>
+    <ul>
+     <li><strong>安全退回 Kindle / Kobo 原系统（任选其一）</strong>：
+      <ol>
+       <li>在「设置」页面底部点击 <strong>「返回 Kindle」</strong>（或「打开 KUAL」）；</li>
+       <li>在书库页面<strong>长按「书库」标题约 1 秒</strong>退出；</li>
+       <li>在 KUAL 菜单选择「墨阅 → 返回 Kindle 系统」。</li>
+      </ol>
+     </li>
+     <li><strong>系统固件升级前必做</strong>：如曾开启过开机自启动 agent，升级原厂固件前请务必先在 KUAL 执行「墨阅 → 完全移除 agent」，并保留根目录的 <code>update.bin.tmp.partial/</code> 目录。</li>
+    </ul>
+
+    <h3>10.3 完整卸载步骤</h3>
+    <p>卸载不会删除你的电子书和 <code>My Clippings.txt</code>：</p>
+    <ol class="manual-ol">
+     <li>先退出墨阅回到原系统；如安装过开机自启动 agent，先在 KUAL 执行「墨阅 → 完全移除 agent」。</li>
+     <li>用 USB 连接电脑，删除根目录下的 <code>aristotle/</code>、<code>extensions/aristotle/</code> 以及 <code>documents/墨阅.sh</code>（如有）。</li>
+     <li>若不再保留阅读进度与偏好设置，再删除 <code>.aristotle/</code>（如需日后重装保留进度，请勿删除或先备份）。</li>
+    </ol>
+
+    <h3 id="ch-recovery">10.4 异常情况紧急恢复</h3>
+    <div class="manual-callout warn">
+     <ul>
+      <li><strong>界面偶发卡住</strong>：先尝试长按书库标题 1 秒退出，或长按电源键强制重启设备。</li>
+      <li><strong>开启自启动后无法进入原系统</strong>：重启或连接电脑后，在 Kindle U 盘根目录新建一个名为 <code>aristotle-disable</code> 的<strong>空文件</strong>（无扩展名），再重启设备即可跳过墨阅直接进入 Kindle 原生系统；排查修复后删除该文件即可恢复。</li>
+      <li><strong>USB 处于网络模式无法识别 U 盘</strong>：在 KUAL 选择「墨阅 → USB 磁盘模式 10 分钟」，连接电脑移走或重装 <code>aristotle/</code> 与 <code>extensions/aristotle/</code> 后重启。</li>
+      <li><strong>无 KUAL / 无 SSH 兜底</strong>：越狱环境在原系统启动后会执行 <code>/mnt/us/emergency.sh</code>，可写入 <code>sh /mnt/us/extensions/aristotle/agent/uninstall.sh</code> 重启恢复，完成后记得删除该脚本。</li>
+     </ul>
+    </div>
+   </section>
+
+   <!-- 第 11 章 -->
+   <section id="ch-faq" class="manual-section">
+    <div class="manual-sec-head"><span class="guide-step-num">11</span><h2>常见问题（FAQ）与问题反馈</h2></div>
+    <div class="manual-faq">
+     <details open>
+      <summary>问：导入书籍或字体后，书库 / 排版面板里看不到怎么办？</summary>
+      <p>请确认电子书位于 <code>documents/</code>（而非系统隐藏目录）且为无 DRM 文件，然后在书库点击「扫描」重新索引；字体文件需解压出 <code>.ttf</code> 或 <code>.otf</code> 本体放入根目录 <code>fonts/</code>（不要放 <code>.zip</code> 压缩包）。</p>
+     </details>
+     <details>
+      <summary>问：书库顶栏找不到「微信读书」入口？</summary>
+      <p>自 v0.3.14 起，微信读书渠道默认关闭隐藏以保持界面简洁。请前往 <strong>我的 → 设置 → 书库渠道</strong> 中手动开启「微信读书」，返回书库顶栏即可看到入口。</p>
+     </details>
+     <details>
+      <summary>问：Z-Library 检索超时或提示无法连接？</summary>
+      <p>请先进入 Z-Library 登录页点击「刷新可用网址」，优先选择内置的 Cloudflare 边缘加速入口；登录后系统会自动升级至你的个人专属域名。如当地网络仍受限，可在「设置 → 网络代理」配置 HTTP/SOCKS5 代理，或在 Z-Library 登录页手动添加自定义可用域名。</p>
+     </details>
+     <details>
+      <summary>问：如何向开发者反馈 Bug 或提交体验建议？</summary>
+      <p>请前往<a href="feedback.html">官网意见反馈页</a>提交，并尽量注明：<strong>设备型号、系统固件版本、墨阅版本号（我的 → 设置 → 关于）及复现步骤</strong>。如需附带运行日志，可在 USB 模式下提取 <code>/mnt/us/.aristotle/app.log</code>（上一次运行日志为 <code>app.log.1</code>）。提交前请勿包含个人账号密码或版权书籍文件。</p>
+     </details>
+    </div>
+   </section>
+
+  </article>
+ </div>
+</main>
+
+<footer class="footer wrap"><span>墨阅电子书客户端 · 官方使用说明书</span><span>适用版本：墨水屏 v0.3.19 / 客户端 v0.1.4-engv2</span><a href="./">返回下载中心</a><a href="feedback.html">问题反馈</a></footer>
+</body>
+</html>

@@ -1,0 +1,1 @@
+ALTER TABLE users ADD COLUMN quota_bytes BIGINT NOT NULL DEFAULT 104857600 CHECK (quota_bytes > 0);

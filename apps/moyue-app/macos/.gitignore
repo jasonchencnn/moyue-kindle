@@ -1,0 +1,8 @@
+# Flutter-related
+**/Flutter/ephemeral/
+**/Pods/
+.moyue-native/
+
+# Xcode-related
+**/dgph
+**/xcuserdata/

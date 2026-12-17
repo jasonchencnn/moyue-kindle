@@ -476,6 +476,33 @@ pub struct FontRegistry {
     prefer_reader_face: bool,
 }
 
+const WINDOWS_SYSTEM_FONTS: &[(&str, &str)] = &[
+    ("Microsoft YaHei", "C:/Windows/Fonts/msyh.ttc"),
+    ("Microsoft YaHei", "C:/Windows/Fonts/msyhbd.ttc"),
+    ("SimSun", "C:/Windows/Fonts/simsun.ttc"),
+    ("SimHei", "C:/Windows/Fonts/simhei.ttf"),
+    ("KaiTi", "C:/Windows/Fonts/simkai.ttf"),
+    ("FangSong", "C:/Windows/Fonts/simfang.ttf"),
+    ("DengXian", "C:/Windows/Fonts/Deng.ttf"),
+    ("DengXian", "C:/Windows/Fonts/Dengb.ttf"),
+    ("Noto Serif SC", "C:/Windows/Fonts/NotoSerifSC-Regular.otf"),
+    ("Noto Sans SC", "C:/Windows/Fonts/NotoSansSC-Regular.otf"),
+    ("Arial", "C:/Windows/Fonts/arial.ttf"),
+    ("Times New Roman", "C:/Windows/Fonts/times.ttf"),
+    ("Courier New", "C:/Windows/Fonts/cour.ttf"),
+];
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_user_fonts_dir(local_app_data: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let base = local_app_data.filter(|value| !value.is_empty())?;
+    Some(
+        PathBuf::from(base)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Fonts"),
+    )
+}
+
 impl Default for FontRegistry {
     fn default() -> Self {
         let system = [
@@ -526,13 +553,9 @@ impl Default for FontRegistry {
                 "Liberation Sans",
                 "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
             ),
-            ("Microsoft YaHei", "C:/Windows/Fonts/msyh.ttc"),
-            ("SimSun", "C:/Windows/Fonts/simsun.ttc"),
-            ("Arial", "C:/Windows/Fonts/arial.ttf"),
-            ("Times New Roman", "C:/Windows/Fonts/times.ttf"),
-            ("Courier New", "C:/Windows/Fonts/cour.ttf"),
         ]
         .into_iter()
+        .chain(WINDOWS_SYSTEM_FONTS.iter().copied())
         .filter(|(_, path)| Path::new(path).is_file())
         .map(|(name, path)| SystemFace {
             name,
@@ -540,13 +563,19 @@ impl Default for FontRegistry {
             face: OnceLock::new(),
         })
         .collect();
-        Self {
+        #[allow(unused_mut)]
+        let mut registry = Self {
             registered: Vec::new(),
             system,
             #[cfg(target_os = "android")]
             android: android_fonts(),
             ..Self::empty()
+        };
+        #[cfg(target_os = "windows")]
+        if let Some(dir) = windows_user_fonts_dir(std::env::var_os("LOCALAPPDATA")) {
+            registry.register_font_directory(dir);
         }
+        registry
     }
 }
 
@@ -809,8 +838,10 @@ impl FontRegistry {
             });
         let fixed = self.system.iter().map(|entry| {
             let rank = match entry.name {
-                "Songti SC" | "Noto Serif CJK SC" | "Noto Sans CJK SC" => 0,
-                "Hiragino Sans GB" | "WenQuanYi Zen Hei" | "Microsoft YaHei" | "SimSun" => 1,
+                "Songti SC" | "Noto Serif CJK SC" | "Noto Sans CJK SC" | "Noto Serif SC"
+                | "Noto Sans SC" => 0,
+                "Hiragino Sans GB" | "WenQuanYi Zen Hei" | "Microsoft YaHei" | "SimSun"
+                | "SimHei" | "KaiTi" | "FangSong" | "DengXian" => 1,
                 _ => 2,
             };
             (rank, entry.name)
@@ -835,22 +866,29 @@ impl FontRegistry {
     /// Return the candidate system family names for a Duokan or CSS generic family.
     pub fn family_aliases(family: &str) -> &'static [&'static str] {
         match family.to_ascii_uppercase().as_str() {
-            "DK-SONGTI" | "DK-XIAOBIAOSONG" | "DK-SERIF" => {
-                &["Songti SC", "Noto Serif CJK SC", "SimSun", "STSong"]
-            }
+            "DK-SONGTI" | "DK-XIAOBIAOSONG" | "DK-SERIF" => &[
+                "Songti SC",
+                "Noto Serif CJK SC",
+                "Noto Serif SC",
+                "SimSun",
+                "STSong",
+            ],
             "SERIF" => &[
                 "Times New Roman",
                 "DejaVu Serif",
                 "Noto Serif",
                 "Songti SC",
                 "Noto Serif CJK SC",
+                "Noto Serif SC",
                 "SimSun",
             ],
             "DK-HEITI" | "DK-XIHEITI" | "SANS-SERIF" => &[
                 "Hiragino Sans GB",
                 "Noto Sans CJK SC",
+                "Noto Sans SC",
                 "Microsoft YaHei",
                 "SimHei",
+                "DengXian",
                 "WenQuanYi Zen Hei",
                 "Arial",
                 "DejaVu Sans",
@@ -937,7 +975,15 @@ impl FontRegistry {
                 .filter(|(_, entry)| entry.name.eq_ignore_ascii_case(family))
                 .map(|(index, entry)| {
                     let stem = entry.path.to_string_lossy();
-                    let weight_at = if stem.contains(" Bold") { 700 } else { 400 };
+                    let file_stem = entry
+                        .path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default();
+                    let is_bold = stem.contains(" Bold")
+                        || file_stem.eq_ignore_ascii_case("msyhbd")
+                        || file_stem.eq_ignore_ascii_case("dengb");
+                    let weight_at = if is_bold { 700 } else { 400 };
                     (
                         distance(weight, italic, weight_at, stem.contains(" Italic")),
                         FontSource::System(index as u32),
@@ -1163,8 +1209,13 @@ impl BookFonts {
             "Songti SC",
             "DejaVu Sans",
             "Noto Sans CJK SC",
+            "Noto Sans SC",
+            "Noto Serif SC",
             "Hiragino Sans GB",
             "Microsoft YaHei",
+            "SimSun",
+            "SimHei",
+            "DengXian",
             "WenQuanYi Zen Hei",
             "Liberation Sans",
         ] {
@@ -1727,6 +1778,94 @@ mod tests {
         assert!(
             loaded_count <= MAX_ANDROID_CJK_FALLBACKS + MAX_ANDROID_LATIN_FALLBACKS,
             "unmapped symbol must not load unbounded Android font files, loaded {loaded_count}"
+        );
+    }
+
+    #[test]
+    fn windows_system_table_and_user_font_dir_cover_cjk_and_bold_faces() {
+        let paths: Vec<&str> = WINDOWS_SYSTEM_FONTS.iter().map(|(_, p)| *p).collect();
+        for required in [
+            "msyh.ttc",
+            "msyhbd.ttc",
+            "simsun.ttc",
+            "simhei.ttf",
+            "simkai.ttf",
+            "simfang.ttf",
+            "Deng.ttf",
+            "Dengb.ttf",
+            "NotoSerifSC-Regular.otf",
+            "NotoSansSC-Regular.otf",
+        ] {
+            assert!(
+                paths.iter().any(|path| path.ends_with(required)),
+                "missing Windows system font {required} in {paths:?}"
+            );
+        }
+
+        // Bold system face resolution distinguishes msyhbd.ttc / Dengb.ttf from regular faces.
+        let mut registry = FontRegistry::empty();
+        registry.system.push(SystemFace {
+            name: "Microsoft YaHei",
+            path: PathBuf::from("C:/Windows/Fonts/msyh.ttc"),
+            face: OnceLock::new(),
+        });
+        registry.system.push(SystemFace {
+            name: "Microsoft YaHei",
+            path: PathBuf::from("C:/Windows/Fonts/msyhbd.ttc"),
+            face: OnceLock::new(),
+        });
+        registry.system.push(SystemFace {
+            name: "DengXian",
+            path: PathBuf::from("C:/Windows/Fonts/Deng.ttf"),
+            face: OnceLock::new(),
+        });
+        registry.system.push(SystemFace {
+            name: "DengXian",
+            path: PathBuf::from("C:/Windows/Fonts/Dengb.ttf"),
+            face: OnceLock::new(),
+        });
+        assert_eq!(
+            registry.sources("Microsoft YaHei", 400, false)[0],
+            FontSource::System(0)
+        );
+        assert_eq!(
+            registry.sources("Microsoft YaHei", 700, false)[0],
+            FontSource::System(1)
+        );
+        assert_eq!(
+            registry.sources("DengXian", 700, false)[0],
+            FontSource::System(3)
+        );
+
+        // User font directory under %LOCALAPPDATA%\Microsoft\Windows\Fonts scans .ttf/.otf/.ttc.
+        let temp = tempfile::tempdir().unwrap();
+        assert!(windows_user_fonts_dir(None).is_none());
+        assert!(windows_user_fonts_dir(Some(std::ffi::OsString::new())).is_none());
+        let user_fonts =
+            windows_user_fonts_dir(Some(temp.path().as_os_str().to_os_string())).unwrap();
+        assert_eq!(
+            user_fonts,
+            temp.path().join("Microsoft").join("Windows").join("Fonts")
+        );
+        std::fs::create_dir_all(&user_fonts).unwrap();
+        let sans_sc = &include_bytes!("../tests/fixtures/NotoSansSC-subset.otf")[..];
+        std::fs::write(user_fonts.join("NotoSansSC-User.otf"), sans_sc).unwrap();
+        std::fs::write(user_fonts.join("ReaderBase.ttf"), BASE).unwrap();
+        std::fs::write(user_fonts.join("Collection.ttc"), build_ttc(&[BASE])).unwrap();
+        std::fs::write(user_fonts.join("notes.txt"), b"ignored").unwrap();
+
+        let mut user_registry = FontRegistry::empty();
+        user_registry.register_font_directory(&user_fonts);
+        let families = user_registry.available_families();
+        assert!(
+            families.iter().any(|name| name.contains("Noto Sans SC")),
+            "expected user OTF font in {families:?}"
+        );
+        assert!(
+            families
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("ReaderBase")),
+            "expected user TTF/TTC font in {families:?}"
         );
     }
 }
