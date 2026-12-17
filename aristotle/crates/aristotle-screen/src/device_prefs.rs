@@ -261,6 +261,12 @@ pub const TIMEZONES: &[TimezoneOption] = &[
         label_en: "Chicago (UTC-6/-5)",
     },
     TimezoneOption {
+        id: "America/Denver",
+        posix_tz: "MST7MDT,M3.2.0,M11.1.0",
+        label_zh: "丹佛 (UTC-7/-6)",
+        label_en: "Denver (UTC-7/-6)",
+    },
+    TimezoneOption {
         id: "America/Los_Angeles",
         posix_tz: "PST8PDT,M3.2.0,M11.1.0",
         label_zh: "洛杉矶 (UTC-8/-7)",

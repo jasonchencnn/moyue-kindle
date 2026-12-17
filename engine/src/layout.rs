@@ -39,8 +39,9 @@ pub const MIN_FONT_SIZE_PX: u32 = 16;
 
 /// 正文最大字号（像素）。
 ///
-/// 来源：`docs/design/README.md` §3「用户可调，范围 32–80 px」。
-pub const MAX_FONT_SIZE_PX: u32 = 80;
+/// 放宽至 200px（300 DPI 下支持至 48pt），满足大字阅读与长辈模式需求，
+/// 确保排版面板上限（36.0pt / 150px @ 300 DPI）不会被底层截断。
+pub const MAX_FONT_SIZE_PX: u32 = 200;
 
 /// 最小行高（百分比）。
 ///

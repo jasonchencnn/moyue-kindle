@@ -8,6 +8,14 @@ are its section below.
 
 ## [Unreleased]
 
+## [0.3.22] - 2026-12-17
+
+- 修复精排模式插图显示不全与比例失真：修正首行缩进（`2em`）段落内嵌宽图、CSS `width`/`height` 与 HTML 属性冲突、上下大边距高图、嵌套 `<svg><image>` 位图及多看单图外包超链接等场景的尺寸预算与裁切问题。
+- 完善 `moyue-engine` HTML/EPUB 表格排版与渲染引擎：完整支持 `<caption>`、`<colgroup>` 列宽、`<thead>`/`<tbody>`/`<tfoot>` 结构排序、`colspan`/`rowspan` 交错跨行跨列、`valign` 垂直对齐、单元格内 `<p>` 缩进与间距重置、嵌套子表格不越界、单元格插图、`border-spacing` 分离边框、跨页长表自动重复表头，以及超长单行单元格安全跨页拆分。
+- 新增 Kindle（`/mnt/us`）与 Kobo（`/mnt/onboard`）本地文件管理器界面，支持浏览目录与安全删除本地文件。
+- 扩展正文字号上限至 `36.0pt` / `200px`（`MAX_FONT_SIZE_PX = 200`）满足大字与长辈阅读需求，优化排版面板字体标签按实际宽度动态分页。
+- 时区设置新增丹佛（`America/Denver`，UTC-7/-6）选项。
+
 ## [0.3.21] - 2026-12-16
 
 - 修复 PDF 排版错乱与 80MB+ 大文件无法打开：`.pdf` 回切流式 MuPDF 渲染路径并提升大文件上限至 256 MiB（低峰值内存加载与大图/嵌入流过滤），重写基于坐标的文本重排（支持 `Td/TD/Tm` 换行、`TJ` 字距、`Do` Form XObject 递归与双栏重排）。

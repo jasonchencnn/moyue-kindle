@@ -1302,65 +1302,64 @@ const SMALL_LOW_DPI_MINE: MineSpec = MineSpec {
     tile_gap: 12,
     tile_row_gap: 12,
     stats_columns: 2,
-    streak_pad: 14,
+    streak_pad: 12,
     account_btn_h: 72,
-    account_h: 128,
-    entry_row_h: 106,
+    account_h: 124,
+    entry_row_h: 78,
     entry_pad: 8,
-    entry_gap: 12,
-    foot_gap: 16,
+    entry_gap: 8,
+    foot_gap: 12,
     fill_entries: false,
 };
 
 /// A 6-inch mid-DPI panel: Paperwhite 1/2.
 const SMALL_MID_DPI_MINE: MineSpec = MineSpec {
-    header_h: 96,
-    body_pad: 8,
-    section_gap: 10,
-    section_weight: 0,
-    tile_h: 128,
-    tile_pad: 10,
-    tile_gap: 14,
-    tile_row_gap: 14,
-    stats_columns: 2,
-    streak_pad: 16,
-    account_btn_h: 76,
-    account_h: 132,
-    entry_row_h: 106,
-    entry_pad: 8,
-    entry_gap: 12,
-    foot_gap: 16,
-    fill_entries: false,
-};
-
-/// A 6-inch high-DPI panel: Paperwhite 3/4. The tile heights and section
-/// gaps the 600 x 800 rhythm squeezed are restored, without dropping the
-/// entries below a full touch target.
-const COMPACT_HI_DPI_MINE: MineSpec = MineSpec {
-    header_h: 112,
+    header_h: 92,
     body_pad: 8,
     section_gap: 8,
     section_weight: 0,
-    tile_h: 132,
-    tile_pad: 12,
+    tile_h: 126,
+    tile_pad: 9,
+    tile_gap: 14,
+    tile_row_gap: 12,
+    stats_columns: 2,
+    streak_pad: 12,
+    account_btn_h: 76,
+    account_h: 126,
+    entry_row_h: 80,
+    entry_pad: 8,
+    entry_gap: 8,
+    foot_gap: 12,
+    fill_entries: false,
+};
+
+/// A 6-inch high-DPI panel: Paperwhite 3/4. Balanced vertical rhythm so the
+/// 4x2 entry grid clears the bottom Kindle/KUAL action buttons cleanly.
+const COMPACT_HI_DPI_MINE: MineSpec = MineSpec {
+    header_h: 104,
+    body_pad: 8,
+    section_gap: 8,
+    section_weight: 0,
+    tile_h: 130,
+    tile_pad: 11,
     tile_gap: 16,
     tile_row_gap: 12,
     stats_columns: 2,
     streak_pad: 10,
     account_btn_h: 76,
     account_h: 104,
-    entry_row_h: 70,
+    entry_row_h: 82,
     entry_pad: 8,
     entry_gap: 8,
-    foot_gap: 8,
+    foot_gap: 12,
     fill_entries: false,
 };
 
 /// A 6.8 to 7-inch flagship panel: Paperwhite 5/6, Oasis 2/3.
 const MEDIUM_7_INCH_MINE: MineSpec = MineSpec {
     header_h: 112,
-    body_pad: 28,
-    section_gap: 28,
+    body_pad: 24,
+    section_gap: 24,
     section_weight: 0,
     tile_h: 156,
     tile_pad: 20,
@@ -1370,10 +1369,10 @@ const MEDIUM_7_INCH_MINE: MineSpec = MineSpec {
     streak_pad: 18,
     account_btn_h: 80,
     account_h: 136,
-    entry_row_h: 106,
+    entry_row_h: 96,
     entry_pad: 8,
-    entry_gap: 12,
-    foot_gap: 24,
+    entry_gap: 10,
+    foot_gap: 18,
     fill_entries: false,
 };
 

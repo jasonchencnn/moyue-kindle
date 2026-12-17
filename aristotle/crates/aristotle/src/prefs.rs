@@ -672,6 +672,9 @@ pub struct Prefs {
     /// Whether wall-clock times use 24-hour format (default: true).
     #[serde(default = "yes")]
     pub clock_24h: bool,
+    /// Whether to automatically calibrate timezone and network time when online (default: true).
+    #[serde(default = "yes")]
+    pub auto_time_sync: bool,
     /// User-selected IANA timezone id (e.g. `"Asia/Shanghai"`).
     #[serde(default)]
     pub timezone: Option<String>,
@@ -945,6 +948,7 @@ impl Default for Prefs {
             writing_mode: 0,
             reader_bars: ReaderBarPrefs::default(),
             clock_24h: true,
+            auto_time_sync: true,
             timezone: None,
             clock_offset_secs: 0,
             invert_page_keys: false,

@@ -65,6 +65,7 @@ mod device;
 mod device_settings;
 mod dict;
 mod downloader;
+mod file_manager;
 mod fonts;
 mod jianguoyun;
 mod launcher;
@@ -176,6 +177,7 @@ use aristotle_ui::screens::search as ui_search;
 use aristotle_ui::screens::settings::{self as set_ui, SystemView, LIGHT_PRESETS, SLEEP_MINUTES};
 use aristotle_ui::screens::sleep;
 use aristotle_ui::screens::sleep_images as ui_sleep_images;
+use aristotle_ui::screens::file_manager as fm_ui;
 use aristotle_ui::screens::time_settings as time_ui;
 use aristotle_ui::screens::translate_settings as translate_set_ui;
 #[cfg(feature = "tts")]
@@ -1328,6 +1330,16 @@ enum Screen {
     Downloads {
         back: SoonBack,
         view: aristotle_ui::screens::downloads::DownloadsUi,
+    },
+    /// Local storage file manager (view & delete files on Kindle/Kobo).
+    FileManager {
+        ids: fm_ui::FileManagerUi,
+        rel_dir: String,
+        page: usize,
+        entries: Vec<file_manager::LocalEntry>,
+        pending_delete: Option<String>,
+        detail: Option<String>,
+        message: Option<String>,
     },
 }
 
@@ -2604,6 +2616,7 @@ impl App {
             Screen::Network(ns) => ns.frame.as_ref().map(|f| f.loading),
             Screen::WifiTransfer { view, .. } => Some(view.loading),
             Screen::Downloads { view, .. } => Some(view.loading),
+            Screen::FileManager { ids, .. } => Some(ids.loading),
             Screen::Marks { loading, .. } => Some(*loading),
             _ => None,
         }
@@ -5453,15 +5466,32 @@ impl App {
             .position(|f| f.name == self.prefs.font_latin_in_use())
             .unwrap_or(0);
         ui_typeset::set_active_letter_spacing_hundredths(self.prefs.letter_spacing_hundredths());
+        let size = self.ui.bounds().size();
+        let cjk_page = ui_typeset::font_page_for_selection(
+            &mut self.ui.text,
+            &self.styles,
+            size,
+            &cjk_fonts,
+            selected_cjk,
+            true,
+        );
+        let latin_page = ui_typeset::font_page_for_selection(
+            &mut self.ui.text,
+            &self.styles,
+            size,
+            &latin_fonts,
+            selected_latin,
+            false,
+        );
         ui_typeset::TypesetView {
             title,
             author,
             cjk_fonts,
             selected_cjk_font: selected_cjk,
-            cjk_page: selected_cjk / ui_typeset::FONTS_PER_PAGE,
+            cjk_page,
             latin_fonts,
             selected_latin_font: selected_latin,
-            latin_page: selected_latin / ui_typeset::FONTS_PER_PAGE,
+            latin_page,
             size_index: self.prefs.size.min(ui_typeset::SIZES_PX.len() - 1),
             font_size_half_pt: self.prefs.font_size_half_pt(),
             spacing_index: self.prefs.spacing.min(ui_typeset::SPACING_RATIO.len() - 1),
@@ -5647,22 +5677,29 @@ impl App {
         }
         let mut prefs_changed = false;
         match id {
-            a::PREV_CJK_PAGE => view.cjk_page = view.cjk_page.saturating_sub(1),
-            a::NEXT_CJK_PAGE => {
-                let last = view.cjk_fonts.len().saturating_sub(1) / ui_typeset::FONTS_PER_PAGE;
-                view.cjk_page = (view.cjk_page + 1).min(last);
+            a::PREV_CJK_PAGE => {
+                let last = ui_typeset::cjk_font_page_count(view.cjk_fonts.len()).saturating_sub(1);
+                view.cjk_page = view.cjk_page.min(last).saturating_sub(1);
             }
-            a::PREV_LATIN_PAGE => view.latin_page = view.latin_page.saturating_sub(1),
+            a::NEXT_CJK_PAGE => {
+                let last = ui_typeset::cjk_font_page_count(view.cjk_fonts.len()).saturating_sub(1);
+                view.cjk_page = (view.cjk_page.min(last) + 1).min(last);
+            }
+            a::PREV_LATIN_PAGE => {
+                let last =
+                    ui_typeset::latin_font_page_count(view.latin_fonts.len()).saturating_sub(1);
+                view.latin_page = view.latin_page.min(last).saturating_sub(1);
+            }
             a::NEXT_LATIN_PAGE => {
-                let last = view.latin_fonts.len().saturating_sub(1) / ui_typeset::FONTS_PER_PAGE;
-                view.latin_page = (view.latin_page + 1).min(last);
+                let last =
+                    ui_typeset::latin_font_page_count(view.latin_fonts.len()).saturating_sub(1);
+                view.latin_page = (view.latin_page.min(last) + 1).min(last);
             }
             i if (a::CJK_FONT_BASE..a::LATIN_FONT_BASE).contains(&i) => {
                 let idx = (i - a::CJK_FONT_BASE) as usize;
                 if let Some(font) = view.cjk_fonts.get(idx) {
                     let name = font.name.clone();
                     view.selected_cjk_font = idx;
-                    view.cjk_page = idx / ui_typeset::FONTS_PER_PAGE;
                     self.apply_reading_font(crate::fonts::FontTarget::Cjk, &name);
                 }
             }
@@ -5671,7 +5708,6 @@ impl App {
                 if let Some(font) = view.latin_fonts.get(idx) {
                     let name = font.name.clone();
                     view.selected_latin_font = idx;
-                    view.latin_page = idx / ui_typeset::FONTS_PER_PAGE;
                     self.apply_reading_font(crate::fonts::FontTarget::Latin, &name);
                 }
             }
@@ -7201,7 +7237,9 @@ impl App {
                 if let Some(net) = networks.get(idx) {
                     let msg = match aristotle_hal::wifi::connect(&net.ssid, None) {
                         Ok(()) => {
-                            self.time_sync.schedule_auto(Duration::from_secs(4));
+                            if self.prefs.auto_time_sync {
+                                self.time_sync.schedule_auto(Duration::from_secs(4));
+                            }
                             Some(tr(Msg::DeviceSettingsWifiConnecting).to_string())
                         }
                         Err(e) => Some(e.to_string()),
@@ -8281,6 +8319,7 @@ impl App {
             status: facts.status_line(),
             now_display: &now_display,
             clock_24h: self.prefs.clock_24h,
+            auto_sync: self.prefs.auto_time_sync,
             timezone_id: tz_id,
             syncing: self.time_sync.is_syncing(),
             message: message.as_deref(),
@@ -8351,6 +8390,15 @@ impl App {
                 self.home_clock = (u32::MAX, u32::MAX);
                 self.save_prefs();
             }
+            time_ui::action::AUTO_SYNC => {
+                self.prefs.auto_time_sync = !self.prefs.auto_time_sync;
+                self.save_prefs();
+                if self.prefs.auto_time_sync {
+                    self.time_sync.start_manual(wake::signal);
+                } else {
+                    self.time_sync.cancel_auto();
+                }
+            }
             time_ui::action::SYNC_NET => {
                 self.time_sync.start_manual(wake::signal);
             }
@@ -8391,6 +8439,208 @@ impl App {
             _ => {}
         }
         self.show_time_settings(Refresh::Auto, page, settings_page, msg)?;
+        Ok(Flow::Continue)
+    }
+
+    fn show_file_manager(
+        &mut self,
+        refresh: Refresh,
+        rel_dir: String,
+        page: usize,
+        pending_delete: Option<String>,
+        detail: Option<String>,
+        message: Option<String>,
+    ) -> Result<(), Error> {
+        let zh = aristotle_i18n::language().starts_with("zh");
+        let (entries, err_msg) = match file_manager::list_dir(&self.root, &rel_dir) {
+            Ok(list) => (list, None),
+            Err(e) => (Vec::new(), Some(format!("{e}"))),
+        };
+        let effective_msg = message.or(err_msg);
+        let rows: Vec<fm_ui::FileRow> = entries
+            .iter()
+            .map(|e| fm_ui::FileRow {
+                name: e.name.clone(),
+                is_dir: e.is_dir,
+                size_label: if e.is_dir {
+                    if zh {
+                        "文件夹".to_string()
+                    } else {
+                        "Folder".to_string()
+                    }
+                } else {
+                    file_manager::format_size(e.size)
+                },
+                protected: e.protected,
+            })
+            .collect();
+        let display_path = if rel_dir.is_empty() {
+            self.root.display().to_string()
+        } else {
+            self.root.join(&rel_dir).display().to_string()
+        };
+        let facts = Facts::status(&self.battery);
+        let view = fm_ui::FileManagerView {
+            status: facts.status_line(),
+            current_path: &display_path,
+            can_go_up: !rel_dir.is_empty(),
+            rows: &rows,
+            pending_delete: pending_delete.as_deref(),
+            detail: detail.as_deref(),
+            message: effective_msg.as_deref(),
+        };
+        let (tree, ids) = fm_ui::FileManagerUi::build(&mut self.ui.text, &self.styles, &view);
+        self.ui.set_tree_with(tree, refresh);
+        self.ui.layout();
+        let total = self.ui.tree.page(ids.list).1.max(1);
+        let clamped_page = page.min(total - 1);
+        if clamped_page > 0 {
+            self.ui.tree.set_page(ids.list, clamped_page);
+            self.ui.layout();
+        }
+        ids.sync_pager(&mut self.ui.tree);
+        self.screen = Screen::FileManager {
+            ids,
+            rel_dir,
+            page: clamped_page,
+            entries,
+            pending_delete,
+            detail,
+            message: effective_msg,
+        };
+        self.render_ui()
+    }
+
+    fn repaint_file_manager(&mut self, refresh: Refresh) -> Result<(), Error> {
+        let Screen::FileManager {
+            rel_dir,
+            page,
+            pending_delete,
+            detail,
+            message,
+            ..
+        } = &self.screen
+        else {
+            return Ok(());
+        };
+        let (rel_dir, page, pending_delete, detail, message) = (
+            rel_dir.clone(),
+            *page,
+            pending_delete.clone(),
+            detail.clone(),
+            message.clone(),
+        );
+        self.show_file_manager(refresh, rel_dir, page, pending_delete, detail, message)
+    }
+
+    fn on_file_manager_event(&mut self, ev: UiEvent) -> Result<Flow, Error> {
+        let UiEvent::Action { id, .. } = ev else {
+            return Ok(Flow::Continue);
+        };
+        let (rel_dir, page, entries, pending_delete) = match &mut self.screen {
+            Screen::FileManager {
+                ids,
+                rel_dir,
+                page,
+                entries,
+                pending_delete,
+                ..
+            } => {
+                if id == fm_ui::action::BACK {
+                    return self.show_mine(Refresh::Full).map(|_| Flow::Continue);
+                }
+                if ids.handle_pager(&mut self.ui.tree, id) {
+                    *page = self.ui.tree.page(ids.list).0;
+                    self.render_ui()?;
+                    return Ok(Flow::Continue);
+                }
+                (
+                    rel_dir.clone(),
+                    *page,
+                    entries.clone(),
+                    pending_delete.clone(),
+                )
+            }
+            _ => return Ok(Flow::Continue),
+        };
+        let zh = aristotle_i18n::language().starts_with("zh");
+        match id {
+            fm_ui::action::UP_DIR => {
+                let parent = file_manager::parent_relative(&rel_dir);
+                self.show_file_manager(Refresh::Auto, parent, 0, None, None, None)?;
+            }
+            fm_ui::action::CANCEL_DELETE | fm_ui::action::CLOSE_DETAIL => {
+                self.show_file_manager(Refresh::Auto, rel_dir, page, None, None, None)?;
+            }
+            fm_ui::action::CONFIRM_DELETE => {
+                if let Some(target_rel) = pending_delete {
+                    let msg = match file_manager::delete_entry(
+                        &self.root,
+                        &target_rel,
+                        &mut self.lib,
+                        &self.mobi_cache,
+                    ) {
+                        Ok(name) => {
+                            self.debounce.changed(Instant::now());
+                            if zh {
+                                format!("已删除：{name}")
+                            } else {
+                                format!("Deleted: {name}")
+                            }
+                        }
+                        Err(e) => {
+                            if zh {
+                                format!("删除失败：{e}")
+                            } else {
+                                format!("Delete failed: {e}")
+                            }
+                        }
+                    };
+                    self.show_file_manager(Refresh::Auto, rel_dir, page, None, None, Some(msg))?;
+                }
+            }
+            id if id >= fm_ui::action::DELETE_BASE => {
+                let idx = (id - fm_ui::action::DELETE_BASE) as usize;
+                if let Some(entry) = entries.get(idx) {
+                    if !entry.protected {
+                        self.show_file_manager(
+                            Refresh::Auto,
+                            rel_dir,
+                            page,
+                            Some(entry.relative.clone()),
+                            None,
+                            None,
+                        )?;
+                    }
+                }
+            }
+            id if (fm_ui::action::OPEN_BASE..fm_ui::action::DELETE_BASE).contains(&id) => {
+                let idx = (id - fm_ui::action::OPEN_BASE) as usize;
+                if let Some(entry) = entries.get(idx) {
+                    if entry.is_dir {
+                        self.show_file_manager(
+                            Refresh::Auto,
+                            entry.relative.clone(),
+                            0,
+                            None,
+                            None,
+                            None,
+                        )?;
+                    } else {
+                        let detail = file_manager::describe_entry(&self.root, entry, zh);
+                        self.show_file_manager(
+                            Refresh::Auto,
+                            rel_dir,
+                            page,
+                            None,
+                            Some(detail),
+                            None,
+                        )?;
+                    }
+                }
+            }
+            _ => {}
+        }
         Ok(Flow::Continue)
     }
 
@@ -9448,7 +9698,9 @@ impl App {
         if wifi_re_enabled {
             let _ = aristotle_hal::wifi::set_wireless_enabled(true);
         }
-        if wifi_re_enabled || (self.wifi_status.enabled && !self.wifi_status.airplane_mode) {
+        if self.prefs.auto_time_sync
+            && (wifi_re_enabled || (self.wifi_status.enabled && !self.wifi_status.airplane_mode))
+        {
             self.time_sync
                 .schedule_auto(Duration::from_secs(if wifi_re_enabled { 4 } else { 2 }));
         }
@@ -9889,6 +10141,7 @@ impl App {
             Screen::About => self.show_about(refresh),
             Screen::Ota { .. } => self.show_ota(refresh),
             Screen::Downloads { .. } => self.repaint_downloads(refresh),
+            Screen::FileManager { .. } => self.repaint_file_manager(refresh),
             Screen::ComingSoon { title, back } => {
                 let title = title.clone();
                 self.show_coming_soon(refresh, &title, *back)
@@ -10423,8 +10676,19 @@ impl App {
             return Ok(());
         };
         match result {
-            Some(unix_secs) => {
-                self.apply_unix_time(unix_secs);
+            Some(sync) => {
+                let mut synced_tz_label: Option<&'static str> = None;
+                if let Some(tz_id) = sync.timezone.as_deref() {
+                    let should_apply_tz = is_manual || self.prefs.timezone.is_none() || sync.is_exact_tz;
+                    if should_apply_tz {
+                        if let Some(tz) = aristotle_screen::find_timezone(tz_id) {
+                            system::apply_timezone(tz.posix_tz, tz.id);
+                            self.prefs.timezone = Some(tz.id.to_string());
+                            synced_tz_label = Some(time_ui::timezone_label(tz));
+                        }
+                    }
+                }
+                self.apply_unix_time(sync.unix_secs);
                 if let Screen::TimeSettings {
                     page,
                     settings_page,
@@ -10432,7 +10696,10 @@ impl App {
                 } = &self.screen
                 {
                     let (page, settings_page) = (*page, *settings_page);
-                    let msg = Some(tr(Msg::DeviceSettingsTimeSyncOk).to_string());
+                    let msg = Some(match synced_tz_label {
+                        Some(tz_lbl) => format!("{} ({tz_lbl})", tr(Msg::DeviceSettingsTimeSyncOk)),
+                        None => tr(Msg::DeviceSettingsTimeSyncOk).to_string(),
+                    });
                     self.show_time_settings(Refresh::Auto, page, settings_page, msg)?;
                 } else {
                     self.tick_clock()?;
@@ -10457,7 +10724,9 @@ impl App {
 
     fn run(&mut self, input: &mut Input) -> Result<(), Error> {
         let worker = wake::fd()?;
-        self.time_sync.schedule_auto(Duration::from_secs(2));
+        if self.prefs.auto_time_sync {
+            self.time_sync.schedule_auto(Duration::from_secs(2));
+        }
         loop {
             if STOP.load(Ordering::Relaxed) {
                 return Ok(());
@@ -10769,6 +11038,7 @@ impl App {
             | Screen::WereadLogin
             | Screen::Ota { .. }
             | Screen::Downloads { .. }
+            | Screen::FileManager { .. }
             | Screen::WereadShelf(_)
             | Screen::JianguoyunLogin
             | Screen::JianguoyunShelf(_)
@@ -11162,7 +11432,7 @@ impl App {
 
     fn set_quick_wifi(&mut self, on: bool) -> std::io::Result<()> {
         aristotle_hal::wifi::set_wireless_enabled(on)?;
-        if on {
+        if on && self.prefs.auto_time_sync {
             self.time_sync.schedule_auto(Duration::from_secs(4));
         }
         self.wifi_refresh_at = Instant::now();
@@ -11786,6 +12056,7 @@ impl App {
             Screen::About => self.on_about_event(ev),
             Screen::Ota { .. } => self.on_ota_event(ev),
             Screen::Downloads { .. } => self.on_downloads_event(ev),
+            Screen::FileManager { .. } => self.on_file_manager_event(ev),
             Screen::ComingSoon { .. } => self.on_coming_soon_event(ev),
             Screen::Library { .. } => self.on_library_event(ev),
             Screen::Search { .. } => self.on_search_event(ev),
@@ -11989,6 +12260,9 @@ impl App {
             }
             a::ABOUT => self.show_about(Refresh::Full)?,
             a::ENTRY_DOWNLOADS => self.show_downloads(Refresh::Full, SoonBack::Mine)?,
+            a::ENTRY_FILES => {
+                self.show_file_manager(Refresh::Full, String::new(), 0, None, None, None)?;
+            }
             a::ENTRY_OTA => self.show_ota(Refresh::Full)?,
             // The features the prototype links to are not built yet: they
             // open the page that says so.
@@ -14901,9 +15175,11 @@ impl App {
             return Ok(());
         }
         self.sync_reader_theme();
+        let bar_status = self.device_bar_status();
         let Screen::Reader(r) = &mut self.screen else {
             return Ok(());
         };
+        r.session.set_bar_status(bar_status);
         if r.session.degraded {
             self.restyler.user_action(Instant::now());
         }

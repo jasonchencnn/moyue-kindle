@@ -706,6 +706,7 @@ fn batch_b_renders_and_checks_every_page() {
                     status: status(),
                     now_display: "2026-12-11  21:38",
                     clock_24h: true,
+                    auto_sync: true,
                     timezone_id: "Asia/Shanghai",
                     syncing: false,
                     message: Some("已从网络同步时间"),

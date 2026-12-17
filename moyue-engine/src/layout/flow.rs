@@ -11,7 +11,7 @@ use super::{
     background_picture, Area, ChapterLayout, Config, Content, Decoration, Generation, Page,
     Position, Resources, Run,
 };
-use crate::css::{Align, Break, Display, Float, Style, Styles};
+use crate::css::{Align, Break, Display, Float, Style, Styles, VerticalAlign};
 use crate::dom::{Dom, Kind};
 
 #[derive(Clone, Copy)]
@@ -279,7 +279,9 @@ impl Flow<'_> {
         self.cursor.y = start_y + style.border[0] + style.padding[0];
         let link = self.link(node, link);
         let run_start = self.keep_page().runs.len();
-        if style.display == Display::Row {
+        if style.display == Display::Table {
+            self.table(node, column, link)?;
+        } else if style.display == Display::Row {
             self.table_row(node, column, link)?;
         } else {
             self.children(node, column, link)?;
@@ -458,15 +460,40 @@ impl Flow<'_> {
                 || child_style.float != Float::None
                 || child_style.display == Display::Block
                 || element.tag() == "math" && element.attr("display") == Some("block");
-            if let Some(image) = block_picture
-                .then(|| self.picture(child, column, href))
-                .flatten()
-            {
+            let promoted_single = if child_style.single && matches!(element.tag(), "a" | "span") {
+                let inner_visible: Vec<_> = element
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&c| {
+                        self.styles.nodes[c].display != Display::None
+                            && self.dom.nodes[c]
+                                .text()
+                                .is_none_or(|t| !t.trim().is_empty())
+                    })
+                    .collect();
+                if inner_visible.len() == 1 {
+                    let inner = inner_visible[0];
+                    let child_href = self.link(child, href);
+                    self.picture(inner, column, child_href)
+                        .map(|img| (img, &self.styles.nodes[inner]))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((image, pic_style)) = promoted_single.or_else(|| {
+                block_picture
+                    .then(|| self.picture(child, column, href))
+                    .flatten()
+                    .map(|img| (img, child_style))
+            }) {
                 self.lines(&mut atoms, style, column, initial)?;
                 first_group = false;
-                self.apply_page_break(column, child_style.break_before == Break::Page);
-                self.block_image(image, child_style, column);
-                self.page_break_pending |= child_style.break_after == Break::Page;
+                self.apply_page_break(column, pic_style.break_before == Break::Page);
+                self.block_image(image, pic_style, column);
+                self.page_break_pending |= pic_style.break_after == Break::Page;
             } else if matches!(
                 child_style.display,
                 Display::Block | Display::Table | Display::Row | Display::Cell
@@ -560,6 +587,702 @@ impl Flow<'_> {
             self.cursor = start;
         }
         Ok(())
+    }
+
+    fn table(&mut self, node: usize, column: Column, href: Option<u32>) -> Result<()> {
+        let table_style = &self.styles.nodes[node];
+        let mut captions = Vec::new();
+        let mut col_hints: Vec<(Option<f32>, Option<f32>)> = Vec::new();
+        let mut head_rows: Vec<(usize, Option<u8>)> = Vec::new();
+        let mut body_rows: Vec<(usize, Option<u8>)> = Vec::new();
+        let mut foot_rows: Vec<(usize, Option<u8>)> = Vec::new();
+
+        let collect_col = |col_node: usize, hints: &mut Vec<(Option<f32>, Option<f32>)>| {
+            let span = self.dom.nodes[col_node]
+                .attr("span")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 64);
+            let cs = &self.styles.nodes[col_node];
+            for _ in 0..span {
+                hints.push((cs.width_pct, cs.width));
+            }
+        };
+
+        for &child in &self.dom.nodes[node].children {
+            let tag = self.dom.nodes[child].tag();
+            let child_style = &self.styles.nodes[child];
+            match tag {
+                "caption" if child_style.display != Display::None => captions.push(child),
+                "colgroup" => {
+                    let mut has_cols = false;
+                    for &grand in &self.dom.nodes[child].children {
+                        if self.dom.nodes[grand].tag() == "col" {
+                            has_cols = true;
+                            collect_col(grand, &mut col_hints);
+                        }
+                    }
+                    if !has_cols {
+                        collect_col(child, &mut col_hints);
+                    }
+                }
+                "col" => collect_col(child, &mut col_hints),
+                "thead" if child_style.display != Display::None => {
+                    for &row in &self.dom.nodes[child].children {
+                        if self.styles.nodes[row].display == Display::Row {
+                            head_rows.push((row, child_style.background));
+                        }
+                    }
+                }
+                "tbody" if child_style.display != Display::None => {
+                    for &row in &self.dom.nodes[child].children {
+                        if self.styles.nodes[row].display == Display::Row {
+                            body_rows.push((row, child_style.background));
+                        }
+                    }
+                }
+                "tfoot" if child_style.display != Display::None => {
+                    for &row in &self.dom.nodes[child].children {
+                        if self.styles.nodes[row].display == Display::Row {
+                            foot_rows.push((row, child_style.background));
+                        }
+                    }
+                }
+                _ if child_style.display == Display::Row => {
+                    body_rows.push((child, None));
+                }
+                _ => {}
+            }
+        }
+
+        for caption in captions {
+            self.block(caption, column, href)?;
+        }
+
+        let head_count = head_rows.len();
+        let body_count = body_rows.len();
+        let mut rows: Vec<(usize, Option<u8>, usize)> =
+            Vec::with_capacity(head_count + body_count + foot_rows.len());
+        let head_end = head_count;
+        let body_end = head_end + body_count;
+        let total_rows = body_end + foot_rows.len();
+        for (r, bg) in head_rows {
+            rows.push((r, bg, head_end));
+        }
+        for (r, bg) in body_rows {
+            rows.push((r, bg, body_end));
+        }
+        for (r, bg) in foot_rows {
+            rows.push((r, bg, total_rows));
+        }
+        if rows.is_empty() {
+            return self.children(node, column, href);
+        }
+
+        struct TableCell {
+            node: usize,
+            row: usize,
+            col: usize,
+            rowspan: usize,
+            colspan: usize,
+            row_bg: Option<u8>,
+            section_bg: Option<u8>,
+            content_h: f32,
+            total_h: f32,
+        }
+
+        let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); rows.len()];
+        let mut cells: Vec<TableCell> = Vec::new();
+        let mut num_cols = 0usize;
+
+        for (r_idx, &(row_node, section_bg, section_end)) in rows.iter().enumerate() {
+            let row_bg = self.styles.nodes[row_node].background;
+            let mut c_cursor = 0usize;
+            for &cell_node in &self.dom.nodes[row_node].children {
+                let cell_style = &self.styles.nodes[cell_node];
+                if cell_style.display != Display::Cell {
+                    continue;
+                }
+                let colspan = self.dom.nodes[cell_node]
+                    .attr("colspan")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 64);
+                let raw_rowspan = self.dom.nodes[cell_node]
+                    .attr("rowspan")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(1);
+                let max_span = section_end.saturating_sub(r_idx).max(1);
+                let rowspan = if raw_rowspan == 0 {
+                    max_span
+                } else {
+                    raw_rowspan.clamp(1, max_span)
+                };
+
+                while (c_cursor..(c_cursor + colspan))
+                    .any(|c| c < occupied[r_idx].len() && occupied[r_idx][c])
+                {
+                    c_cursor += 1;
+                }
+                let col = c_cursor;
+                let col_end = col + colspan;
+                num_cols = num_cols.max(col_end);
+                for occ_row in &mut occupied[r_idx..(r_idx + rowspan)] {
+                    if occ_row.len() < col_end {
+                        occ_row.resize(col_end, false);
+                    }
+                    for slot in &mut occ_row[col..col_end] {
+                        *slot = true;
+                    }
+                }
+                cells.push(TableCell {
+                    node: cell_node,
+                    row: r_idx,
+                    col,
+                    rowspan,
+                    colspan,
+                    row_bg,
+                    section_bg,
+                    content_h: 0.0,
+                    total_h: 0.0,
+                });
+                c_cursor = col_end;
+            }
+        }
+
+        if num_cols == 0 || cells.is_empty() {
+            return self.children(node, column, href);
+        }
+
+        let collapse = table_style.border_collapse;
+        let spacing = if collapse {
+            0.0
+        } else {
+            table_style.border_spacing.min(column.w * 0.08)
+        };
+        let avail_w = (column.w - spacing * (num_cols as f32 + 1.0)).max(1.0);
+
+        let mut hint_pct: Vec<Option<f32>> = vec![None; num_cols];
+        let mut hint_px: Vec<Option<f32>> = vec![None; num_cols];
+        for (i, &(pct, px)) in col_hints.iter().enumerate().take(num_cols) {
+            hint_pct[i] = pct;
+            if pct.is_none() {
+                hint_px[i] = px;
+            }
+        }
+        let mut min_w = vec![0.0f32; num_cols];
+        let mut pref_w = vec![0.0f32; num_cols];
+        let mut multi_spans: Vec<(usize, usize, f32, f32)> = Vec::new();
+
+        for cell in &cells {
+            let cs = &self.styles.nodes[cell.node];
+            let h_chrome = cs.padding[1] + cs.padding[3] + cs.border[1] + cs.border[3];
+            let (c_min, c_pref) = self.estimate_cell_widths(cell.node, avail_w);
+            let cell_min = (c_min + h_chrome).min(avail_w);
+            let cell_pref = (c_pref + h_chrome).max(cell_min).min(avail_w);
+            if cell.colspan == 1 {
+                let c = cell.col;
+                if hint_pct[c].is_none() && cs.width_pct.is_some() {
+                    hint_pct[c] = cs.width_pct;
+                } else if hint_pct[c].is_none() && hint_px[c].is_none() && cs.width.is_some() {
+                    hint_px[c] = cs.width;
+                }
+                min_w[c] = min_w[c].max(cell_min);
+                pref_w[c] = pref_w[c].max(cell_pref);
+            } else {
+                multi_spans.push((cell.col, cell.colspan, cell_min, cell_pref));
+            }
+        }
+        for (col, span, c_min, c_pref) in multi_spans {
+            let span_end = (col + span).min(num_cols);
+            let cur_min: f32 = min_w[col..span_end].iter().sum();
+            if c_min > cur_min {
+                let add = (c_min - cur_min) / (span_end - col) as f32;
+                for w in &mut min_w[col..span_end] {
+                    *w += add;
+                }
+            }
+            let cur_pref: f32 = pref_w[col..span_end].iter().sum();
+            if c_pref > cur_pref {
+                let add = (c_pref - cur_pref) / (span_end - col) as f32;
+                for w in &mut pref_w[col..span_end] {
+                    *w += add;
+                }
+            }
+        }
+
+        let min_floor = (avail_w / num_cols as f32)
+            .min(table_style.size * 1.5)
+            .max(8.0);
+        let mut col_widths = vec![0.0f32; num_cols];
+        let mut fixed = vec![false; num_cols];
+        let mut fixed_sum = 0.0f32;
+        for c in 0..num_cols {
+            if let Some(pct) = hint_pct[c] {
+                let w = (avail_w * pct).max(min_floor);
+                col_widths[c] = w;
+                fixed[c] = true;
+                fixed_sum += w;
+            } else if let Some(px) = hint_px[c] {
+                let w = px.clamp(min_floor, avail_w);
+                col_widths[c] = w;
+                fixed[c] = true;
+                fixed_sum += w;
+            }
+        }
+        let auto_count = fixed.iter().filter(|f| !**f).count();
+        let mut col_floors = vec![min_floor; num_cols];
+        if auto_count > 0 {
+            let rem = (avail_w - fixed_sum).max(min_floor * auto_count as f32);
+            let weights: Vec<f32> = (0..num_cols)
+                .map(|c| {
+                    if fixed[c] {
+                        0.0
+                    } else {
+                        pref_w[c].max(min_w[c]).max(table_style.size * 2.0)
+                    }
+                })
+                .collect();
+            let weight_sum: f32 = weights.iter().sum::<f32>().max(1.0);
+            let auto_min_cap = avail_w / num_cols as f32 * 1.2;
+            for c in 0..num_cols {
+                if !fixed[c] {
+                    let col_floor = min_floor.max(min_w[c].min(auto_min_cap));
+                    col_floors[c] = col_floor;
+                    col_widths[c] = (rem * (weights[c] / weight_sum)).max(col_floor);
+                }
+            }
+        }
+        let mut total_w: f32 = col_widths.iter().sum::<f32>().max(1.0);
+        if total_w > avail_w + 0.5 {
+            let excess = total_w - avail_w;
+            let surplus: f32 = (0..num_cols)
+                .map(|c| (col_widths[c] - col_floors[c]).max(0.0))
+                .sum();
+            if surplus >= excess && surplus > 0.0 {
+                let ratio = excess / surplus;
+                for c in 0..num_cols {
+                    let s = (col_widths[c] - col_floors[c]).max(0.0);
+                    col_widths[c] -= s * ratio;
+                }
+                total_w = col_widths.iter().sum::<f32>().max(1.0);
+            }
+        }
+        if (total_w - avail_w).abs() > 0.5 {
+            let scale = avail_w / total_w;
+            for w in &mut col_widths {
+                *w = (*w * scale).max(1.0);
+            }
+        }
+
+        let mut col_x = vec![0.0f32; num_cols];
+        let mut cur_x = column.x + spacing;
+        for c in 0..num_cols {
+            col_x[c] = cur_x;
+            cur_x += col_widths[c] + spacing;
+        }
+
+        for cell in &mut cells {
+            let cs = &self.styles.nodes[cell.node];
+            let cell_w: f32 = col_widths[cell.col..(cell.col + cell.colspan)]
+                .iter()
+                .sum::<f32>()
+                + spacing * (cell.colspan.saturating_sub(1)) as f32;
+            let border_l = if collapse && cell.col > 0 {
+                0.0
+            } else {
+                cs.border[3]
+            };
+            let border_t = if collapse && cell.row > 0 {
+                0.0
+            } else {
+                cs.border[0]
+            };
+            let inner_w =
+                (cell_w - border_l - cs.padding[3] - cs.padding[1] - cs.border[1]).max(1.0);
+            let inner_col = Column {
+                x: col_x[cell.col] + border_l + cs.padding[3],
+                w: inner_w,
+                top: column.top,
+                bottom: column.bottom,
+            };
+            let cell_link = self.link(cell.node, href);
+            let content_h = self.measure_cell_content(cell.node, inner_col, cell_link)?;
+            let min_inner = cs
+                .height
+                .map(|h| (h - border_t - cs.padding[0] - cs.padding[2] - cs.border[2]).max(0.0))
+                .unwrap_or(0.0);
+            cell.content_h = content_h;
+            cell.total_h =
+                content_h.max(min_inner) + border_t + cs.padding[0] + cs.padding[2] + cs.border[2];
+        }
+
+        let mut row_heights = vec![table_style.line_height.max(1.0); rows.len()];
+        for cell in &cells {
+            if cell.rowspan == 1 {
+                row_heights[cell.row] = row_heights[cell.row].max(cell.total_h);
+            }
+        }
+        let mut spanned_indices: Vec<usize> = cells
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.rowspan > 1)
+            .map(|(i, _)| i)
+            .collect();
+        spanned_indices.sort_by_key(|&i| cells[i].rowspan);
+        for idx in spanned_indices {
+            let cell = &cells[idx];
+            let end_r = cell.row + cell.rowspan;
+            let span_h: f32 = row_heights[cell.row..end_r].iter().sum::<f32>()
+                + spacing * (cell.rowspan.saturating_sub(1)) as f32;
+            if cell.total_h > span_h {
+                let add = (cell.total_h - span_h) / cell.rowspan as f32;
+                for h in &mut row_heights[cell.row..end_r] {
+                    *h += add;
+                }
+            }
+        }
+
+        let mut row_groups: Vec<(usize, usize)> = Vec::new();
+        let mut r = 0usize;
+        while r < rows.len() {
+            let mut group_end = r + 1;
+            let mut scan = r;
+            while scan < group_end {
+                for cell in &cells {
+                    if cell.row == scan {
+                        group_end = group_end.max(cell.row + cell.rowspan);
+                    }
+                }
+                scan += 1;
+            }
+            row_groups.push((r, group_end));
+            r = group_end;
+        }
+
+        let thead_h: f32 = if head_count > 0 {
+            row_heights[..head_count].iter().sum::<f32>() + spacing * head_count as f32
+        } else {
+            0.0
+        };
+
+        let paint_row_range = |flow: &mut Flow<'_>,
+                               start_r: usize,
+                               end_r: usize,
+                               is_top_on_page: bool|
+         -> Result<()> {
+            let group_page = flow.cursor.page;
+            let group_y = flow.cursor.y;
+            let mut row_y = vec![0.0f32; end_r - start_r];
+            let mut cur_y = group_y;
+            for offset in 0..(end_r - start_r) {
+                row_y[offset] = cur_y;
+                cur_y += row_heights[start_r + offset] + spacing;
+            }
+            let mut end_cursor = Cursor {
+                page: group_page,
+                y: cur_y,
+            };
+            for cell in &cells {
+                if cell.row < start_r || cell.row >= end_r {
+                    continue;
+                }
+                let cs = &flow.styles.nodes[cell.node];
+                let cell_x = col_x[cell.col];
+                let cell_y = row_y[cell.row - start_r];
+                let cell_w: f32 = col_widths[cell.col..(cell.col + cell.colspan)]
+                    .iter()
+                    .sum::<f32>()
+                    + spacing * (cell.colspan.saturating_sub(1)) as f32;
+                let cell_h: f32 = row_heights[cell.row..(cell.row + cell.rowspan)]
+                    .iter()
+                    .sum::<f32>()
+                    + spacing * (cell.rowspan.saturating_sub(1)) as f32;
+
+                let mut border = cs.border;
+                if collapse {
+                    if cell.col > 0 {
+                        border[3] = 0.0;
+                    }
+                    if !(is_top_on_page && cell.row == start_r) {
+                        border[0] = 0.0;
+                    }
+                }
+                let bg = cs.background.or(cell.row_bg).or(cell.section_bg);
+                let has_decoration = bg.is_some()
+                    || cs.background_image.is_some()
+                    || cs.box_shadow.is_some()
+                    || border.iter().any(|w| *w > 0.0);
+                flow.cursor = Cursor {
+                    page: group_page,
+                    y: cell_y,
+                };
+                let first_box_idx = if has_decoration {
+                    let first_h = cell_h.min((column.bottom - cell_y).max(0.0));
+                    let area = Area {
+                        x: cell_x,
+                        y: cell_y,
+                        w: cell_w,
+                        h: first_h,
+                    };
+                    let picture = background_picture(flow.resources, cs, area, false);
+                    let page = flow.keep_page();
+                    let idx = page.boxes.len();
+                    page.boxes.push(Decoration {
+                        area,
+                        background: bg,
+                        picture,
+                        border,
+                        border_gray: cs.border_gray,
+                        radius: cs.radius,
+                        shadow: cs.box_shadow,
+                    });
+                    Some(idx)
+                } else {
+                    None
+                };
+
+                let inner_w =
+                    (cell_w - border[3] - cs.padding[3] - cs.padding[1] - border[1]).max(1.0);
+                let inner_box_h =
+                    (cell_h - border[0] - cs.padding[0] - cs.padding[2] - border[2]).max(0.0);
+                let extra_h = (inner_box_h - cell.content_h).max(0.0);
+                let v_offset = match cs.vertical_align {
+                    VerticalAlign::Top => 0.0,
+                    VerticalAlign::Middle => extra_h * 0.5,
+                    VerticalAlign::Bottom => extra_h,
+                };
+                let inner_col = Column {
+                    x: cell_x + border[3] + cs.padding[3],
+                    w: inner_w,
+                    top: column.top,
+                    bottom: column.bottom,
+                };
+                flow.cursor = Cursor {
+                    page: group_page,
+                    y: cell_y + border[0] + cs.padding[0] + v_offset,
+                };
+                let cell_link = flow.link(cell.node, href);
+                flow.children(cell.node, inner_col, cell_link)?;
+                if flow.cursor.page > group_page {
+                    if let Some(idx) = first_box_idx {
+                        if let Some(first_box) = flow
+                            .pages
+                            .get_mut(group_page)
+                            .and_then(|p| p.boxes.get_mut(idx))
+                        {
+                            first_box.area.h = (column.bottom - cell_y).max(0.0);
+                            first_box.border[2] = 0.0;
+                        }
+                    }
+                    if has_decoration {
+                        for p in (group_page + 1)..=flow.cursor.page {
+                            let is_last = p == flow.cursor.page;
+                            let end_y = if is_last {
+                                (flow.cursor.y + cs.padding[2] + cs.border[2]).min(column.bottom)
+                            } else {
+                                column.bottom
+                            };
+                            let cont_h = (end_y - column.top).max(0.0);
+                            let mut cont_border = border;
+                            cont_border[0] = 0.0;
+                            if !is_last {
+                                cont_border[2] = 0.0;
+                            }
+                            let area = Area {
+                                x: cell_x,
+                                y: column.top,
+                                w: cell_w,
+                                h: cont_h,
+                            };
+                            let picture = background_picture(flow.resources, cs, area, false);
+                            if let Some(page) = flow.pages.get_mut(p) {
+                                page.boxes.insert(
+                                    0,
+                                    Decoration {
+                                        area,
+                                        background: bg,
+                                        picture,
+                                        border: cont_border,
+                                        border_gray: cs.border_gray,
+                                        radius: cs.radius,
+                                        shadow: cs.box_shadow,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    let cell_end = Cursor {
+                        page: flow.cursor.page,
+                        y: (flow.cursor.y + cs.padding[2] + cs.border[2] + spacing)
+                            .min(column.bottom),
+                    };
+                    if cell_end > end_cursor {
+                        end_cursor = cell_end;
+                    }
+                } else if flow.cursor > end_cursor {
+                    end_cursor = flow.cursor;
+                }
+            }
+            flow.cursor = end_cursor;
+            Ok(())
+        };
+
+        if spacing > 0.0 {
+            self.cursor.y += spacing;
+        }
+        let mut first_group_on_page = true;
+        for (start_r, end_r) in row_groups {
+            let group_h: f32 = row_heights[start_r..end_r].iter().sum::<f32>()
+                + spacing * (end_r - start_r) as f32;
+            let page_has_content = self
+                .pages
+                .get(self.cursor.page)
+                .is_some_and(|p| !p.runs.is_empty() || !p.boxes.is_empty());
+            if !self.measuring
+                && self.cursor.y + group_h > column.bottom
+                && self.cursor.y > column.top + spacing + 0.5
+                && page_has_content
+            {
+                self.next_page(column);
+                if spacing > 0.0 {
+                    self.cursor.y += spacing;
+                }
+                first_group_on_page = true;
+                if head_count > 0
+                    && start_r >= head_count
+                    && thead_h + group_h <= column.bottom - column.top
+                {
+                    paint_row_range(self, 0, head_count, true)?;
+                    first_group_on_page = false;
+                }
+            }
+            paint_row_range(self, start_r, end_r, first_group_on_page)?;
+            first_group_on_page = false;
+        }
+        Ok(())
+    }
+
+    fn measure_cell_content(
+        &mut self,
+        cell_node: usize,
+        inner_col: Column,
+        link: Option<u32>,
+    ) -> Result<f32> {
+        let start = self.cursor;
+        let pages = std::mem::replace(&mut self.pages, vec![Page::default()]);
+        let floats = std::mem::take(&mut self.floats);
+        let vertical = self.vertical.take();
+        let page_break = std::mem::take(&mut self.page_break_pending);
+        let was_measuring = self.measuring;
+        self.cursor = Cursor {
+            page: 0,
+            y: inner_col.top,
+        };
+        self.measuring = true;
+        let result = self.children(cell_node, inner_col, link);
+        let height = if self.cursor.page > 0 {
+            (inner_col.bottom - inner_col.top).max(0.0)
+        } else {
+            (self.cursor.y - inner_col.top).max(0.0)
+        };
+        self.measuring = was_measuring;
+        self.cursor = start;
+        self.pages = pages;
+        self.floats = floats;
+        self.vertical = vertical;
+        self.page_break_pending = page_break;
+        result.map(|()| height)
+    }
+
+    fn estimate_cell_widths(&self, node: usize, max_w: f32) -> (f32, f32) {
+        let mut min_w = 0.0f32;
+        let mut pref_w = 0.0f32;
+        let mut stack = vec![node];
+        while let Some(cur) = stack.pop() {
+            let style = &self.styles.nodes[cur];
+            if style.display == Display::None {
+                continue;
+            }
+            match &self.dom.nodes[cur].kind {
+                Kind::Text(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let em = style.size.max(8.0);
+                    let mut word_w = 0.0f32;
+                    for ch in trimmed.chars() {
+                        if ch.is_whitespace() {
+                            min_w = min_w.max(word_w);
+                            word_w = 0.0;
+                            pref_w += em * 0.35;
+                        } else if ch.is_ascii() {
+                            let cw = em * 0.68;
+                            word_w += cw;
+                            pref_w += cw;
+                        } else {
+                            min_w = min_w.max(word_w).max(em);
+                            word_w = 0.0;
+                            pref_w += em;
+                        }
+                    }
+                    min_w = min_w.max(word_w);
+                }
+                Kind::Element { tag, .. } => {
+                    if cur != node && style.display == Display::Table {
+                        let (nested_min, nested_pref) =
+                            self.estimate_nested_table_widths(cur, max_w);
+                        min_w = min_w.max(nested_min);
+                        pref_w = pref_w.max(nested_pref);
+                    } else if tag == "img" || tag == "svg" {
+                        let iw = style.width.unwrap_or(style.size * 3.0).min(max_w * 0.5);
+                        min_w = min_w.max(iw);
+                        pref_w += iw;
+                    } else {
+                        for &child in self.dom.nodes[cur].children.iter().rev() {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        (min_w.min(max_w * 0.5), pref_w.min(max_w))
+    }
+
+    fn estimate_nested_table_widths(&self, table_node: usize, max_w: f32) -> (f32, f32) {
+        let mut table_min = 0.0f32;
+        let mut table_pref = 0.0f32;
+        let mut stack = vec![table_node];
+        while let Some(cur) = stack.pop() {
+            let style = &self.styles.nodes[cur];
+            if style.display == Display::None {
+                continue;
+            }
+            if cur != table_node && style.display == Display::Table {
+                continue;
+            }
+            if style.display == Display::Row {
+                let mut row_min = 0.0f32;
+                let mut row_pref = 0.0f32;
+                for &cell_node in &self.dom.nodes[cur].children {
+                    let cs = &self.styles.nodes[cell_node];
+                    if cs.display == Display::Cell {
+                        let h_chrome = cs.padding[1] + cs.padding[3] + cs.border[1] + cs.border[3];
+                        let (c_min, c_pref) = self.estimate_cell_widths(cell_node, max_w);
+                        row_min += c_min + h_chrome;
+                        row_pref += c_pref + h_chrome;
+                    }
+                }
+                table_min = table_min.max(row_min);
+                table_pref = table_pref.max(row_pref);
+            } else {
+                for &child in self.dom.nodes[cur].children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+        }
+        (table_min.min(max_w * 0.5), table_pref.min(max_w))
     }
 
     fn table_row(&mut self, node: usize, column: Column, href: Option<u32>) -> Result<()> {
@@ -800,16 +1523,28 @@ impl Flow<'_> {
         })
     }
 
+    fn find_svg_image(&self, node: usize) -> Option<usize> {
+        for &child in &self.dom.nodes[node].children {
+            let tag = self.dom.nodes[child].tag();
+            if tag == "image" {
+                return Some(child);
+            }
+            if matches!(tag, "defs" | "clippath" | "mask" | "pattern" | "symbol") {
+                continue;
+            }
+            if let Some(found) = self.find_svg_image(child) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     fn image(&self, node: usize, column: Column, href: Option<u32>) -> Option<Atom> {
         let element = &self.dom.nodes[node];
         let mut key = super::image_key(element, self.base);
         let mut attributes = element;
         if element.tag() == "svg" {
-            let inner = element
-                .children
-                .iter()
-                .copied()
-                .find(|child| self.dom.nodes[*child].tag() == "image")?;
+            let inner = self.find_svg_image(node)?;
             attributes = &self.dom.nodes[inner];
             key = super::image_key(attributes, self.base);
         }
@@ -838,8 +1573,25 @@ impl Flow<'_> {
                 .or_else(|| attributes.attr(attr))
                 .and_then(numeric)
         };
-        let width = style.width.or_else(|| read("width"));
-        let height = style.height.or_else(|| read("height"));
+        let css_width = style
+            .width_pct
+            .map(|pct| (column.w * pct).max(1.0))
+            .or(style.width);
+        let css_height = style.height;
+        let width = if css_width.is_some() {
+            css_width
+        } else if style.width_auto || css_height.is_some() {
+            None
+        } else {
+            read("width")
+        };
+        let height = if css_height.is_some() {
+            css_height
+        } else if style.height_auto || css_width.is_some() {
+            None
+        } else {
+            read("height")
+        };
         let ratio = (intrinsic.0.max(1) as f32) / (intrinsic.1.max(1) as f32);
         let w = width.or(height.map(|h| h * ratio)).unwrap_or(view_w);
         let h = height.or(width.map(|w| w / ratio)).unwrap_or(view_h);
@@ -861,10 +1613,13 @@ impl Flow<'_> {
             } else {
                 0.0
             };
-        let width_limit = style.max_width.map_or(available, |max| max.min(available));
-        let height_limit = style.max_height.map_or(column.bottom - column.top, |max| {
-            max.min(column.bottom - column.top)
-        });
+        let h_margin = (if style.bleed[0] { 0.0 } else { style.margin[3] })
+            + (if style.bleed[1] { 0.0 } else { style.margin[1] });
+        let v_margin = (if style.bleed[2] { 0.0 } else { style.margin[0] }) + style.margin[2];
+        let avail_w = (available - h_margin.max(0.0)).max(1.0);
+        let avail_h = ((column.bottom - column.top) - v_margin.max(0.0)).max(1.0);
+        let width_limit = style.max_width.map_or(avail_w, |max| max.min(avail_w));
+        let height_limit = style.max_height.map_or(avail_h, |max| max.min(avail_h));
         let scale = (width_limit / w.max(1.0))
             .min(height_limit / h.max(1.0))
             .clamp(0.0, 1.0);
@@ -896,14 +1651,35 @@ impl Flow<'_> {
         if style.bleed[2] && self.cursor.y <= column.top + 0.5 {
             self.cursor.y = 0.0;
         }
-        let height = atom.run.area.h + style.margin[0] + style.margin[2];
+        let mut top_margin = if style.bleed[2] && self.cursor.y <= column.top + 0.5 {
+            0.0
+        } else {
+            style.margin[0]
+        };
+        let height = atom.run.area.h + top_margin + style.margin[2];
         self.fit_line(column, height);
+        top_margin = if style.bleed[2] && self.cursor.y <= column.top + 0.5 {
+            0.0
+        } else {
+            style.margin[0]
+        };
         let left = if style.bleed[0] { 0.0 } else { column.x };
         let right = if style.bleed[1] {
             self.config.size.0 as f32
         } else {
             column.x + column.w
         };
+        let max_w = (right - left).max(1.0);
+        let max_h =
+            (column.bottom - self.cursor.y - top_margin - style.margin[2].max(0.0)).max(1.0);
+        if atom.run.area.w > max_w || atom.run.area.h > max_h {
+            let scale = (max_w / atom.run.area.w.max(1.0))
+                .min(max_h / atom.run.area.h.max(1.0))
+                .clamp(0.0, 1.0);
+            atom.run.area.w = (atom.run.area.w * scale).max(1.0);
+            atom.run.area.h = (atom.run.area.h * scale).max(1.0);
+        }
+        let final_height = atom.run.area.h + top_margin + style.margin[2];
         atom.run.area.x = if style.float == Float::Right || (style.bleed[1] && !style.bleed[0]) {
             right - atom.run.area.w
         } else if style.float == Float::Left || style.bleed[0] {
@@ -911,9 +1687,9 @@ impl Flow<'_> {
         } else {
             left + (right - left - atom.run.area.w) / 2.0
         };
-        atom.run.area.y = self.cursor.y + style.margin[0];
+        atom.run.area.y = self.cursor.y + top_margin;
         if style.float == Float::None || style.single {
-            self.cursor.y += height;
+            self.cursor.y += final_height;
         } else {
             self.floats.push(FloatBox {
                 page: self.cursor.page,
@@ -1004,7 +1780,21 @@ impl Flow<'_> {
                 }
             }
             let (mut x, right, float_bottom) = self.line_bounds(column, style.line_height);
-            let indent = if first_line { style.indent } else { 0.0 };
+            let is_picture_atom = |atom: &Atom| {
+                matches!(atom.run.content, Content::Image(_)) || atom.graphic.is_some()
+            };
+            let picture_only_start = first_line
+                && line.is_empty()
+                && pending.front().is_some_and(is_picture_atom)
+                && pending
+                    .iter()
+                    .take_while(|a| !a.value().contains(['\n', '\r']))
+                    .all(|a| is_picture_atom(a) || a.space());
+            let indent = if first_line && !picture_only_start {
+                style.indent
+            } else {
+                0.0
+            };
             let left_excluded = x > column.x;
             let first = line.first().or_else(|| pending.front());
             let overhang = if left_excluded {
@@ -1062,6 +1852,18 @@ impl Flow<'_> {
                 total += advance;
             }
             let count = if overflow { split } else { line.len() };
+            let max_line_h = (column.bottom - column.top).max(1.0);
+            for atom in &mut line[..count] {
+                if is_picture_atom(atom)
+                    && (atom.run.area.w > width || atom.run.area.h > max_line_h)
+                {
+                    let scale = (width / atom.run.area.w.max(1.0))
+                        .min(max_line_h / atom.run.area.h.max(1.0))
+                        .clamp(0.0, 1.0);
+                    atom.run.area.w = (atom.run.area.w * scale).max(1.0);
+                    atom.run.area.h = (atom.run.area.h * scale).max(1.0);
+                }
+            }
             let (height, ruby_height) = line_height(&line[..count], style);
             if self.cursor.y + height + ruby_height > column.bottom
                 && self.cursor.y > column.top + 0.5

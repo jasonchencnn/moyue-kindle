@@ -14,13 +14,22 @@ use aristotle_screen::Orientation;
 /// sync has succeeded (10 minutes). Manual syncs bypass this cooldown.
 const AUTO_SYNC_COOLDOWN: Duration = Duration::from_secs(600);
 
-/// Asynchronous network time synchronization controller.
+/// Result of a network time & timezone calibration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkTimeSync {
+    pub unix_secs: i64,
+    pub timezone: Option<String>,
+    /// True when `timezone` came from an exact IANA endpoint rather than a coarse country code.
+    pub is_exact_tz: bool,
+}
+
+/// Asynchronous network time & timezone synchronization controller.
 ///
-/// Runs HTTP `Date` lookups on a background thread so neither automatic
-/// post-connect syncs nor manual sync taps ever block the UI event loop.
+/// Runs HTTP `Date` + network timezone lookups on a background thread
+/// so neither automatic post-connect syncs nor manual sync taps ever block the UI event loop.
 #[derive(Default)]
 pub struct TimeSyncState {
-    in_flight: Option<(bool, mpsc::Receiver<Option<i64>>)>,
+    in_flight: Option<(bool, mpsc::Receiver<Option<NetworkTimeSync>>)>,
     last_synced_at: Option<Instant>,
     scheduled_at: Option<Instant>,
 }
@@ -51,6 +60,11 @@ impl TimeSyncState {
         });
     }
 
+    /// Cancel any pending scheduled automatic sync (e.g. when auto-sync is turned off).
+    pub fn cancel_auto(&mut self) {
+        self.scheduled_at = None;
+    }
+
     /// Start a user-initiated network time sync immediately (bypasses cooldown).
     pub fn start_manual(&mut self, wake: fn()) {
         if self.in_flight.is_some() {
@@ -67,7 +81,7 @@ impl TimeSyncState {
 
     /// Poll for a completed sync or launch a due scheduled auto-sync.
     /// Returns `Some((is_manual, result))` when a background fetch finishes.
-    pub fn poll(&mut self, now: Instant, wake: fn()) -> Option<(bool, Option<i64>)> {
+    pub fn poll(&mut self, now: Instant, wake: fn()) -> Option<(bool, Option<NetworkTimeSync>)> {
         if let Some((is_manual, rx)) = &self.in_flight {
             match rx.try_recv() {
                 Ok(res) => {
@@ -109,10 +123,10 @@ impl TimeSyncState {
                     if st.airplane_mode || !st.enabled {
                         None
                     } else {
-                        fetch_network_unix_time()
+                        fetch_network_time_and_timezone()
                     }
                 } else {
-                    fetch_network_unix_time()
+                    fetch_network_time_and_timezone()
                 };
                 let _ = tx.send(res);
                 wake();
@@ -282,6 +296,163 @@ pub fn shift_local_months(unix_secs: i64, delta_months: i32) -> i64 {
     let new_day = i64::from(lt.day).min(days_in_month(new_year, new_month));
     let new_days = days_from_civil(new_year, new_month, new_day);
     unix_secs.saturating_add((new_days - cur_days) * 86_400)
+}
+
+/// Fetch UTC UNIX time and best-effort network-detected IANA timezone.
+pub fn fetch_network_time_and_timezone() -> Option<NetworkTimeSync> {
+    let unix_secs = fetch_network_unix_time()?;
+    let (timezone, is_exact_tz) = match fetch_network_timezone() {
+        Some((tz, exact)) => (Some(tz), exact),
+        None => (None, false),
+    };
+    Some(NetworkTimeSync {
+        unix_secs,
+        timezone,
+        is_exact_tz,
+    })
+}
+
+/// Map an arbitrary IANA timezone string to a supported [`aristotle_screen::TIMEZONES`] id.
+pub fn map_iana_to_supported_timezone(iana: &str) -> Option<&'static str> {
+    let trimmed = iana.trim();
+    if let Some(tz) = aristotle_screen::find_timezone(trimmed) {
+        return Some(tz.id);
+    }
+    let alias = match trimmed {
+        "Asia/Chongqing" | "Asia/Harbin" | "Asia/Urumqi" | "Asia/Kashgar" | "Asia/Macau"
+        | "PRC" => "Asia/Shanghai",
+        "Asia/Ho_Chi_Minh" | "Asia/Jakarta" | "Asia/Phnom_Penh" | "Asia/Vientiane" => {
+            "Asia/Bangkok"
+        }
+        "Asia/Kuala_Lumpur" | "Asia/Manila" | "Asia/Brunei" => "Asia/Singapore",
+        "Asia/Calcutta" => "Asia/Kolkata",
+        "Europe/Berlin" | "Europe/Rome" | "Europe/Madrid" | "Europe/Amsterdam"
+        | "Europe/Brussels" | "Europe/Vienna" | "Europe/Zurich" | "Europe/Prague"
+        | "Europe/Warsaw" | "Europe/Stockholm" | "Europe/Oslo" => "Europe/Paris",
+        "Europe/Dublin" | "Europe/Lisbon" => "Europe/London",
+        "GMT" | "Etc/UTC" | "Etc/GMT" | "UTC" => "UTC",
+        "America/Toronto" | "America/Detroit" | "America/Indiana/Indianapolis"
+        | "America/Montreal" | "US/Eastern" => "America/New_York",
+        "America/Mexico_City" | "America/Winnipeg" | "US/Central" => "America/Chicago",
+        "America/Denver" | "America/Phoenix" | "America/Edmonton" | "US/Mountain" => {
+            "America/Denver"
+        }
+        "America/Vancouver" | "America/Tijuana" | "US/Pacific" => "America/Los_Angeles",
+        "Australia/Melbourne" | "Australia/Brisbane" | "Australia/Canberra" => "Australia/Sydney",
+        _ => return None,
+    };
+    aristotle_screen::find_timezone(alias).map(|tz| tz.id)
+}
+
+/// Map an ISO 3166-1 alpha-2 country code (e.g. from Cloudflare `loc=CN`) to
+/// a supported [`aristotle_screen::TIMEZONES`] id.
+pub fn map_country_to_supported_timezone(country_code: &str) -> Option<&'static str> {
+    let tz = match country_code.trim().to_ascii_uppercase().as_str() {
+        "CN" | "MO" => "Asia/Shanghai",
+        "HK" => "Asia/Hong_Kong",
+        "TW" => "Asia/Taipei",
+        "JP" => "Asia/Tokyo",
+        "KR" => "Asia/Seoul",
+        "SG" | "MY" | "PH" | "BN" => "Asia/Singapore",
+        "TH" | "VN" | "KH" | "LA" | "ID" => "Asia/Bangkok",
+        "IN" => "Asia/Kolkata",
+        "GB" | "IE" | "PT" => "Europe/London",
+        "FR" | "DE" | "IT" | "ES" | "NL" | "BE" | "CH" | "AT" | "PL" | "CZ" | "SE" | "NO"
+        | "DK" => "Europe/Paris",
+        "AU" => "Australia/Sydney",
+        "NZ" => "Pacific/Auckland",
+        "US" | "CA" => "America/New_York",
+        _ => return None,
+    };
+    aristotle_screen::find_timezone(tz).map(|item| item.id)
+}
+
+/// Best-effort network lookup for the device's current IANA timezone.
+///
+/// Queries Moyue's Cloudflare edge trace (`/cdn-cgi/trace`) on port 80 and maps
+/// the `loc=` country code (or a custom `MOYUE_TIMEZONE_HOST` JSON response)
+/// to a supported timezone in [`aristotle_screen::TIMEZONES`].
+fn fetch_network_timezone() -> Option<(String, bool)> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let custom_host = std::env::var("MOYUE_TIMEZONE_HOST").ok();
+    let host = custom_host.as_deref().unwrap_or("me.chen-cn.top");
+    let addr_str = if host.starts_with('[') {
+        if host.contains("]:") {
+            host.to_string()
+        } else {
+            format!("{host}:80")
+        }
+    } else if host.contains(':') {
+        host.to_string()
+    } else {
+        format!("{host}:80")
+    };
+    let host_hdr = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']')
+            .next()
+            .map(|h| format!("[{h}]"))
+            .unwrap_or_else(|| host.to_string())
+    } else {
+        host.split(':').next().unwrap_or(host).to_string()
+    };
+    let path = std::env::var("MOYUE_TIMEZONE_PATH")
+        .unwrap_or_else(|_| "/cdn-cgi/trace".to_string());
+
+    let mut addrs = addr_str.to_socket_addrs().ok()?;
+    let addr = addrs.next()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Moyue/1.0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    while resp.len() < 8192 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => resp.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&resp);
+    let (headers, body) = text.split_once("\r\n\r\n")?;
+    let status_line = headers.lines().next().unwrap_or_default();
+    if status_line.split_whitespace().nth(1) != Some("200") {
+        return None;
+    }
+    let body = body.trim();
+
+    // 1. JSON payload with `timezone` or `timezone.id` (e.g. custom endpoint).
+    if let (Some(s), Some(e)) = (body.find('{'), body.rfind('}')) {
+        if s < e {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body[s..=e]) {
+                let iana = val.get("timezone").and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("id").and_then(|id| id.as_str()))
+                });
+                if let Some(iana) = iana {
+                    if let Some(mapped) = map_iana_to_supported_timezone(iana) {
+                        return Some((mapped.to_string(), true));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Cloudflare `/cdn-cgi/trace` key=value lines (`loc=CN`, etc.).
+    for line in body.lines() {
+        if let Some(loc) = line.strip_prefix("loc=") {
+            if let Some(mapped) = map_country_to_supported_timezone(loc) {
+                return Some((mapped.to_string(), false));
+            }
+        }
+    }
+    None
 }
 
 /// Fetch UTC UNIX time by issuing a lightweight HTTP HEAD request and reading

@@ -1738,15 +1738,32 @@ impl App {
         aristotle_ui::screens::typeset::set_active_letter_spacing_hundredths(
             self.prefs.letter_spacing_hundredths(),
         );
+        let size = self.ui.bounds().size();
+        let cjk_page = aristotle_ui::screens::typeset::font_page_for_selection(
+            &mut self.ui.text,
+            &self.styles,
+            size,
+            &cjk_fonts,
+            selected_cjk,
+            true,
+        );
+        let latin_page = aristotle_ui::screens::typeset::font_page_for_selection(
+            &mut self.ui.text,
+            &self.styles,
+            size,
+            &latin_fonts,
+            selected_latin,
+            false,
+        );
         let view = aristotle_ui::screens::typeset::TypesetView {
             title,
             author,
             cjk_fonts,
             selected_cjk_font: selected_cjk,
-            cjk_page: selected_cjk / aristotle_ui::screens::typeset::FONTS_PER_PAGE,
+            cjk_page,
             latin_fonts,
             selected_latin_font: selected_latin,
-            latin_page: selected_latin / aristotle_ui::screens::typeset::FONTS_PER_PAGE,
+            latin_page,
             size_index: settings
                 .size
                 .min(aristotle_ui::screens::typeset::SIZES_PX.len() - 1),
@@ -1834,16 +1851,25 @@ impl App {
                     return Ok(());
                 };
                 match id {
-                    a::PREV_CJK_PAGE => view.cjk_page = view.cjk_page.saturating_sub(1),
-                    a::NEXT_CJK_PAGE => {
-                        let last = view.cjk_fonts.len().saturating_sub(1) / typeset::FONTS_PER_PAGE;
-                        view.cjk_page = (view.cjk_page + 1).min(last);
-                    }
-                    a::PREV_LATIN_PAGE => view.latin_page = view.latin_page.saturating_sub(1),
-                    a::NEXT_LATIN_PAGE => {
+                    a::PREV_CJK_PAGE => {
                         let last =
-                            view.latin_fonts.len().saturating_sub(1) / typeset::FONTS_PER_PAGE;
-                        view.latin_page = (view.latin_page + 1).min(last);
+                            typeset::cjk_font_page_count(view.cjk_fonts.len()).saturating_sub(1);
+                        view.cjk_page = view.cjk_page.min(last).saturating_sub(1);
+                    }
+                    a::NEXT_CJK_PAGE => {
+                        let last =
+                            typeset::cjk_font_page_count(view.cjk_fonts.len()).saturating_sub(1);
+                        view.cjk_page = (view.cjk_page.min(last) + 1).min(last);
+                    }
+                    a::PREV_LATIN_PAGE => {
+                        let last = typeset::latin_font_page_count(view.latin_fonts.len())
+                            .saturating_sub(1);
+                        view.latin_page = view.latin_page.min(last).saturating_sub(1);
+                    }
+                    a::NEXT_LATIN_PAGE => {
+                        let last = typeset::latin_font_page_count(view.latin_fonts.len())
+                            .saturating_sub(1);
+                        view.latin_page = (view.latin_page.min(last) + 1).min(last);
                     }
                     _ => {}
                 }

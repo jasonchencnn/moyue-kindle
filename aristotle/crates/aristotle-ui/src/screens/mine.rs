@@ -45,6 +45,7 @@ pub mod action {
     pub const SIGN_OUT: ActionId = 12;
     /// Unified Download Manager screen.
     pub const ENTRY_DOWNLOADS: ActionId = 13;
+    pub const ENTRY_FILES: ActionId = 14;
 }
 
 /// The account card: who the reader is.
@@ -592,17 +593,25 @@ fn entry_list_landscape(
         (tr(Msg::MineEntryMarks), Some(marks), action::ENTRY_MARKS),
         (tr(Msg::MineEntryQuotes), Some(quotes), action::ENTRY_QUOTES),
         (super::moyue::text("下载管理", "Downloads"), None, action::ENTRY_DOWNLOADS),
+        (super::moyue::text("本地文件", "Local Files"), None, action::ENTRY_FILES),
         (tr(Msg::SettingsTitle), None, action::SETTINGS),
         (tr(Msg::MineAbout), Some(version), action::ABOUT),
         (tr(Msg::OtaEntry), None, action::ENTRY_OTA),
     ];
     let mut list = Vec::new();
     for (label, value, id) in items {
-        let row = entry_row(t, s, label, value.as_deref(), id, false);
+        let row = entry_row(t, s, label, value.as_deref(), id, true);
         rows.push(row);
-        list.push(t.fixed(None, Some(80), Some(row)));
+        list.push(row);
     }
-    let col = t.add(Node::column(0), list);
+    let lines: Vec<_> = list
+        .chunks(2)
+        .map(|cells| {
+            let row = t.add(Node::row(10), cells.iter().copied());
+            t.fixed(None, Some(104), Some(row))
+        })
+        .collect();
+    let col = t.add(Node::column(10), lines);
     t.add(
         Node::new(Kind::Padding(Insets::new(
             spec.entry_pad,
@@ -637,6 +646,7 @@ fn entry_list(
         (tr(Msg::MineEntryMarks), Some(marks), action::ENTRY_MARKS),
         (tr(Msg::MineEntryQuotes), Some(quotes), action::ENTRY_QUOTES),
         (super::moyue::text("下载管理", "Downloads"), None, action::ENTRY_DOWNLOADS),
+        (super::moyue::text("本地文件", "Local Files"), None, action::ENTRY_FILES),
         (tr(Msg::SettingsTitle), None, action::SETTINGS),
         (tr(Msg::MineAbout), Some(version), action::ABOUT),
         (tr(Msg::OtaEntry), None, action::ENTRY_OTA),
@@ -661,7 +671,7 @@ fn entry_list(
             .chunks(2)
             .map(|cells| {
                 let row = t.add(Node::row(spec.entry_gap), cells.iter().copied());
-                let h = crate::geom::MIN_TARGET.max(spec.entry_row_h);
+                let h = 64.max(spec.entry_row_h);
                 t.fixed(None, Some(h), Some(row))
             })
             .collect();
@@ -971,8 +981,15 @@ mod tests {
 
     #[test]
     fn the_header_carries_the_title_and_the_calendar() {
-        let (mut tree, mut text) = build();
         let screen = oasis();
+        let mut text = TextEngine::new(Fonts::embedded());
+        let s = Styles::new(crate::text::FamilyId(0)).with_density(screen.density);
+        let (mut tree, _view) = MineUi::build_for_size(
+            &mut text,
+            &s,
+            &mine(),
+            Size::new(screen.width as i32, screen.height as i32),
+        );
         tree.layout(
             crate::geom::Rect::new(0, 0, screen.width as i32, screen.height as i32),
             &mut text,
@@ -987,11 +1004,49 @@ mod tests {
     }
 
     #[test]
-    fn the_list_has_seven_entries() {
+    fn the_list_has_eight_entries() {
         let mut text = TextEngine::new(Fonts::embedded());
         let s = Styles::new(crate::text::FamilyId(0));
         let (_tree, view) = MineUi::build(&mut text, &s, &mine());
-        assert_eq!(view.rows.len(), 7);
+        assert_eq!(view.rows.len(), 8);
+    }
+
+    #[test]
+    fn six_inch_mine_entries_do_not_overlap_foot_buttons() {
+        for (w, h, dpi) in [(600u32, 800u32, 167u16), (758, 1024, 212), (1072, 1448, 300)] {
+            let screen = aristotle_screen::Screen::new(w, h, dpi).unwrap();
+            let mut text = TextEngine::new(Fonts::embedded());
+            let s = Styles::new(crate::text::FamilyId(0)).with_density(screen.density);
+            let (tree, view) = MineUi::build_for_size(
+                &mut text,
+                &s,
+                &mine(),
+                Size::new(w as i32, h as i32),
+            );
+            let mut ui = crate::ui::Ui::with_screen(tree, text, screen);
+            ui.render();
+            let max_row_bottom = view
+                .rows
+                .iter()
+                .map(|&r| ui.tree.rect(r).bottom())
+                .max()
+                .unwrap_or(0);
+            let foot_top = (0..ui.tree.len())
+                .map(|i| crate::tree::NodeId(i as u32))
+                .filter(|&id| {
+                    matches!(
+                        ui.tree.node(id).action,
+                        Some(action::RETURN_KINDLE | action::OPEN_KUAL)
+                    )
+                })
+                .map(|id| ui.tree.rect(id).y)
+                .min()
+                .unwrap();
+            assert!(
+                max_row_bottom <= foot_top,
+                "{w}x{h}@{dpi}: entry row bottom ({max_row_bottom}) overlaps foot top ({foot_top})"
+            );
+        }
     }
 
     #[test]
@@ -1004,7 +1059,7 @@ mod tests {
             let mut ui = crate::ui::Ui::new(tree, text, w, h);
             ui.render();
             let bounds = ui.bounds();
-            assert_eq!(view.rows.len(), 7);
+            assert_eq!(view.rows.len(), 8);
             let mut found_settings = false;
             for &row in &view.rows {
                 let r = ui.tree.rect(row);

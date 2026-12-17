@@ -17,6 +17,7 @@ pub mod cloud;
 pub mod coming_soon;
 pub mod dict_settings;
 pub mod downloads;
+pub mod file_manager;
 pub mod home;
 pub mod jianguoyun_login;
 pub mod jianguoyun_shelf;

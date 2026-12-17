@@ -3177,7 +3177,9 @@ fn force_bw_text_inks_gray_text_black_without_crushing_anti_aliasing() {
     // The first page with ink, so the assertion does not depend on how
     // pagination spreads the single paragraph.
     let inked_page = |path: &Path, force_bw: bool| {
-        let mut doc = engine.open_at(path, size, &settings(force_bw), None).unwrap();
+        let mut doc = engine
+            .open_at(path, size, &settings(force_bw), None)
+            .unwrap();
         for page in 0..doc.page_count() {
             let buffer = gray(&mut doc, page, size);
             if buffer.pixels().iter().any(|&pixel| pixel < 255) {
@@ -3631,5 +3633,463 @@ fn fine_typesetting_preserves_cn_classes_and_duokan_aliases() {
         body_buf.pixels(),
         kt_buf.pixels(),
         "p.kt with font-family: \"DK-KAITI\" must switch rendered glyph pixels via Kaiti SC alias"
+    );
+}
+
+#[test]
+fn fine_typesetting_illustrations_never_clip_and_preserve_aspect_ratio() {
+    let temp = TempDir::new().unwrap();
+    let engine = engine();
+    let mut layout = settings();
+    layout.fine_typesetting = true;
+    layout.embedded_styles = true;
+    layout.margins = Margins {
+        left: 40,
+        right: 40,
+        top: 40,
+        bottom: 40,
+    };
+    layout.user_css = Some("p { text-indent: 2em; }".into());
+
+    let wide = png(400, 200, 32);
+    let tall = png(300, 1200, 48);
+
+    // Helper: bounding box of dark pixels (< 200) in a GrayBuffer.
+    let dark_bounds = |buf: &GrayBuffer| -> Option<(u32, u32, u32, u32)> {
+        let (w, h) = (buf.width(), buf.height());
+        let px = buf.pixels();
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
+        for y in 0..h {
+            for x in 0..w {
+                if px[(y * w + x) as usize] < 200 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (min_x <= max_x && min_y <= max_y).then_some((min_x, min_y, max_x, max_y))
+    };
+
+    // 1) Inline <img> inside 2em-indented <p> must not shift past right margin.
+    let p_img_html =
+        r#"<html><body><p><img src="wide.png" width="1200" height="600"/></p></body></html>"#;
+    let p_img_path = epub(
+        temp.path(),
+        "fine-img-p.epub",
+        &[(p_img_html, "")],
+        &[("wide.png", &wide)],
+    );
+    let mut doc = engine
+        .open_at(&p_img_path, (480, 640), &layout, None)
+        .unwrap();
+    let buf = gray(&mut doc, 0, (480, 640));
+    let (x0, y0, x1, y1) = dark_bounds(&buf).expect("inline p image should paint dark pixels");
+    assert!(
+        x0 >= 38 && x1 <= 442,
+        "inline image clipped horizontally: x={x0}..={x1}"
+    );
+    assert!(
+        y0 >= 38 && y1 <= 602,
+        "inline image clipped vertically: y={y0}..={y1}"
+    );
+    let painted_w = (x1 - x0 + 1) as f32;
+    let painted_h = (y1 - y0 + 1) as f32;
+    let ratio = painted_w / painted_h;
+    assert!(
+        (ratio - 2.0).abs() < 0.15,
+        "inline image aspect ratio distorted: {painted_w}x{painted_h} (ratio={ratio})"
+    );
+
+    // 2) CSS width:100%; height:auto overrides conflicting HTML height="800" attribute.
+    let auto_h_html = r#"<html><body><div style="padding:0 20px"><img src="wide.png" width="800" height="800" style="width:100%;height:auto;"/></div></body></html>"#;
+    let auto_h_path = epub(
+        temp.path(),
+        "fine-img-auto-h.epub",
+        &[(auto_h_html, "")],
+        &[("wide.png", &wide)],
+    );
+    let mut doc = engine
+        .open_at(&auto_h_path, (480, 640), &layout, None)
+        .unwrap();
+    let buf = gray(&mut doc, 0, (480, 640));
+    let (x0, y0, x1, y1) = dark_bounds(&buf).expect("auto-height image should paint");
+    assert!(
+        x0 >= 58 && x1 <= 422,
+        "padded div image overflowed: x={x0}..={x1}"
+    );
+    let ratio = (x1 - x0 + 1) as f32 / (y1 - y0 + 1) as f32;
+    assert!(
+        (ratio - 2.0).abs() < 0.15,
+        "CSS height:auto failed to override HTML height=800: ratio={ratio}"
+    );
+
+    // 3) Tall image with top/bottom margins must not clip past bottom margin.
+    let tall_html =
+        r#"<html><body><img src="tall.png" style="display:block;margin:40px 0;"/></body></html>"#;
+    let tall_path = epub(
+        temp.path(),
+        "fine-img-tall.epub",
+        &[(tall_html, "")],
+        &[("tall.png", &tall)],
+    );
+    let mut doc = engine
+        .open_at(&tall_path, (480, 640), &layout, None)
+        .unwrap();
+    let buf = gray(&mut doc, 0, (480, 640));
+    let (_x0, y0, _x1, y1) = dark_bounds(&buf).expect("tall image should paint");
+    assert!(
+        y0 >= 75 && y1 <= 565,
+        "tall block image with margin clipped vertically: y={y0}..={y1}"
+    );
+
+    // 4) Nested <svg><g><image/></g></svg> renders its bitmap.
+    let svg_html = r#"<html><body><svg viewBox="0 0 400 200"><g><image href="wide.png" width="400" height="200"/></g></svg></body></html>"#;
+    let svg_path = epub(
+        temp.path(),
+        "fine-img-svg-g.epub",
+        &[(svg_html, "")],
+        &[("wide.png", &wide)],
+    );
+    let mut doc = engine
+        .open_at(&svg_path, (480, 640), &layout, None)
+        .unwrap();
+    let buf = gray(&mut doc, 0, (480, 640));
+    assert!(
+        dark_bounds(&buf).is_some(),
+        "nested <svg><g><image/></g></svg> should render dark pixels"
+    );
+
+    // 5) duokan-image-single wrapping <a href="..."><img/></a> promotes to centered block image with link.
+    let single_link_html = r#"<html><body><div class="duokan-image-single"><a href="chapter2.xhtml"><img src="wide.png" width="200" height="100"/></a></div></body></html>"#;
+    let single_link_path = epub(
+        temp.path(),
+        "fine-img-single-a.epub",
+        &[
+            (single_link_html, ""),
+            ("<html><body><p>Target</p></body></html>", ""),
+        ],
+        &[("wide.png", &wide)],
+    );
+    let mut doc = engine
+        .open_at(&single_link_path, (480, 640), &layout, None)
+        .unwrap();
+    let buf = gray(&mut doc, 0, (480, 640));
+    let (x0, _y0, x1, _y1) = dark_bounds(&buf).expect("single wrapped link image should paint");
+    let center_x = (x0 + x1) as f32 / 2.0;
+    assert!(
+        (center_x - 240.0).abs() <= 10.0,
+        "duokan-image-single <a><img></a> should be centered, got x={x0}..={x1}"
+    );
+    let links = doc.page_links(0).unwrap();
+    assert!(
+        links.iter().any(|l| l.href == "chapter2.xhtml"),
+        "promoted duokan-image-single <a><img></a> should preserve link hit target"
+    );
+}
+
+#[test]
+fn tables_support_colspan_rowspan_column_widths_headers_and_pagination() {
+    let temp = TempDir::new().unwrap();
+    let engine = engine();
+    let mut layout = settings();
+    layout.fine_typesetting = true;
+    layout.embedded_styles = true;
+    layout.margins = Margins {
+        left: 30,
+        right: 30,
+        top: 30,
+        bottom: 30,
+    };
+
+    // 1) Table with caption, colgroup widths, thead/tfoot/tbody ordering, colspan, rowspan, and border="1".
+    let table_html = r#"<html><body>
+        <table border="1" style="width:100%;border-collapse:collapse;">
+            <caption>TableCaption</caption>
+            <colgroup><col style="width:25%"/><col style="width:75%"/></colgroup>
+            <thead><tr><th colspan="2">SpanHeader</th></tr></thead>
+            <tfoot><tr><td>FootLeft</td><td>FootRight</td></tr></tfoot>
+            <tbody>
+                <tr><td rowspan="2">RowSpanCell</td><td>TopRightCell</td></tr>
+                <tr><td>BottomRightCell</td></tr>
+            </tbody>
+        </table>
+    </body></html>"#;
+    let table_path = epub(temp.path(), "table-full.epub", &[(table_html, "")], &[]);
+    let doc = engine
+        .open_at(&table_path, (480, 640), &layout, None)
+        .unwrap();
+    let words = doc.page_words(0).unwrap();
+    let rect_of = |needle: &str| {
+        words
+            .iter()
+            .find(|w| w.text.contains(needle))
+            .unwrap_or_else(|| panic!("missing word hit box for {needle}"))
+            .rects[0]
+    };
+
+    let cap = rect_of("TableCaption");
+    let hdr = rect_of("SpanHeader");
+    let rspan = rect_of("RowSpanCell");
+    let top_r = rect_of("TopRightCell");
+    let bot_r = rect_of("BottomRightCell");
+    let foot_l = rect_of("FootLeft");
+    let foot_r = rect_of("FootRight");
+
+    // Caption -> thead -> tbody -> tfoot vertical ordering.
+    assert!(cap.y < hdr.y, "caption must appear above thead");
+    assert!(hdr.y < top_r.y, "thead must appear above tbody");
+    assert!(top_r.y < bot_r.y, "row 1 must appear below row 0");
+    assert!(bot_r.y < foot_l.y, "tfoot must render after tbody");
+    assert_eq!(foot_l.y, foot_r.y, "tfoot cells must align on the same row");
+
+    // Rowspan geometry: both right-column cells sit to the right of the rowspan cell.
+    assert!(
+        top_r.x > rspan.x + 20 && bot_r.x > rspan.x + 20,
+        "cells beside rowspan must shift into column 1: rspan.x={}, top_r.x={}, bot_r.x={}",
+        rspan.x,
+        top_r.x,
+        bot_r.x
+    );
+    assert!(
+        (top_r.x - bot_r.x).abs() <= 4 && (top_r.x - foot_r.x).abs() <= 4,
+        "column 1 cells must align vertically: top_r.x={}, bot_r.x={}, foot_r.x={}",
+        top_r.x,
+        bot_r.x,
+        foot_r.x
+    );
+    // Colgroup 25% / 75% width split on 420px inner width -> column 1 starts around 30 + 105 = 135.
+    assert!(
+        top_r.x >= 120 && top_r.x <= 165,
+        "colgroup 25%/75% width split not applied: col1 x={}",
+        top_r.x
+    );
+
+    // 2) Multi-page table repeats <thead> on continuation pages.
+    let mut rows = String::new();
+    for i in 1..=18 {
+        rows.push_str(&format!(
+            "<tr><td>Item{i:02}</td><td>Description text for row {i:02}</td></tr>"
+        ));
+    }
+    let multi_html = format!(
+        r#"<html><body><table border="1" style="width:100%;border-collapse:collapse;">
+            <thead><tr><th>RepeatHdrA</th><th>RepeatHdrB</th></tr></thead>
+            <tbody>{rows}</tbody>
+        </table></body></html>"#
+    );
+    let multi_path = epub(
+        temp.path(),
+        "table-multipage.epub",
+        &[(&multi_html, "")],
+        &[],
+    );
+    let doc = engine
+        .open_at(&multi_path, (480, 360), &layout, None)
+        .unwrap();
+    let total_pages = doc.page_count();
+    assert!(
+        total_pages >= 2,
+        "18-row table on 360px viewport should span multiple pages, got {total_pages}"
+    );
+    let page0_words = doc.page_words(0).unwrap();
+    let page1_words = doc.page_words(1).unwrap();
+    assert!(
+        page0_words.iter().any(|w| w.text.contains("RepeatHdrA")),
+        "page 0 should contain thead"
+    );
+    assert!(
+        page1_words.iter().any(|w| w.text.contains("RepeatHdrA")),
+        "continuation page 1 should repeat thead"
+    );
+}
+
+#[test]
+fn table_cell_paragraph_ignores_user_css_indent_and_ua_margins() {
+    let temp = TempDir::new().unwrap();
+    let engine = engine();
+    let mut layout = settings();
+    layout.fine_typesetting = true;
+    layout.embedded_styles = true;
+    layout.user_css = Some("p { text-indent: 2em; }".into());
+    layout.margins = Margins {
+        left: 30,
+        right: 30,
+        top: 30,
+        bottom: 30,
+    };
+
+    let html = r#"<html><body>
+        <table border="1" style="width:100%;border-collapse:collapse;">
+            <tr><td>BareCellText</td></tr>
+            <tr><td><p>ParaCellText</p></td></tr>
+        </table>
+    </body></html>"#;
+    let path = epub(temp.path(), "table-p-indent.epub", &[(html, "")], &[]);
+    let doc = engine.open_at(&path, (480, 640), &layout, None).unwrap();
+    let words = doc.page_words(0).unwrap();
+    let bare = words
+        .iter()
+        .find(|w| w.text.contains("BareCellText"))
+        .expect("missing BareCellText")
+        .rects[0];
+    let para = words
+        .iter()
+        .find(|w| w.text.contains("ParaCellText"))
+        .expect("missing ParaCellText")
+        .rects[0];
+
+    assert!(
+        (para.x - bare.x).abs() <= 2,
+        "<p> inside <td> should not inherit user_css text-indent: bare.x={}, para.x={}",
+        bare.x,
+        para.x
+    );
+}
+
+#[test]
+fn table_overlapping_rowspan_and_colspan_avoids_collision() {
+    let temp = TempDir::new().unwrap();
+    let engine = engine();
+    let mut layout = settings();
+    layout.fine_typesetting = true;
+    layout.embedded_styles = true;
+    layout.margins = Margins {
+        left: 30,
+        right: 30,
+        top: 30,
+        bottom: 30,
+    };
+
+    let html = r#"<html><body>
+        <table border="1" style="width:100%;border-collapse:collapse;">
+            <tr><td>CellA</td><td rowspan="2">CellB</td></tr>
+            <tr><td colspan="2">CellC</td></tr>
+        </table>
+    </body></html>"#;
+    let path = epub(temp.path(), "table-overlap.epub", &[(html, "")], &[]);
+    let doc = engine.open_at(&path, (480, 640), &layout, None).unwrap();
+    let words = doc.page_words(0).unwrap();
+    let rect_of = |needle: &str| {
+        words
+            .iter()
+            .find(|w| w.text.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle}"))
+            .rects[0]
+    };
+    let a = rect_of("CellA");
+    let b = rect_of("CellB");
+    let c = rect_of("CellC");
+
+    assert!(
+        b.x > a.x + 10,
+        "CellB should be to the right of CellA: a.x={}, b.x={}",
+        a.x,
+        b.x
+    );
+    assert!(
+        c.x >= b.x + b.width,
+        "CellC (colspan=2) should be placed after occupied CellB without overlapping: b={b:?}, c={c:?}"
+    );
+}
+
+#[test]
+fn table_nested_inside_cell_keeps_sibling_within_right_margin() {
+    let temp = TempDir::new().unwrap();
+    let engine = engine();
+    let mut layout = settings();
+    layout.fine_typesetting = true;
+    layout.embedded_styles = true;
+    layout.margins = Margins {
+        left: 30,
+        right: 30,
+        top: 30,
+        bottom: 30,
+    };
+
+    let html = r#"<html><body>
+        <table border="1" style="width:100%;border-collapse:collapse;">
+            <tr>
+                <td>
+                    <table border="1">
+                        <tr><td>InnerAlphaLongText</td><td>InnerBetaLongText</td></tr>
+                        <tr><td>InnerGammaLongText</td><td>InnerDeltaLongText</td></tr>
+                    </table>
+                </td>
+                <td>OuterRight</td>
+            </tr>
+        </table>
+    </body></html>"#;
+    let path = epub(temp.path(), "table-nested.epub", &[(html, "")], &[]);
+    let doc = engine.open_at(&path, (480, 640), &layout, None).unwrap();
+    let words = doc.page_words(0).unwrap();
+    let right_cell = words
+        .iter()
+        .find(|w| w.text.contains("OuterRight"))
+        .expect("missing OuterRight")
+        .rects[0];
+    let right_edge = right_cell.x + right_cell.width;
+    assert!(
+        right_edge <= 480 - 30,
+        "OuterRight should stay within right margin (450), got rect={right_cell:?} (right={right_edge})"
+    );
+}
+
+#[test]
+fn table_oversized_single_row_paginates_without_border_overflow() {
+    let temp = TempDir::new().unwrap();
+    let engine = engine();
+    let mut layout = settings();
+    layout.fine_typesetting = true;
+    layout.embedded_styles = true;
+    layout.margins = Margins {
+        left: 30,
+        right: 30,
+        top: 30,
+        bottom: 30,
+    };
+
+    let mut paras = String::new();
+    for i in 1..=25 {
+        paras.push_str(&format!(
+            "<p>OversizedRowParagraph {i:02} with enough text to span across multiple lines.</p>"
+        ));
+    }
+    let html = format!(
+        r#"<html><body>
+            <table border="1" style="width:100%;border-collapse:collapse;">
+                <tr><td>{paras}</td></tr>
+            </table>
+        </body></html>"#
+    );
+    let path = epub(temp.path(), "table-oversized-row.epub", &[(&html, "")], &[]);
+    let mut doc = engine.open_at(&path, (480, 360), &layout, None).unwrap();
+    assert!(
+        doc.page_count() >= 2,
+        "oversized single-row cell should span multiple pages, got {}",
+        doc.page_count()
+    );
+    let page0_words = doc.page_words(0).unwrap();
+    assert!(
+        page0_words
+            .iter()
+            .any(|w| w.text.contains("OversizedRowParagraph")),
+        "page 0 should not be a blank orphan page"
+    );
+
+    let mut buf = GrayBuffer::new(480, 360);
+    doc.render_page(0, &mut buf).unwrap();
+    let max_dark_y = (0..buf.height())
+        .rev()
+        .find(|&y| {
+            let row_start = (y * buf.width()) as usize;
+            let row_end = row_start + buf.width() as usize;
+            buf.pixels()[row_start..row_end].iter().any(|&p| p < 200)
+        })
+        .expect("page 0 should have painted content");
+    assert!(
+        max_dark_y <= 360 - 30 + 2,
+        "page 0 cell border/content should not overflow column.bottom (330), got y1={max_dark_y}"
     );
 }

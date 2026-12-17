@@ -600,6 +600,7 @@ fn screens(screen: Screen) -> Vec<(String, Ui)> {
             status: status(),
             now_display: "2026-11-25  10:30",
             clock_24h: true,
+            auto_sync: true,
             timezone_id: "Asia/Shanghai",
             syncing: false,
             message: None,

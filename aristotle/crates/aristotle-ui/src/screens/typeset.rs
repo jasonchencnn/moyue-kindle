@@ -181,11 +181,11 @@ pub fn display_font_name(name: &str) -> &str {
 /// Available body font sizes in pixels (9 legacy steps from 32 to 64).
 pub const SIZES_PX: [i32; 9] = [32, 36, 40, 44, 48, 52, 56, 60, 64];
 
-/// Font size stepper bounds in half-points (`12` = 6.0pt, `20` = 10.0pt, `38` = 19.0pt),
-/// matching KOReader's 0.5pt fine adjustment precision.
+/// Font size stepper bounds in half-points (`12` = 6.0pt, `20` = 10.0pt, `72` = 36.0pt),
+/// matching KOReader's 0.5pt fine adjustment precision with extended large-text ceiling.
 pub const FONT_SIZE_MIN_HALF_PT: u16 = 12;
 pub const FONT_SIZE_DEFAULT_HALF_PT: u16 = 20;
-pub const FONT_SIZE_MAX_HALF_PT: u16 = 38;
+pub const FONT_SIZE_MAX_HALF_PT: u16 = 72;
 pub const FONT_SIZE_STEP_HALF_PT: u16 = 1;
 
 /// Legacy line spacing / pitch ratios (紧, 标准, 疏) kept for migrating old preferences.
@@ -347,6 +347,24 @@ pub const TAB_BASE: ActionId = action::TAB_BASE;
 pub const TAB_COUNT: usize = action::TAB_COUNT;
 
 static ACTIVE_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_CJK_FONT_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+static LAST_LATIN_FONT_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// Returns the number of pages in the CJK font row from the latest dynamic-width layout.
+pub fn cjk_font_page_count(font_count: usize) -> usize {
+    LAST_CJK_FONT_PAGES
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .max(1)
+        .min(font_count.max(1))
+}
+
+/// Returns the number of pages in the Latin font row from the latest dynamic-width layout.
+pub fn latin_font_page_count(font_count: usize) -> usize {
+    LAST_LATIN_FONT_PAGES
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .max(1)
+        .min(font_count.max(1))
+}
 
 /// Returns the active sub-menu tab index (`0..TAB_COUNT`).
 pub fn active_tab() -> usize {
@@ -1331,17 +1349,115 @@ fn segmented_pills(
     )
 }
 
-/// Builds a compact 1-row font selector with inline `‹ 1/N ›` pagination.
+/// Greedily packs variable-width font chips into horizontal pages of width `avail_w`.
+/// Guarantees at least one font per page even when a single name is wider than `avail_w`.
+fn pack_font_pages(widths: &[i32], avail_w: i32, gap: i32) -> Vec<(usize, usize)> {
+    if widths.is_empty() {
+        return vec![(0, 0)];
+    }
+    let avail = avail_w.max(1);
+    let mut pages = Vec::new();
+    let mut start = 0;
+    while start < widths.len() {
+        let mut used = widths[start].min(avail);
+        let mut end = start + 1;
+        while end < widths.len() {
+            let next_w = widths[end].min(avail);
+            if used + gap + next_w <= avail {
+                used += gap + next_w;
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        pages.push((start, end));
+        start = end;
+    }
+    pages
+}
+
+/// Computes the dynamic-width font page index containing `selected`,
+/// matching the greedy packing in [`build_typeset_screen_for_size`] + [`compact_font_row`].
+pub fn font_page_for_selection(
+    text: &mut TextEngine,
+    st: &Styles,
+    size: Size,
+    fonts: &[FontOption],
+    selected: usize,
+    localize: bool,
+) -> usize {
+    if fonts.len() <= 1 || selected >= fonts.len() {
+        return 0;
+    }
+    let dpi = st.density.dpi() as f32;
+    let spec = TypesetSpec::for_size(size, st.density);
+    let compact = spec.compact;
+    let landscape = size.w > size.h;
+    let reference_width = (size.w as f32 * 300.0 / dpi).round() as i32;
+    let natural_width = (reference_width - 2 * spec.sheet_pad_x).max(1);
+    let content_width = if spec.max_content_w > 0 {
+        natural_width.min(spec.max_content_w)
+    } else {
+        natural_width
+    };
+    let pad_x = ((reference_width - content_width) / 2).max(0);
+    let mut m = Measure {
+        text,
+        density: dpi / 300.0,
+    };
+    let label_width = |m: &mut Measure, label: &str, regular: i32| -> i32 {
+        let needed = m.width(label, &st.font_xs());
+        if compact {
+            (needed + LABEL_GUTTER).min(content_width / 2).max(1)
+        } else {
+            regular.max(needed + LABEL_MIN_PAD).min(content_width)
+        }
+    };
+    let font_lw = label_width(&mut m, tr(Msg::MenuFontCjk), 88)
+        .max(label_width(&mut m, tr(Msg::MenuFontLatin), 88));
+    let strip_avail_w = (reference_width - pad_x * 2 - font_lw - 12).max(240);
+    let chip_gap = 8;
+    let nav_btn_w = if landscape { 80 } else { 92 };
+    let bold_style = st.font_xs().bold();
+    let chip_widths: Vec<i32> = fonts
+        .iter()
+        .map(|font| {
+            let raw_name = if localize {
+                display_font_name(&font.name)
+            } else {
+                font.name.as_str()
+            };
+            (m.width(raw_name, &bold_style) + 32).max(84)
+        })
+        .collect();
+    let total_all_w: i32 =
+        chip_widths.iter().sum::<i32>() + chip_gap * (chip_widths.len() as i32 - 1);
+    let pages = if total_all_w <= strip_avail_w {
+        vec![(0, fonts.len())]
+    } else {
+        let nav_overhead = nav_btn_w * 2 + 44 + chip_gap * 4;
+        let avail = (strip_avail_w - nav_overhead).max(120);
+        pack_font_pages(&chip_widths, avail, chip_gap)
+    };
+    pages
+        .iter()
+        .position(|&(start, end)| (start..end).contains(&selected))
+        .unwrap_or(0)
+}
+
+/// Builds a compact 1-row font selector with content-sized boxes and inline `‹ 1/N ›` pagination.
 #[allow(clippy::too_many_arguments)]
 fn compact_font_row(
     t: &mut Tree,
     st: &Styles,
+    m: &mut Measure,
     label_text: &str,
     label_w: i32,
     fonts: &[FontOption],
     selected: usize,
     page: usize,
-    per_page: usize,
+    strip_avail_w: i32,
+    page_store: &std::sync::atomic::AtomicUsize,
     localize: bool,
     font_base_action: ActionId,
     prev_action: ActionId,
@@ -1353,14 +1469,39 @@ fn compact_font_row(
     let lbl_align = t.align(0.0, 0.5, lbl);
     let lbl_box = t.fixed(Some(label_w), Some(height), Some(lbl_align));
 
-    let per_page = per_page.max(1);
-    let total_pages = fonts.len().max(1).div_ceil(per_page);
+    let chip_gap = 8;
+    let bold_style = st.font_xs().bold();
+    let chip_widths: Vec<i32> = fonts
+        .iter()
+        .map(|font| {
+            let raw_name = if localize {
+                display_font_name(&font.name)
+            } else {
+                font.name.as_str()
+            };
+            (m.width(raw_name, &bold_style) + 32).max(84)
+        })
+        .collect();
+
+    let total_all_w: i32 = if chip_widths.is_empty() {
+        0
+    } else {
+        chip_widths.iter().sum::<i32>() + chip_gap * (chip_widths.len() as i32 - 1)
+    };
+    let (multi, page_avail_w, pages) = if total_all_w <= strip_avail_w || fonts.len() <= 1 {
+        (false, strip_avail_w.max(120), vec![(0, fonts.len())])
+    } else {
+        let nav_overhead = nav_btn_w * 2 + 44 + chip_gap * 4;
+        let avail = (strip_avail_w - nav_overhead).max(120);
+        let packed = pack_font_pages(&chip_widths, avail, chip_gap);
+        (packed.len() > 1, avail, packed)
+    };
+    let total_pages = pages.len().max(1);
+    page_store.store(total_pages, std::sync::atomic::Ordering::Relaxed);
     let page = page.min(total_pages - 1);
-    let start = page * per_page;
-    let end = (start + per_page).min(fonts.len());
-    let multi = fonts.len() > per_page;
+    let (start, end) = pages[page];
     let has_prev = multi && page > 0;
-    let has_next = multi && end < fonts.len();
+    let has_next = multi && page + 1 < total_pages;
 
     let mut strip_children = Vec::new();
     if multi {
@@ -1391,14 +1532,14 @@ fn compact_font_row(
         };
         let txt = t.label(raw_name, style.gray(fg));
         let center = t.align(0.5, 0.5, txt);
-        let pad = t.pad(Insets::vh(0, 8), center);
+        let pad = t.pad(Insets::vh(0, 12), center);
+        let chip_w = chip_widths[i].min(page_avail_w);
         strip_children.push(
             t.add(
                 Node::new(Kind::Fixed {
-                    w: None,
+                    w: Some(chip_w),
                     h: Some(height),
                 })
-                .flex(1)
                 .bg(bg)
                 .border(border_w, border_col, 10)
                 .action(font_base_action + i as ActionId)
@@ -1408,9 +1549,7 @@ fn compact_font_row(
         );
     }
 
-    for _ in (end - start)..per_page {
-        strip_children.push(t.spacer(1));
-    }
+    strip_children.push(t.spacer(1));
 
     if multi {
         let pager = t.label(
@@ -1433,7 +1572,7 @@ fn compact_font_row(
         strip_children.push(t.add(next_node, [next_center]));
     }
 
-    let strip = t.add(Node::row(8).cross(Cross::Center).flex(1), strip_children);
+    let strip = t.add(Node::row(chip_gap).cross(Cross::Center).flex(1), strip_children);
     t.add(Node::row(12).cross(Cross::Center), [lbl_box, strip])
 }
 
@@ -1657,16 +1796,20 @@ pub fn build_typeset_screen_for_size(
             let cjk_lbl = tr(Msg::MenuFontCjk);
             let latin_lbl = tr(Msg::MenuFontLatin);
             let font_lw = label_width(&mut m, cjk_lbl, 88).max(label_width(&mut m, latin_lbl, 88));
-            let per_page = fonts_per_page.clamp(2, 3);
+            let _ = fonts_per_page;
+            let reference_width = (size.w as f32 * 300.0 / dpi).round() as i32;
+            let strip_avail_w = (reference_width - pad_x * 2 - font_lw - 12).max(240);
             let cjk_row = compact_font_row(
                 t,
                 st,
+                &mut m,
                 cjk_lbl,
                 font_lw,
                 &v.cjk_fonts,
                 v.selected_cjk_font,
                 v.cjk_page,
-                per_page,
+                strip_avail_w,
+                &LAST_CJK_FONT_PAGES,
                 true,
                 action::CJK_FONT_BASE,
                 action::PREV_CJK_PAGE,
@@ -1677,12 +1820,14 @@ pub fn build_typeset_screen_for_size(
             let latin_row = compact_font_row(
                 t,
                 st,
+                &mut m,
                 latin_lbl,
                 font_lw,
                 &v.latin_fonts,
                 v.selected_latin_font,
                 v.latin_page,
-                per_page,
+                strip_avail_w,
+                &LAST_LATIN_FONT_PAGES,
                 false,
                 action::LATIN_FONT_BASE,
                 action::PREV_LATIN_PAGE,
@@ -2551,7 +2696,7 @@ mod tests {
         assert_eq!(font_size_half_pt_stepped(20, true), 21);
         assert_eq!(format_font_size_half_pt(21), "10.5pt");
         assert_eq!(font_size_half_pt_stepped(12, false), 12);
-        assert_eq!(font_size_half_pt_stepped(38, true), 38);
+        assert_eq!(font_size_half_pt_stepped(72, true), 72);
 
         // Line spacing: 5% step, 0%..=300%
         assert_eq!(format_spacing_pct(SPACING_DEFAULT_PCT), "170%");
@@ -2771,6 +2916,73 @@ mod tests {
                 sheet_rect.h, expected_h
             );
         }
+        set_active_tab(prev);
+    }
+
+    #[test]
+    fn test_dynamic_font_pagination_and_initial_page() {
+        assert_eq!(
+            pack_font_pages(&[120, 200, 350, 140, 140], 340, 8),
+            vec![(0, 2), (2, 3), (3, 5)]
+        );
+
+        let _guard = TEST_TAB_LOCK.lock().unwrap();
+        let prev = active_tab();
+        set_active_tab(0);
+        aristotle_i18n::with_language("zh", || {
+            let size = Size::new(1072, 1448);
+            let screen = crate::geom::Screen::new(1072, 1448, 300).unwrap();
+            let st = Styles::new(FamilyId(0)).with_density(screen.density);
+            let fonts: Vec<FontOption> = [
+                "思源黑体",
+                "霞鹜文楷屏幕阅读版特粗体",
+                "方正新书宋简体增强超长字库名",
+                "更纱黑体",
+                "阿里巴巴普惠体3.0常规体",
+                "朱雀仿宋",
+            ]
+            .into_iter()
+            .map(|name| FontOption {
+                name: name.to_string(),
+                sample_font: FamilyId(0),
+            })
+            .collect();
+            let bounds = Rect::new(0, 0, size.w, size.h);
+            let mut pages_seen = Vec::new();
+            for selected in 0..fonts.len() {
+                let mut text = crate::text::TextEngine::new(crate::text::Fonts::embedded());
+                let page = font_page_for_selection(&mut text, &st, size, &fonts, selected, true);
+                pages_seen.push(page);
+                let view = TypesetView {
+                    cjk_fonts: fonts.clone(),
+                    selected_cjk_font: selected,
+                    cjk_page: page,
+                    ..TypesetView::default()
+                };
+                let mut t = Tree::new();
+                let (root, _) = build_typeset_screen_for_size(&mut t, &mut text, &st, &view, size);
+                t.set_root(root);
+                let mut layout_text =
+                    crate::text::TextEngine::new(crate::text::Fonts::embedded());
+                t.layout(bounds, &mut layout_text);
+                let target_action = action::CJK_FONT_BASE + selected as ActionId;
+                let node = (0..t.len())
+                    .map(|i| NodeId(i as u32))
+                    .find(|&id| t.node(id).action == Some(target_action))
+                    .unwrap_or_else(|| {
+                        panic!("selected font {selected} not rendered on initial page {page}")
+                    });
+                let rect = t.rect(node);
+                assert!(
+                    rect.w > 0 && rect.h > 0 && bounds.contains_rect(&rect),
+                    "font {selected} chip {rect:?} overflows screen {bounds:?}"
+                );
+            }
+            assert!(
+                pages_seen.iter().copied().max().unwrap_or(0) >= 1,
+                "expected multi-page packing for long font names, got {pages_seen:?}"
+            );
+        });
         set_active_tab(prev);
     }
 }

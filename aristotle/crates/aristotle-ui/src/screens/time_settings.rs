@@ -19,6 +19,7 @@ pub mod action {
     pub const NEXT_PAGE: ActionId = 6;
     pub const CLOCK_24H: ActionId = 10;
     pub const SYNC_NET: ActionId = 11;
+    pub const AUTO_SYNC: ActionId = 12;
     pub const YEAR_DOWN: ActionId = 16;
     pub const YEAR_UP: ActionId = 17;
     pub const MONTH_DOWN: ActionId = 18;
@@ -49,6 +50,7 @@ pub struct TimeSettingsView<'a> {
     /// Formatted date and time banner, e.g. `"2026-11-24  21:38"`.
     pub now_display: &'a str,
     pub clock_24h: bool,
+    pub auto_sync: bool,
     pub timezone_id: &'a str,
     pub syncing: bool,
     pub message: Option<&'a str>,
@@ -99,7 +101,7 @@ impl TimeSettingsUi {
             ),
         );
 
-        // 24h toggle + Network sync
+        // 24h toggle + Auto time/timezone sync + Manual network sync
         let c_24h = toggle_card(
             &mut t,
             s,
@@ -107,6 +109,12 @@ impl TimeSettingsUi {
             v.clock_24h,
             action::CLOCK_24H,
         );
+        let auto_lbl = if aristotle_i18n::language().starts_with("zh") {
+            "自动校时（联网校准时区与时间）"
+        } else {
+            "Auto Time & Timezone Sync"
+        };
+        let c_auto = toggle_card(&mut t, s, auto_lbl, v.auto_sync, action::AUTO_SYNC);
         let sync_lbl = if v.syncing {
             tr(Msg::DeviceSettingsTimeSyncing)
         } else {
@@ -119,7 +127,7 @@ impl TimeSettingsUi {
             v.message.unwrap_or(""),
             action::SYNC_NET,
         );
-        blocks.push(t.add(Node::column(12), [c_24h, c_sync]));
+        blocks.push(t.add(Node::column(12), [c_24h, c_auto, c_sync]));
 
         // Manual adjustment card
         let man_lbl = t.label(tr(Msg::DeviceSettingsTimeManual), s.font_sm().bold());
@@ -331,6 +339,7 @@ mod tests {
             },
             now_display: "2026-11-24  21:38",
             clock_24h: true,
+            auto_sync: true,
             timezone_id: "Asia/Shanghai",
             syncing: false,
             message: None,

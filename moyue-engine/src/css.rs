@@ -92,11 +92,19 @@ pub(crate) struct Style {
     pub(crate) vertical: bool,
     pub(crate) width: Option<f32>,
     pub(crate) height: Option<f32>,
+    pub(crate) width_auto: bool,
+    pub(crate) height_auto: bool,
+    pub(crate) width_pct: Option<f32>,
     pub(crate) max_width: Option<f32>,
     pub(crate) max_height: Option<f32>,
     pub(crate) bleed: [bool; 3], // left, right, top
     pub(crate) single: bool,
     pub(crate) preserve_space: bool,
+    pub(crate) vertical_align: VerticalAlign,
+    pub(crate) border_collapse: bool,
+    pub(crate) border_spacing: f32,
+    pub(crate) table_cell_border: f32,
+    pub(crate) table_cell_padding: Option<f32>,
 }
 
 /// Box display mode.
@@ -117,6 +125,14 @@ pub(crate) enum Align {
     Center,
     Right,
     Justify,
+}
+
+/// Vertical alignment for table cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerticalAlign {
+    Top,
+    Middle,
+    Bottom,
 }
 
 /// Block/image floating mode.
@@ -649,6 +665,9 @@ enum Property {
     Bleed([bool; 3]),
     Single(bool),
     PreserveSpace(Inheritable<bool>),
+    VerticalAlign(Inheritable<VerticalAlign>),
+    BorderCollapse(Inheritable<bool>),
+    BorderSpacing(Inheritable<LengthValue>),
 }
 
 struct Collector {
@@ -719,6 +738,8 @@ impl Collector {
             "radialgradient",
             "clippath",
             "mask",
+            "col",
+            "colgroup",
         ] {
             add(
                 tag,
@@ -745,8 +766,6 @@ impl Collector {
             "form",
             "fieldset",
             "legend",
-            "caption",
-            "colgroup",
             "tbody",
             "thead",
             "tfoot",
@@ -911,6 +930,17 @@ impl Collector {
                 Property::Display(Inheritable::Value(Display::Table)),
                 Property::MarginSide(0, LengthOrAuto::Length(LengthValue::Em(0.5))),
                 Property::MarginSide(2, LengthOrAuto::Length(LengthValue::Em(0.5))),
+                Property::TextIndent(Inheritable::Value(LengthValue::Px(0.0))),
+            ],
+        );
+        add(
+            "caption",
+            vec![
+                Property::Display(Inheritable::Value(Display::Block)),
+                Property::TextAlign(Inheritable::Value(Align::Center)),
+                Property::TextIndent(Inheritable::Value(LengthValue::Px(0.0))),
+                Property::MarginSide(0, LengthOrAuto::Length(LengthValue::Em(0.3))),
+                Property::MarginSide(2, LengthOrAuto::Length(LengthValue::Em(0.3))),
             ],
         );
         add(
@@ -921,6 +951,8 @@ impl Collector {
             "td",
             vec![
                 Property::Display(Inheritable::Value(Display::Cell)),
+                Property::TextIndent(Inheritable::Value(LengthValue::Px(0.0))),
+                Property::VerticalAlign(Inheritable::Value(VerticalAlign::Middle)),
                 Property::PaddingSide(0, LengthValue::Em(0.25)),
                 Property::PaddingSide(1, LengthValue::Em(0.4)),
                 Property::PaddingSide(2, LengthValue::Em(0.25)),
@@ -933,6 +965,8 @@ impl Collector {
                 Property::Display(Inheritable::Value(Display::Cell)),
                 Property::FontWeight(FontWeightValue::Bold),
                 Property::TextAlign(Inheritable::Value(Align::Center)),
+                Property::TextIndent(Inheritable::Value(LengthValue::Px(0.0))),
+                Property::VerticalAlign(Inheritable::Value(VerticalAlign::Middle)),
                 Property::PaddingSide(0, LengthValue::Em(0.25)),
                 Property::PaddingSide(1, LengthValue::Em(0.4)),
                 Property::PaddingSide(2, LengthValue::Em(0.25)),
@@ -2790,6 +2824,51 @@ fn parse_property(name: &str, raw_value: &str, important: bool, out: &mut Vec<De
                 push(Property::Single(single));
             }
         }
+        "vertical-align" => {
+            if let Ok(ident) = input.expect_ident() {
+                match ident.to_ascii_lowercase().as_str() {
+                    "inherit" => push(Property::VerticalAlign(Inheritable::Inherit)),
+                    "initial" | "unset" | "baseline" => {
+                        push(Property::VerticalAlign(Inheritable::Initial));
+                    }
+                    "top" | "text-top" => {
+                        push(Property::VerticalAlign(Inheritable::Value(
+                            VerticalAlign::Top,
+                        )));
+                    }
+                    "middle" => {
+                        push(Property::VerticalAlign(Inheritable::Value(
+                            VerticalAlign::Middle,
+                        )));
+                    }
+                    "bottom" | "text-bottom" => {
+                        push(Property::VerticalAlign(Inheritable::Value(
+                            VerticalAlign::Bottom,
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "border-collapse" => {
+            if let Ok(ident) = input.expect_ident() {
+                match ident.to_ascii_lowercase().as_str() {
+                    "inherit" => push(Property::BorderCollapse(Inheritable::Inherit)),
+                    "initial" | "unset" | "separate" => {
+                        push(Property::BorderCollapse(Inheritable::Value(false)));
+                    }
+                    "collapse" => {
+                        push(Property::BorderCollapse(Inheritable::Value(true)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "border-spacing" => {
+            if let Some(v) = parse_inheritable_length(&mut input) {
+                push(Property::BorderSpacing(v));
+            }
+        }
         "white-space" => {
             if let Ok(ident) = input.expect_ident() {
                 match ident.to_ascii_lowercase().as_str() {
@@ -3645,6 +3724,9 @@ struct CascadedProps {
     bleed: Option<(CascadeKey, [bool; 3])>,
     single: Option<(CascadeKey, bool)>,
     preserve_space: Option<(CascadeKey, Inheritable<bool>)>,
+    vertical_align: Option<(CascadeKey, Inheritable<VerticalAlign>)>,
+    border_collapse: Option<(CascadeKey, Inheritable<bool>)>,
+    border_spacing: Option<(CascadeKey, Inheritable<LengthValue>)>,
 }
 
 fn set_if_wins<T>(slot: &mut Option<(CascadeKey, T)>, key: CascadeKey, value: T) {
@@ -3703,6 +3785,9 @@ impl CascadedProps {
             Property::Bleed(v) => set_if_wins(&mut self.bleed, key, *v),
             Property::Single(v) => set_if_wins(&mut self.single, key, *v),
             Property::PreserveSpace(v) => set_if_wins(&mut self.preserve_space, key, *v),
+            Property::VerticalAlign(v) => set_if_wins(&mut self.vertical_align, key, *v),
+            Property::BorderCollapse(v) => set_if_wins(&mut self.border_collapse, key, *v),
+            Property::BorderSpacing(v) => set_if_wins(&mut self.border_spacing, key, *v),
         }
     }
 }
@@ -3742,11 +3827,19 @@ fn root_default_style(units: UnitContext) -> Style {
         vertical: false,
         width: None,
         height: None,
+        width_auto: false,
+        height_auto: false,
+        width_pct: None,
         max_width: None,
         max_height: None,
         bleed: [false; 3],
         single: false,
         preserve_space: false,
+        vertical_align: VerticalAlign::Top,
+        border_collapse: false,
+        border_spacing: 0.0,
+        table_cell_border: 0.0,
+        table_cell_padding: None,
     }
 }
 
@@ -3785,11 +3878,19 @@ fn inherit_base(parent: &Style) -> Style {
         vertical: parent.vertical,
         width: None,
         height: None,
+        width_auto: false,
+        height_auto: false,
+        width_pct: None,
         max_width: None,
         max_height: None,
         bleed: [false; 3],
         single: false,
         preserve_space: parent.preserve_space,
+        vertical_align: VerticalAlign::Top,
+        border_collapse: parent.border_collapse,
+        border_spacing: parent.border_spacing,
+        table_cell_border: parent.table_cell_border,
+        table_cell_padding: parent.table_cell_padding,
     }
 }
 
@@ -4409,6 +4510,14 @@ fn compute_element_style(
         }
     }
     style.width = width;
+    style.width_auto = matches!(
+        cascaded.width,
+        Some((_, LengthOrAuto::Auto | LengthOrAuto::Initial))
+    );
+    style.width_pct = match cascaded.width {
+        Some((_, LengthOrAuto::Length(LengthValue::Percent(frac)))) if frac > 0.0 => Some(frac),
+        _ => None,
+    };
     style.max_width = resolve_dim(cascaded.max_width, parent.max_width, units.viewport_w);
 
     let mut height = resolve_dim(cascaded.height, parent.height, units.viewport_h);
@@ -4421,6 +4530,10 @@ fn compute_element_style(
         }
     }
     style.height = height;
+    style.height_auto = matches!(
+        cascaded.height,
+        Some((_, LengthOrAuto::Auto | LengthOrAuto::Initial))
+    );
     style.max_height = resolve_dim(cascaded.max_height, parent.max_height, units.viewport_h);
 
     // 9. Border radius (percentages resolve against width/height fallback to em).
@@ -4490,6 +4603,19 @@ fn compute_element_style(
     if style.indent_rank == Some(reader_rank) && matches!(style.align, Align::Center | Align::Right)
     {
         style.indent = 0.0;
+    }
+    if parent.display == Display::Cell && node.tag() == "p" {
+        let user_rank = Origin::User.cascade_rank(false);
+        if matches!(style.indent_rank, Some(rank) if rank == reader_rank || rank == user_rank) {
+            style.indent = 0.0;
+        }
+        let author_rank = Origin::Author.cascade_rank(false);
+        if cascaded.margin[0].is_some_and(|(key, _)| key.rank < author_rank) {
+            style.margin[0] = 0.0;
+        }
+        if cascaded.margin[2].is_some_and(|(key, _)| key.rank < author_rank) {
+            style.margin[2] = 0.0;
+        }
     }
     if let Some((_, spacing)) = cascaded.letter_spacing {
         style.letter_spacing = match spacing {
@@ -4572,7 +4698,7 @@ fn compute_element_style(
     } else if settings.embedded_styles
         && (node.has_class_ignore_ascii_case("duokan-image-single")
             || node.has_class_ignore_ascii_case("duokan-image-gallery-cell")
-            || (parent.single && matches!(node.tag(), "img" | "svg")))
+            || (parent.single && matches!(node.tag(), "img" | "svg" | "a" | "span")))
     {
         style.single = true;
     }
@@ -4592,6 +4718,153 @@ fn compute_element_style(
             Inheritable::Inherit => parent.preserve_space,
             Inheritable::Initial => false,
         };
+    }
+
+    // 19. Table CSS properties and HTML presentational attributes.
+    if let Some((_, va)) = cascaded.vertical_align {
+        style.vertical_align = match va {
+            Inheritable::Value(v) => v,
+            Inheritable::Inherit => parent.vertical_align,
+            Inheritable::Initial => VerticalAlign::Top,
+        };
+    }
+    if let Some((_, bc)) = cascaded.border_collapse {
+        style.border_collapse = match bc {
+            Inheritable::Value(v) => v,
+            Inheritable::Inherit => parent.border_collapse,
+            Inheritable::Initial => false,
+        };
+    }
+    if let Some((_, bs)) = cascaded.border_spacing {
+        style.border_spacing = match bs {
+            Inheritable::Value(len) => units.resolve_length(len, em, em).max(0.0),
+            Inheritable::Inherit => parent.border_spacing,
+            Inheritable::Initial => 0.0,
+        };
+    }
+
+    let tag = node.tag();
+    let author_rank = Origin::Author.cascade_rank(false);
+    if tag == "table" {
+        style.table_cell_border = 0.0;
+        style.table_cell_padding = None;
+        if let Some(raw_border) = node.attr("border") {
+            let trimmed = raw_border.trim();
+            let bw = if trimmed.is_empty() {
+                Some(1.0)
+            } else {
+                trimmed
+                    .trim_end_matches("px")
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| *v > 0.0)
+            };
+            if let Some(bw) = bw {
+                let outer = (bw * units.px_scale).clamp(1.0, 12.0);
+                for side in 0..4 {
+                    if cascaded.border_style[side].is_none() {
+                        style.border[side] = outer;
+                    }
+                }
+                style.table_cell_border = (1.0 * units.px_scale).max(1.0);
+            }
+        }
+        if let Some(cp) = node
+            .attr("cellpadding")
+            .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+            .filter(|v| *v >= 0.0)
+        {
+            style.table_cell_padding = Some((cp * units.px_scale).max(0.0));
+        }
+        if cascaded.border_spacing.is_none() {
+            if let Some(cs) = node
+                .attr("cellspacing")
+                .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+                .filter(|v| *v >= 0.0)
+            {
+                style.border_spacing = (cs * units.px_scale).max(0.0);
+            }
+        }
+        if let Some(align) = node.attr("align") {
+            if align.trim().eq_ignore_ascii_case("center")
+                && cascaded.margin[1].is_none()
+                && cascaded.margin[3].is_none()
+            {
+                style.auto_margin = [true, true];
+            }
+        }
+    }
+    if matches!(
+        tag,
+        "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
+    ) {
+        if cascaded.background.is_none() {
+            if let Some(ColorValue::Gray(g)) = node.attr("bgcolor").and_then(parse_color_value) {
+                style.background = Some(g);
+            }
+        }
+        if tag != "table" {
+            let has_author_align = cascaded.align.is_some_and(|(k, _)| k.rank >= author_rank);
+            if !has_author_align {
+                if let Some(align) = node.attr("align") {
+                    match align.trim().to_ascii_lowercase().as_str() {
+                        "left" => style.align = Align::Left,
+                        "center" => style.align = Align::Center,
+                        "right" => style.align = Align::Right,
+                        "justify" => style.align = Align::Justify,
+                        _ => {}
+                    }
+                }
+            }
+            let has_author_va = cascaded
+                .vertical_align
+                .is_some_and(|(k, _)| k.rank >= author_rank);
+            if !has_author_va {
+                if let Some(valign) = node.attr("valign") {
+                    match valign.trim().to_ascii_lowercase().as_str() {
+                        "top" => style.vertical_align = VerticalAlign::Top,
+                        "middle" | "center" => style.vertical_align = VerticalAlign::Middle,
+                        "bottom" | "baseline" => style.vertical_align = VerticalAlign::Bottom,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if matches!(tag, "table" | "td" | "th" | "col") && cascaded.width.is_none() {
+        if let Some(raw_w) = node.attr("width").map(str::trim) {
+            if let Some(pct_str) = raw_w.strip_suffix('%') {
+                if let Ok(pct) = pct_str.trim().parse::<f32>() {
+                    if pct > 0.0 {
+                        let frac = (pct / 100.0).min(1.0);
+                        style.width_pct = Some(frac);
+                        style.width = Some(units.viewport_w * frac);
+                    }
+                }
+            } else if let Ok(px) = raw_w.trim_end_matches("px").trim().parse::<f32>() {
+                if px > 0.0 {
+                    style.width = Some((px * units.px_scale).max(1.0));
+                }
+            }
+        }
+    }
+    if matches!(tag, "td" | "th") {
+        if let Some(cp) = parent.table_cell_padding {
+            for side in 0..4 {
+                let has_author_pad =
+                    cascaded.padding[side].is_some_and(|(k, _)| k.rank >= author_rank);
+                if !has_author_pad {
+                    style.padding[side] = cp;
+                }
+            }
+        }
+        if parent.table_cell_border > 0.0 {
+            for side in 0..4 {
+                if cascaded.border_style[side].is_none() {
+                    style.border[side] = parent.table_cell_border;
+                }
+            }
+        }
     }
 
     (style, lh_spec)
