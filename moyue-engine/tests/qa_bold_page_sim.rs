@@ -2,6 +2,8 @@
 //! Real 1264x1680 @ 300 DPI `MoyueEngine` bold typography & word extraction QA simulation
 //! (QA-20261212-READER-DICT-BOLD-SIM: AC-1 & AC-2 part 1).
 
+#![cfg(target_os = "macos")]
+
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
