@@ -968,6 +968,7 @@ mod tests {
         use crate::screens::search::{self, SearchIndex};
         use crate::status::StatusLine;
 
+        let qa_dir = std::env::temp_dir().join("moyue-qa/FB-10");
         let profiles = [
             ("KO2", Screen::new(1264, 1680, 300).unwrap()),
             ("PW2", Screen::new(758, 1024, 212).unwrap()),
@@ -1060,12 +1061,7 @@ mod tests {
             if name == "KO2" {
                 let (mut ui, _) = build_search_ui(&kb_state);
                 ui.render_clean();
-                save_png(
-                    ui.screen(),
-                    std::path::Path::new(
-                        "/Volumes/jasonchen/MyVault/Projects/readest墨水屏/_control/qa/FB-10/ko2_ime_nihao_full.png",
-                    ),
-                );
+                save_png(ui.screen(), &qa_dir.join("ko2_ime_nihao_full.png"));
             }
 
             let (ui, mut search_ui) = build_search_ui(&kb_state);
@@ -1096,12 +1092,7 @@ mod tests {
             if name == "KO2" {
                 let (mut ui, _) = build_search_ui(&kb_state);
                 ui.render_clean();
-                save_png(
-                    ui.screen(),
-                    std::path::Path::new(
-                        "/Volumes/jasonchen/MyVault/Projects/readest墨水屏/_control/qa/FB-10/ko2_ime_xiaohe_active.png",
-                    ),
-                );
+                save_png(ui.screen(), &qa_dir.join("ko2_ime_xiaohe_active.png"));
             }
 
             kb_state.clear();
@@ -1138,12 +1129,7 @@ mod tests {
             if name == "KO2" {
                 let (mut ui, _) = build_search_ui(&kb_state);
                 ui.render_clean();
-                save_png(
-                    ui.screen(),
-                    std::path::Path::new(
-                        "/Volumes/jasonchen/MyVault/Projects/readest墨水屏/_control/qa/FB-10/ko2_ime_ziranma_active.png",
-                    ),
-                );
+                save_png(ui.screen(), &qa_dir.join("ko2_ime_ziranma_active.png"));
             }
         }
     }

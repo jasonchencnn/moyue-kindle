@@ -1626,8 +1626,7 @@ mod tests {
 
     #[test]
     fn export_fb16_qa_screenshots() {
-        let out_dir =
-            PathBuf::from("/Volumes/jasonchen/MyVault/Projects/readest墨水屏/_control/qa/FB-16");
+        let out_dir = std::env::temp_dir().join("moyue-qa/FB-16");
         let jobs: [(&str, i32, i32, u16, pet::PetKind); 6] = [
             ("ko2_pet_cat.png", 1264, 1680, 300, pet::PetKind::FishingCat),
             ("ko2_pet_totoro.png", 1264, 1680, 300, pet::PetKind::Totoro),
@@ -1936,11 +1935,7 @@ mod tests {
     fn export_pet_safe_zone_maps() {
         let primary = std::env::var_os("FB13_ZONES_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(
-                    "/Volumes/jasonchen/MyVault/Projects/readest墨水屏/_control/qa/FB-14/zones",
-                )
-            });
+            .unwrap_or_else(|| std::env::temp_dir().join("moyue-qa/FB-14/zones"));
         let fallback =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../docs/tasks/FB-13/zones");
 
