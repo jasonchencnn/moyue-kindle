@@ -1,0 +1,141 @@
+name: Build E-Ink (Kindle & Kobo)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tts:
+        description: "Include Bluetooth TTS (听书) support"
+        required: false
+        default: true
+        type: boolean
+      product:
+        description: "Package file stem (e.g. moyue-preview)"
+        required: false
+        default: "moyue-preview"
+        type: string
+      kobo_model:
+        description: "Optional Kobo model id (e.g. kobo-libra-2) to also build a Kobo app package"
+        required: false
+        default: ""
+        type: string
+      kobo_firmware:
+        description: "Optional exact Kobo firmware version (required if kobo_model is set)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-eink:
+    name: Build Kindle & Kobo ARM Packages
+    runs-on: ubuntu-latest
+    env:
+      ARISTOTLE_CACHE: ${{ runner.temp }}/aristotle-cache
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Resolve build options
+        run: |
+          tts_flag=""
+          if [[ "${{ inputs.tts }}" == "false" ]]; then
+            tts_flag="--no-tts"
+          fi
+          product="${{ inputs.product }}"
+          [[ -n "$product" ]] || product="moyue-preview"
+          kobo_model="${{ inputs.kobo_model }}"
+          kobo_fw="${{ inputs.kobo_firmware }}"
+          if [[ -n "$kobo_model" && -z "$kobo_fw" ]] || [[ -z "$kobo_model" && -n "$kobo_fw" ]]; then
+            echo "error: kobo_model and kobo_firmware must either both be set or both empty." >&2
+            exit 1
+          fi
+          out_dir="${{ runner.temp }}/moyue-eink-dist"
+          mkdir -p "$out_dir/kindle" "$out_dir/kobo"
+          {
+            echo "EINK_TTS_FLAG=$tts_flag"
+            echo "EINK_PRODUCT=$product"
+            echo "EINK_KOBO_MODEL=$kobo_model"
+            echo "EINK_KOBO_FIRMWARE=$kobo_fw"
+            echo "EINK_OUT_DIR=$out_dir"
+          } >> "$GITHUB_ENV"
+
+      - name: Install native cross-build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake xxd zip unzip xz-utils python3 curl openssl pkg-config
+
+      - name: Setup Rust (armv7-unknown-linux-musleabihf)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+
+      - name: Cache Plato toolchain, C libs and Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ${{ runner.temp }}/aristotle-cache/tools
+            ${{ runner.temp }}/aristotle-cache/plato-build
+            ${{ runner.temp }}/aristotle-cache/target-render
+          key: ${{ runner.os }}-eink-arm-${{ hashFiles('aristotle/Cargo.lock', 'Cargo.lock', 'aristotle/tools/build-plato.sh', 'aristotle/tools/build-render.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-eink-arm-
+
+      - name: Build Plato static C libraries
+        run: PLATO_LIBS_ONLY=1 JOBS="$(nproc)" aristotle/tools/build-plato.sh
+
+      - name: Build Aristotle app & renderer (moyue-engine)
+        run: ENGINE=moyue-engine aristotle/tools/build-render.sh device ${EINK_TTS_FLAG}
+
+      - name: Package Kindle USB zip and KUAL OTA tarball
+        run: |
+          export PACKAGE_DIR="$EINK_OUT_DIR/kindle"
+          export PRODUCT="$EINK_PRODUCT"
+          aristotle/tools/package.sh ${EINK_TTS_FLAG} zip
+          aristotle/tools/package.sh ${EINK_TTS_FLAG} ota
+
+      - name: Package Kobo center (and optional model package)
+        run: |
+          version="$(aristotle/tools/package.sh version)"
+          python3 scripts/package-kobo.py center --out "$EINK_OUT_DIR/kobo" --version "$version"
+          if [[ -n "$EINK_KOBO_MODEL" && -n "$EINK_KOBO_FIRMWARE" ]]; then
+            src_tar="$EINK_OUT_DIR/kobo/source.tar.gz"
+            aristotle/tools/package.sh source "$src_tar"
+            python3 scripts/package-kobo.py app \
+              --app "$ARISTOTLE_CACHE/render/device/aristotle" \
+              --renderer "$ARISTOTLE_CACHE/render/device/aristotle-render" \
+              --data "$ARISTOTLE_CACHE/render/device/data" \
+              --model "$EINK_KOBO_MODEL" \
+              --firmware "$EINK_KOBO_FIRMWARE" \
+              --source "$src_tar" \
+              --out "$EINK_OUT_DIR/kobo" \
+              --version "$version" \
+              ${EINK_TTS_FLAG}
+          fi
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd "$EINK_OUT_DIR"
+          find kindle kobo -type f ! -name 'SHA256SUMS.txt' | sort | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload E-Ink release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: moyue-eink-${{ env.EINK_PRODUCT }}
+          path: |
+            ${{ runner.temp }}/moyue-eink-dist/kindle/
+            ${{ runner.temp }}/moyue-eink-dist/kobo/
+            ${{ runner.temp }}/moyue-eink-dist/SHA256SUMS.txt
+          if-no-files-found: error

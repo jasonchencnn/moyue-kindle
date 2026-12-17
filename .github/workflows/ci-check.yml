@@ -1,0 +1,170 @@
+name: CI Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-core-and-aristotle:
+    name: Rust Core, Engine & Aristotle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            moyue-engine/target/
+          key: ${{ runner.os }}-cargo-core-${{ hashFiles('Cargo.lock', 'moyue-engine/Cargo.toml', 'aristotle/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-core-
+
+      - name: Check workspace formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint workspace with Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test root workspace
+        run: cargo test --workspace
+
+      - name: Check moyue-engine formatting
+        run: cargo fmt --manifest-path moyue-engine/Cargo.toml -- --check
+
+      - name: Lint moyue-engine with Clippy
+        run: cargo clippy --manifest-path moyue-engine/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test moyue-engine
+        run: cargo test --manifest-path moyue-engine/Cargo.toml
+
+      - name: Test aristotle host crates
+        run: |
+          cd aristotle
+          . tools/env.sh
+          export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ARISTOTLE_CACHE/target}"
+          cargo test --config .cargo/config.toml --lib \
+            -p aristotle-screen \
+            -p aristotle-i18n \
+            -p aristotle-library \
+            -p aristotle-net \
+            -p aristotle-ui
+
+  rust-sdk-and-cloud:
+    name: Rust SDK, FFI & Moyue Cloud
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and targets
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            moyue-sdk/target/
+            moyue-sdk-ffi/target/
+            server/moyue-cloud/target/
+          key: ${{ runner.os }}-cargo-sdk-cloud-${{ hashFiles('moyue-sdk/Cargo.toml', 'moyue-sdk-ffi/Cargo.lock', 'server/moyue-cloud/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-sdk-cloud-
+
+      - name: Check, lint and test moyue-sdk
+        run: |
+          cargo fmt --manifest-path moyue-sdk/Cargo.toml -- --check
+          cargo clippy --manifest-path moyue-sdk/Cargo.toml --no-default-features --features moyue-engine --all-targets -- -D warnings
+          cargo test --manifest-path moyue-sdk/Cargo.toml --no-default-features --features moyue-engine
+
+      - name: Check, lint and test moyue-sdk-ffi
+        run: |
+          cargo fmt --manifest-path moyue-sdk-ffi/Cargo.toml -- --check
+          cargo clippy --manifest-path moyue-sdk-ffi/Cargo.toml --no-default-features --features moyue-engine --all-targets -- -D warnings
+          cargo test --manifest-path moyue-sdk-ffi/Cargo.toml --no-default-features --features moyue-engine
+
+      - name: Check, lint and test moyue-cloud
+        run: |
+          cargo fmt --manifest-path server/moyue-cloud/Cargo.toml -- --check
+          cargo clippy --manifest-path server/moyue-cloud/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path server/moyue-cloud/Cargo.toml
+
+  flutter-app:
+    name: Flutter App (Analyze & Test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/moyue-app
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter 3.50.1 (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.1"
+          channel: "stable"
+          cache: true
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Analyze Dart code
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        run: flutter test
+
+  services-and-scripts:
+    name: Theme Service & Offline Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check and test theme-service
+        working-directory: server/theme-service
+        run: |
+          npm run check
+          npm test
+
+      - name: Run offline Python script tests
+        run: |
+          python3 scripts/test-device-center.py
+          python3 scripts/test-device-feedback-service.py
+          python3 scripts/test-device-feedback.py
+          python3 scripts/test-device-install.py

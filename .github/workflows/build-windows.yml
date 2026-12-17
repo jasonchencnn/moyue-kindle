@@ -1,0 +1,119 @@
+name: Build Windows (engv2)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: "Application version (e.g. 0.1.5)"
+        required: false
+        default: "0.1.5"
+        type: string
+      build_number:
+        description: "Build number (positive integer)"
+        required: false
+        default: "6"
+        type: string
+      api_base:
+        description: "Moyue API base URL"
+        required: false
+        default: "https://me.chen-cn.top/api"
+        type: string
+      auth_base:
+        description: "Moyue auth base URL"
+        required: false
+        default: "https://me.chen-cn.top"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (engv2)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve build metadata
+        run: |
+          $rawVer = '${{ inputs.app_version }}'
+          if (-not $rawVer) {
+            if ('${{ github.ref_type }}' -eq 'tag' -and '${{ github.ref_name }}' -match '^v(.+)$') {
+              $rawVer = $Matches[1]
+            } else {
+              $rawVer = '0.1.5'
+            }
+          }
+          $buildNum = '${{ inputs.build_number }}'
+          if (-not $buildNum) { $buildNum = '6' }
+          $apiBase = '${{ inputs.api_base }}'
+          if (-not $apiBase) { $apiBase = 'https://me.chen-cn.top/api' }
+          $authBase = '${{ inputs.auth_base }}'
+          if (-not $authBase) { $authBase = 'https://me.chen-cn.top' }
+
+          "MOYUE_APP_VERSION=$rawVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MOYUE_BUILD_NUMBER=$buildNum" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MOYUE_API_BASE=$apiBase" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MOYUE_AUTH_BASE=$authBase" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup Rust (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            moyue-sdk-ffi/target
+          key: ${{ runner.os }}-cargo-x64-${{ hashFiles('moyue-sdk-ffi/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-x64-
+
+      - name: Setup Flutter 3.50.1 (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.1"
+          channel: "stable"
+          cache: true
+
+      - name: Build and package Windows engv2 release
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP 'moyue-windows-dist'
+          $rustTarget = Join-Path $env:GITHUB_WORKSPACE 'moyue-sdk-ffi\target'
+          ./scripts/package-windows-engv2.ps1 `
+            -AppVersion $env:MOYUE_APP_VERSION `
+            -BuildNumber $env:MOYUE_BUILD_NUMBER `
+            -ApiBase $env:MOYUE_API_BASE `
+            -AuthBase $env:MOYUE_AUTH_BASE `
+            -OutputDir $outDir `
+            -RustTargetDir $rustTarget
+
+          $zipPath = Join-Path $outDir "moyue-app-$($env:MOYUE_APP_VERSION)-engv2-windows-x64.zip"
+          $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
+          if (-not (Test-Path -LiteralPath $zipPath)) {
+            throw "Missing zip artifact: $zipPath"
+          }
+          if (-not (Test-Path -LiteralPath $sumsPath)) {
+            throw "Missing checksums file: $sumsPath"
+          }
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moyue-app-${{ env.MOYUE_APP_VERSION }}-engv2-windows-x64
+          path: |
+            ${{ runner.temp }}/moyue-windows-dist/moyue-app-${{ env.MOYUE_APP_VERSION }}-engv2-windows-x64.zip
+            ${{ runner.temp }}/moyue-windows-dist/SHA256SUMS.txt
+          if-no-files-found: error

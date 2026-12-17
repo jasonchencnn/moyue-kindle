@@ -1,0 +1,108 @@
+name: Build macOS (engv2)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: "Application version (e.g. 0.1.5)"
+        required: false
+        default: "0.1.5"
+        type: string
+      build_number:
+        description: "Build number (positive integer)"
+        required: false
+        default: "6"
+        type: string
+      api_base:
+        description: "Moyue API base URL"
+        required: false
+        default: "https://me.chen-cn.top/api"
+        type: string
+      auth_base:
+        description: "Moyue auth base URL"
+        required: false
+        default: "https://me.chen-cn.top"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    name: Build macOS arm64 (engv2)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve build metadata
+        run: |
+          raw_ver="${{ inputs.app_version }}"
+          if [[ -z "$raw_ver" ]]; then
+            if [[ "${{ github.ref_type }}" == "tag" && "${{ github.ref_name }}" == v* ]]; then
+              raw_ver="${GITHUB_REF_NAME#v}"
+            else
+              raw_ver="0.1.5"
+            fi
+          fi
+          build_num="${{ inputs.build_number }}"
+          [[ -n "$build_num" ]] || build_num="6"
+          api_base="${{ inputs.api_base }}"
+          [[ -n "$api_base" ]] || api_base="https://me.chen-cn.top/api"
+          auth_base="${{ inputs.auth_base }}"
+          [[ -n "$auth_base" ]] || auth_base="https://me.chen-cn.top"
+
+          {
+            echo "MOYUE_APP_VERSION=$raw_ver"
+            echo "MOYUE_BUILD_NUMBER=$build_num"
+            echo "MOYUE_API_BASE=$api_base"
+            echo "MOYUE_AUTH_BASE=$auth_base"
+            echo "MOYUE_PACKAGE_DATE=ci"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Rust (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            /tmp/moyue-build-macos
+          key: ${{ runner.os }}-cargo-arm64-${{ hashFiles('moyue-sdk-ffi/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-arm64-
+
+      - name: Setup Flutter 3.50.1 (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.1"
+          channel: "stable"
+          cache: true
+
+      - name: Ensure CocoaPods is installed
+        run: command -v pod >/dev/null 2>&1 || brew install cocoapods
+
+      - name: Build and package macOS engv2 release
+        run: |
+          ./scripts/package-macos-engv2.sh
+          out_dir="dist/每日安装包/ci/macOS"
+          test -f "$out_dir/moyue-app-${MOYUE_APP_VERSION}-engv2-macos-arm64.zip"
+          test -f "$out_dir/SHA256SUMS.txt"
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moyue-app-${{ env.MOYUE_APP_VERSION }}-engv2-macos-arm64
+          path: |
+            dist/每日安装包/ci/macOS/moyue-app-${{ env.MOYUE_APP_VERSION }}-engv2-macos-arm64.zip
+            dist/每日安装包/ci/macOS/SHA256SUMS.txt
+          if-no-files-found: error
